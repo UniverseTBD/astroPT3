@@ -534,7 +534,7 @@ data_stages:
                 psfdepth_r: psfdepth_r
                 psfdepth_z: psfdepth_z
             - name: legacy_south
-              draw_weight: 2
+              draw_weight: 4
               repo: >-
                 hugging-science/mmu_legacysurvey_dr10_south_21@982f321784d8daf2a5f983eb3ec560f31b90d667
               decoder: legacy_south_image
