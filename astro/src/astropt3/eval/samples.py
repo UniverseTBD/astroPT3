@@ -10,7 +10,7 @@ Modes:
 - ``unconditional``:      sample every span the template has (jetformer only).
 - ``image-to-spectra``:   teacher-force the image tokens, sample the spectra
                           span (jetformer only).
-- ``spectra-to-images``:  teacher-force the spectra, then sample the image bands.
+- ``spectra-to-images``:  teacher-force the spectra, then sample each image survey directly.
 - ``reconstruct``:        one-step teacher-forced predictions for every span.
 
 Physical image bands are rendered individually using their configured
@@ -39,15 +39,26 @@ def _present_modalities(sequencer, record):
             if m.family != "scalar" and record.get(m.record_keys[0]) is not None]
 
 
-def build_template(sequencer, record: dict, mode: str, *, band: str | None = None):
+def build_template(
+    sequencer,
+    record: dict,
+    mode: str,
+    *,
+    band: str | None = None,
+    image_key: str | None = None,
+):
     """The mode's template: pinned span order, no scalar spans.
 
     Explicit order (not the sequencer's shuffle) so the conditioning span
     always precedes the generated one under a causal mask. Scalar spans are
     omitted (ADR 0008): a Z span ahead of a generated span would leak the
     label into the panel, and scalar-free templates keep the panels
-    comparable with pre-0008 runs.
+    comparable with pre-0008 runs. ``image_key`` isolates one image payload
+    (e.g. ``galaxy_image``) so ``spectra-to-images`` probes spectra immediately
+    before that survey rather than after earlier sampled surveys.
     """
+    if band is not None and image_key is not None:
+        raise ValueError("pass at most one of band and image_key")
     present = _present_modalities(sequencer, record)
     if band is not None:
         if mode not in BAND_MODES:
@@ -57,10 +68,33 @@ def build_template(sequencer, record: dict, mode: str, *, band: str | None = Non
         present = [m for m in present if m.name == band or (
             mode != "unconditional" and m.family == "spectrum"
         )]
+    elif image_key is not None:
+        if mode not in BAND_MODES:
+            raise ValueError(f"image_key selection is not supported in {mode!r} mode")
+        if not any(m.family == "image" and m.record_keys[0] == image_key for m in present):
+            raise ValueError(f"template has no image payload {image_key!r}")
+        present = [m for m in present if (m.family == "image" and m.record_keys[0] == image_key) or (
+            mode != "unconditional" and m.family == "spectrum"
+        )]
     first_family = "spectrum" if mode == "spectra-to-images" else "image"
     present.sort(key=lambda m: m.family != first_family)
     order = [m.name for m in present]
     return sequencer.build(record, modality_order=order, include_scalars=False, only_modalities=order)
+
+
+def build_templates(sequencer, record: dict, mode: str, *, band: str | None = None) -> list:
+    """Templates for one ``(record, mode)`` rollout.
+
+    ``spectra-to-images`` without ``band`` yields one template per present image
+    payload so each survey is generated immediately after ground-truth spectra.
+    """
+    if mode == "spectra-to-images" and band is None:
+        image_keys = list(dict.fromkeys(
+            m.record_keys[0] for m in _present_modalities(sequencer, record) if m.family == "image"
+        ))
+        if image_keys:
+            return [build_template(sequencer, record, mode, image_key=key) for key in image_keys]
+    return [build_template(sequencer, record, mode, band=band)]
 
 
 def save_image_png(
@@ -329,29 +363,29 @@ def sample_checkpoint(
         for mode in modes:
             if mode in ("image-to-spectra", "spectra-to-images") and not {"image", "spectrum"} <= families:
                 continue
-            template = build_template(sequencer, record, mode, band=band)
-            generator = torch.Generator(device=device).manual_seed(seed)
-            sampled = sample_template(
-                model,
-                template,
-                mode,
-                n=n,
-                temperature=temperature,
-                generator=generator,
-            )
-            # unconditional samples aren't tied to the template's object, but
-            # its record still makes a useful visual reference
-            rendered = render_sampled_tokens(
-                model,
-                record,
-                template,
-                sampled,
-                out_dir=out_dir,
-                tag=(f"step{step}_" if step is not None else "")
-                + f"{mode}_{template.object_id}_seed{seed}",
-                show_truth=True,
-                truth_label="truth (reference)" if mode == "unconditional" else "truth",
-            )
-            for name, png in rendered.items():
-                pngs[f"{mode}/{name}/{template.object_id}"] = str(png)
+            for template in build_templates(sequencer, record, mode, band=band):
+                generator = torch.Generator(device=device).manual_seed(seed)
+                sampled = sample_template(
+                    model,
+                    template,
+                    mode,
+                    n=n,
+                    temperature=temperature,
+                    generator=generator,
+                )
+                # unconditional samples aren't tied to the template's object, but
+                # its record still makes a useful visual reference
+                rendered = render_sampled_tokens(
+                    model,
+                    record,
+                    template,
+                    sampled,
+                    out_dir=out_dir,
+                    tag=(f"step{step}_" if step is not None else "")
+                    + f"{mode}_{template.object_id}_seed{seed}",
+                    show_truth=True,
+                    truth_label="truth (reference)" if mode == "unconditional" else "truth",
+                )
+                for name, png in rendered.items():
+                    pngs[f"{mode}/{name}/{template.object_id}"] = str(png)
     return pngs

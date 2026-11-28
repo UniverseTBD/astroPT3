@@ -14,6 +14,7 @@ from astropt3.configuration_astropt3 import LEGACY_SOUTH_MODALITIES, AstroPT3Con
 from astropt3.data.packing import ObjectSequencer
 from astropt3.eval.samples import (
     build_template,
+    build_templates,
     render_sampled_tokens,
     sample_checkpoint,
     sample_template,
@@ -371,3 +372,94 @@ def test_generate_and_reconstruct_ignore_masked_spectral_garbage(smoke_model):
     img_pos = generate(smoke_model, t_pos, {"legacy_north_g"}, n=1, argmax=True)["legacy_north_g"]
     img_neg = generate(smoke_model, t_neg, {"legacy_north_g"}, n=1, argmax=True)["legacy_north_g"]
     torch.testing.assert_close(img_pos, img_neg, atol=0.0, rtol=0.0)
+
+
+def test_spectra_to_images_probes_spectra_directly_before_each_image_survey(jet_config, tmp_path, monkeypatch):
+    """Multi-survey spectra-to-images must not inject earlier sampled surveys before later ones."""
+    from astropt3.eval import samples as samples_mod
+
+    north_r = {
+        **next(m for m in jet_config.modalities if m["name"] == "legacy_north_g"),
+        "name": "legacy_north_r",
+        "band": "des-r",
+        "token_ids": [163, 164, 165],
+    }
+    galaxies = {
+        "name": "galaxies",
+        "family": "image",
+        "source": "galaxies_with_hats",
+        "record_keys": ["galaxy_image"],
+        "image_format": "rgb",
+        "token_ids": [23, 24, 25],
+        "input_size": 192,
+        "patch_size": 8,
+        "max_positions": 256,
+        "image_crop": 0,
+        "image_resize": 128,
+    }
+    north_first = AstroPT3Config(
+        **{**jet_config.to_dict(), "modalities": [*jet_config.modalities, north_r, galaxies], "vocab_size": None}
+    )
+    galaxies_first = AstroPT3Config(
+        **{**jet_config.to_dict(), "modalities": [galaxies, *jet_config.modalities, north_r], "vocab_size": None}
+    )
+    record = {
+        **make_record(3, image_only_fraction=0.0),
+        "galaxy_image": {
+            "band": ["rgb-r", "rgb-g", "rgb-b"],
+            "flux": np.full((3, 128, 128), 0.2, dtype=np.float32),
+        },
+    }
+
+    templates = build_templates(ObjectSequencer(north_first), record, "spectra-to-images")
+    assert [set(t.masks) for t in templates] == [
+        {"spectra", "legacy_north_g", "legacy_north_r"},
+        {"spectra", "galaxies"},
+    ]
+    for template in templates:
+        spec_end = template.masks["spectra"].nonzero()[-1].item()
+        img_start = min(template.masks[m].nonzero()[0].item() for m in template.masks if m != "spectra")
+        assert spec_end < img_start
+
+    # Regardless of YAML modality order, galaxies gets the exact same spectra->galaxies template.
+    rev_templates = build_templates(ObjectSequencer(galaxies_first), record, "spectra-to-images")
+    gal_a = next(t for t in templates if "galaxies" in t.masks)
+    gal_b = next(t for t in rev_templates if "galaxies" in t.masks)
+    assert torch.equal(gal_a.input_ids, gal_b.input_ids)
+
+    # Other modes and --band keep one template; invalid image_key combinations are rejected.
+    seq = ObjectSequencer(north_first)
+    assert len(build_templates(seq, record, "unconditional")) == 1
+    assert len(build_templates(seq, record, "image-to-spectra")) == 1
+    assert len(build_templates(seq, record, "spectra-to-images", band="legacy_north_g")) == 1
+    with pytest.raises(ValueError, match="at most one"):
+        build_template(seq, record, "spectra-to-images", band="legacy_north_g", image_key="image")
+    with pytest.raises(ValueError, match="no image payload"):
+        build_template(seq, record, "spectra-to-images", image_key="hsc_image")
+    with pytest.raises(ValueError, match="image_key selection"):
+        build_template(seq, record, "reconstruct", image_key="image")
+
+    # End-to-end sample_checkpoint runs one isolated spectra->survey rollout per image payload.
+    ckpt = tmp_path / "ckpt"
+    AstroPT3Model(north_first).save_pretrained(ckpt)
+    seen_rollouts = []
+
+    def fake_sample(model, template, mode, **kwargs):
+        seen_rollouts.append(set(template.masks))
+        return {m: template.values[m].unsqueeze(0) for m in template.masks if m != "spectra"}
+
+    monkeypatch.setattr(samples_mod, "sample_template", fake_sample)
+    pngs = sample_checkpoint(
+        ckpt, [record], modes=["spectra-to-images"], n=1, out_dir=tmp_path / "samples", device="cpu"
+    )
+    assert seen_rollouts == [
+        {"spectra", "legacy_north_g", "legacy_north_r"},
+        {"spectra", "galaxies"},
+    ]
+    oid = record["object_id"]
+    assert set(pngs) == {
+        f"spectra-to-images/legacy_north_g/{oid}",
+        f"spectra-to-images/legacy_north_r/{oid}",
+        f"spectra-to-images/galaxies/{oid}",
+    }
+    assert all(Path(p).stat().st_size > 0 for p in pngs.values())
