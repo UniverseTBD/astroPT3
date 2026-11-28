@@ -416,47 +416,51 @@ def test_spectra_to_images_probes_spectra_directly_before_each_image_survey(jet_
         "band": "des-r",
         "token_ids": [163, 164, 165],
     }
-    galaxies = {
-        "name": "galaxies",
-        "family": "image",
-        "source": "galaxies_with_hats",
-        "record_keys": ["galaxy_image"],
-        "image_format": "rgb",
-        "token_ids": [23, 24, 25],
-        "input_size": 192,
-        "patch_size": 8,
-        "max_positions": 256,
-        "image_crop": 0,
-        "image_resize": 128,
-    }
+    galaxies_rgb = [
+        {
+            "name": f"galaxies_{ch}",
+            "family": "image",
+            "source": "galaxies_with_hats",
+            "record_keys": ["galaxy_image"],
+            "image_format": "rgb",
+            "band": f"rgb-{ch}",
+            "token_ids": [217 + 3 * i, 218 + 3 * i, 219 + 3 * i],
+            "input_size": 64,
+            "patch_size": 8,
+            "max_positions": 144,
+            "image_crop": 0,
+            "image_resize": 96,
+        }
+        for i, ch in enumerate("rgb")
+    ]
     north_first = AstroPT3Config(
-        **{**jet_config.to_dict(), "modalities": [*jet_config.modalities, north_r, galaxies], "vocab_size": None}
+        **{**jet_config.to_dict(), "modalities": [*jet_config.modalities, north_r, *galaxies_rgb], "vocab_size": None}
     )
     galaxies_first = AstroPT3Config(
-        **{**jet_config.to_dict(), "modalities": [galaxies, *jet_config.modalities, north_r], "vocab_size": None}
+        **{**jet_config.to_dict(), "modalities": [*galaxies_rgb, *jet_config.modalities, north_r], "vocab_size": None}
     )
     record = {
         **make_record(3, image_only_fraction=0.0),
         "galaxy_image": {
             "band": ["rgb-r", "rgb-g", "rgb-b"],
-            "flux": np.full((3, 128, 128), 0.2, dtype=np.float32),
+            "flux": np.full((3, 96, 96), 0.2, dtype=np.float32),
         },
     }
 
     templates = build_templates(ObjectSequencer(north_first), record, "spectra-to-images")
     assert [set(t.masks) for t in templates] == [
         {"spectra", "legacy_north_g", "legacy_north_r"},
-        {"spectra", "galaxies"},
+        {"spectra", "galaxies_r", "galaxies_g", "galaxies_b"},
     ]
     for template in templates:
         spec_end = template.masks["spectra"].nonzero()[-1].item()
         img_start = min(template.masks[m].nonzero()[0].item() for m in template.masks if m != "spectra")
         assert spec_end < img_start
 
-    # Regardless of YAML modality order, galaxies gets the exact same spectra->galaxies template.
+    # Regardless of YAML modality order, galaxies_{r,g,b} gets the exact same spectra->galaxies template.
     rev_templates = build_templates(ObjectSequencer(galaxies_first), record, "spectra-to-images")
-    gal_a = next(t for t in templates if "galaxies" in t.masks)
-    gal_b = next(t for t in rev_templates if "galaxies" in t.masks)
+    gal_a = next(t for t in templates if "galaxies_r" in t.masks)
+    gal_b = next(t for t in rev_templates if "galaxies_r" in t.masks)
     assert torch.equal(gal_a.input_ids, gal_b.input_ids)
 
     # Other modes and --band keep one template; invalid image_key combinations are rejected.
@@ -486,12 +490,14 @@ def test_spectra_to_images_probes_spectra_directly_before_each_image_survey(jet_
     )
     assert seen_rollouts == [
         {"spectra", "legacy_north_g", "legacy_north_r"},
-        {"spectra", "galaxies"},
+        {"spectra", "galaxies_r", "galaxies_g", "galaxies_b"},
     ]
     oid = record["object_id"]
     assert set(pngs) == {
         f"spectra-to-images/legacy_north_g/{oid}",
         f"spectra-to-images/legacy_north_r/{oid}",
-        f"spectra-to-images/galaxies/{oid}",
+        f"spectra-to-images/galaxies_r/{oid}",
+        f"spectra-to-images/galaxies_g/{oid}",
+        f"spectra-to-images/galaxies_b/{oid}",
     }
     assert all(Path(p).stat().st_size > 0 for p in pngs.values())
