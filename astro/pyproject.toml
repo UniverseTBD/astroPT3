@@ -38,6 +38,9 @@ dev = [
     "matplotlib>=3.8",  # scripts/generate.py sample plots
 ]
 
+[project.scripts]
+astropt = "astropt3.cli:main"
+
 [tool.uv.sources]
 nanotron = { path = "../nanotron", editable = true }
 # Merged multi-catalog stream API (min_catalogs); keep training resolution immutable.

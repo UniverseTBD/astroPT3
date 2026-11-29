@@ -1,0 +1,496 @@
+"""Offline CPU tests for astropt3.infer (AstroPTPipeline + record I/O)."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import numpy as np
+import pyarrow.parquet as pq
+import pytest
+import torch
+from legacy_fixture import make_record, nested_frame
+from PIL import Image
+
+from astropt3 import AstroPT3Config, AstroPT3Model, AstroPTPipeline, inspect_checkpoint
+from astropt3.data.packing import ObjectSequencer, PackedCollator
+from astropt3.data.spectral import DESI_LAMBDA_BINS
+from astropt3.eval.linear_probe import embed_objects
+from astropt3.infer import load_records, save_records_parquet
+
+
+@pytest.fixture(scope="module")
+def pipeline(tiny_model):
+    return AstroPTPipeline(tiny_model)
+
+
+@pytest.fixture(scope="module")
+def saved_checkpoint(tmp_path_factory, tiny_model):
+    ckpt_dir = tmp_path_factory.mktemp("ckpt")
+    tiny_model.save_pretrained(ckpt_dir)
+    return ckpt_dir
+
+
+# ---------------------------------------------------------------------------
+# 0. inspect
+# ---------------------------------------------------------------------------
+
+
+def test_inspect_checkpoint_from_config_pipeline_and_dir(
+    tiny_config, pipeline, saved_checkpoint
+):
+    from_cfg = inspect_checkpoint(tiny_config)
+    from_pipe = pipeline.inspect()
+    from_dir = inspect_checkpoint(saved_checkpoint)
+
+    assert from_cfg == from_pipe == from_dir
+    assert from_cfg["model_type"] == "astropt3"
+    assert from_cfg["spiral"] is tiny_config.spiral
+    assert set(from_cfg["families"]["image"]) == {
+        "legacy_north_g",
+        "legacy_north_r",
+        "legacy_north_z",
+    }
+    assert from_cfg["families"]["spectrum"] == ["spectra"]
+    assert set(from_cfg["families"]["scalar"]) == {"Z", "ebv", "photometry"}
+    z_info = next(m for m in from_cfg["modalities"] if m["name"] == "Z")
+    assert z_info["kind"] == "continuous"
+    assert z_info["quality_gates"] == {"ZWARN": 0.0}
+
+
+# ---------------------------------------------------------------------------
+# Record I/O (Parquet, nested-pandas, RGB bytes, NPZ, column_map)
+# ---------------------------------------------------------------------------
+
+
+def test_parquet_roundtrip_and_column_map(tmp_path, full_record):
+    path = tmp_path / "records.parquet"
+    save_records_parquet([full_record], path)
+    loaded = load_records(path)
+    assert len(loaded) == 1
+    rec = loaded[0]
+    assert rec["object_id"] == full_record["object_id"]
+    assert rec["image"]["band"] == full_record["image"]["band"]
+    assert np.allclose(rec["image"]["flux"], full_record["image"]["flux"])
+    assert np.allclose(rec["spectrum"]["flux"], full_record["spectrum"]["flux"])
+    assert np.array_equal(rec["spectrum"]["mask"], full_record["spectrum"]["mask"])
+
+    # LSDB-style suffixed column renaming without rewriting Parquet
+    suffixed = {
+        "dr8_id": "gal_42",
+        "image_legacy": full_record["image"],
+        "spectrum_desi": full_record["spectrum"],
+    }
+    mapped = load_records(
+        [suffixed],
+        column_map={
+            "object_id": "dr8_id",
+            "image": "image_legacy",
+            "spectrum": "spectrum_desi",
+        },
+    )[0]
+    assert mapped["object_id"] == "gal_42"
+    assert np.allclose(mapped["image"]["flux"], full_record["image"]["flux"])
+    assert "image" not in suffixed  # caller dict is never mutated
+
+
+def test_load_records_handles_nested_pandas_parquet_and_rgb_bytes(tmp_path, full_record):
+    # NestedFrame -> Parquet roundtrip (list-of-structs serialization)
+    nf = nested_frame(
+        [
+            {
+                "object_id": full_record["object_id"],
+                "Z": full_record["Z"],
+                "ZWARN": 0.0,
+                "spectrum": {
+                    "flux": full_record["spectrum"]["flux"],
+                    "lambda": full_record["spectrum"]["lambda"],
+                    "mask": full_record["spectrum"]["mask"],
+                },
+            }
+        ],
+        nested_fields=("spectrum",),
+    )
+    nf_path = tmp_path / "nested.parquet"
+    nf.to_parquet(nf_path)
+    loaded = load_records(nf_path)
+    assert loaded[0]["object_id"] == full_record["object_id"]
+    assert loaded[0]["spectrum"]["flux"].shape == full_record["spectrum"]["flux"].shape
+
+    # HF-style RGB PNG bytes struct
+    rgb_arr = np.full((16, 16, 3), 128, dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(rgb_arr).save(buf, format="PNG")
+    rec_rgb = load_records([{"object_id": "rgb_0", "galaxy_image": {"bytes": buf.getvalue()}}])[0]
+    assert rec_rgb["galaxy_image"]["band"] == ["rgb-r", "rgb-g", "rgb-b"]
+    assert rec_rgb["galaxy_image"]["flux"].shape == (3, 16, 16)
+    assert np.allclose(rec_rgb["galaxy_image"]["flux"], 128.0 / 255.0, atol=1e-4)
+
+
+def test_load_records_npz_flat_and_batched(tmp_path, full_record):
+    single_path = tmp_path / "single.npz"
+    np.savez(
+        single_path,
+        object_id=np.asarray("obj_single"),
+        **{
+            "image.flux": full_record["image"]["flux"],
+            "image.band": np.asarray(full_record["image"]["band"]),
+            "Z": np.asarray(0.42),
+        },
+    )
+    recs = load_records(single_path)
+    assert len(recs) == 1
+    assert recs[0]["object_id"] == "obj_single"
+    assert recs[0]["image"]["flux"].shape == full_record["image"]["flux"].shape
+
+    batched_path = tmp_path / "batched.npz"
+    np.savez(
+        batched_path,
+        object_id=np.asarray(["a", "b"]),
+        **{
+            "image__flux": np.stack([full_record["image"]["flux"], full_record["image"]["flux"]]),
+            "image__band": np.asarray(full_record["image"]["band"]),
+        },
+    )
+    brecs = load_records(batched_path)
+    assert [r["object_id"] for r in brecs] == ["a", "b"]
+    assert brecs[1]["image"]["band"] == full_record["image"]["band"]
+
+
+# ---------------------------------------------------------------------------
+# 1. nll
+# ---------------------------------------------------------------------------
+
+
+def test_nll_matches_model_forward_and_supports_per_token(pipeline, tiny_model, tiny_config, full_record):
+    targets = ["legacy_north_g", "spectra"]
+    res = pipeline.nll([full_record], targets=targets, per_token=True)
+    row = res["rows"][0]
+
+    # Exact parity against direct AstroPT3Model.forward(compute_loss=True)
+    seq = ObjectSequencer(tiny_config).build(
+        full_record, modality_order=targets, include_scalars=False, only_modalities=targets
+    )
+    batch = PackedCollator(tiny_config, seq_len=len(seq))([seq])
+    with torch.no_grad():
+        direct = tiny_model(**batch, compute_loss=True)
+
+    for m in targets:
+        assert np.isclose(row[f"nll_{m}"], direct.modality_losses[m].item(), atol=1e-4)
+
+    # Per-token maps sum back to exact per-modality totals
+    pt = res["per_token"][full_record["object_id"]]
+    assert pt["legacy_north_g"]["map_2d"].shape == (12, 12)
+    assert np.isclose(pt["legacy_north_g"]["token_nll"].sum(), row["nll_sum_legacy_north_g"], atol=1e-3)
+    assert pt["spectra"]["lambda_patch"].min() >= 3600.0
+    assert pt["spectra"]["lambda_patch"].max() <= 9825.0
+    assert np.isclose(
+        row["nll_total"],
+        row["nll_sum_legacy_north_g"] + row["nll_sum_spectra"],
+        atol=1e-3,
+    )
+
+
+def test_nll_multi_row_packing_and_conditional_pmi_and_overrides(
+    pipeline, full_record, image_only_record
+):
+    rec2 = make_record(5, image_only_fraction=0.0)
+    # Force multiple packed rows by using small seq_len (one object per row).
+    batched = pipeline.nll(
+        [full_record, rec2],
+        targets=["spectra"],
+        given=["legacy_north_g"],
+        seq_len=300,
+        batch_size=2,
+    )
+    single_0 = pipeline.nll([full_record], targets=["spectra"], given=["legacy_north_g"])
+    single_1 = pipeline.nll([rec2], targets=["spectra"], given=["legacy_north_g"])
+    assert np.isclose(batched["rows"][0]["nll_total"], single_0["rows"][0]["nll_total"], atol=1e-4)
+    assert np.isclose(batched["rows"][1]["nll_total"], single_1["rows"][0]["nll_total"], atol=1e-4)
+
+    # Conditional vs unconditional NLL (PMI pattern)
+    uncond = pipeline.nll([full_record], targets=["spectra"], given=[])
+    assert uncond["rows"][0]["nll_total"] != single_0["rows"][0]["nll_total"]
+
+    # Hypothesis override on image-only record (no ZWARN on record!)
+    hyp_a = pipeline.nll([image_only_record], targets=["legacy_north_g"], overrides={"Z": 0.2})
+    hyp_b = pipeline.nll([image_only_record], targets=["legacy_north_g"], overrides={"Z": 1.4})
+    assert np.isfinite(hyp_a["rows"][0]["nll_total"])
+    assert hyp_a["rows"][0]["nll_total"] != hyp_b["rows"][0]["nll_total"]
+
+
+def test_nll_grad_flows_to_image_and_spectrum_inputs(pipeline, full_record):
+    img_flux = torch.tensor(full_record["image"]["flux"], dtype=torch.float32, requires_grad=True)
+    spec_flux = torch.tensor(full_record["spectrum"]["flux"], dtype=torch.float32, requires_grad=True)
+    rec = {
+        **full_record,
+        "image": {**full_record["image"], "flux": img_flux},
+        "spectrum": {**full_record["spectrum"], "flux": spec_flux},
+    }
+    res = pipeline.nll([rec], targets=["spectra"], given=["legacy_north_g"], grad=True)
+    res["loss"].backward()
+
+    assert img_flux.grad is not None and torch.isfinite(img_flux.grad).all()
+    assert img_flux.grad[0].abs().sum().item() > 0  # des-g band used
+    assert spec_flux.grad is not None and torch.isfinite(spec_flux.grad).all()
+    assert spec_flux.grad.abs().sum().item() > 0
+
+
+# ---------------------------------------------------------------------------
+# 2. predict
+# ---------------------------------------------------------------------------
+
+
+def test_predict_zero_shot_scalars_marginal_independence_and_unconditional(
+    pipeline, image_only_record
+):
+    # Z is absent on image_only_record; zero-shot predict must still work.
+    assert "Z" not in image_only_record
+    res_both = pipeline.predict(
+        [image_only_record],
+        targets=["Z", "photometry"],
+        given=["legacy_north_g", "legacy_north_r"],
+        n_mc=256,
+        seed=7,
+    )
+    res_z_only = pipeline.predict(
+        [image_only_record],
+        targets=["Z"],
+        given=["legacy_north_g", "legacy_north_r"],
+        n_mc=256,
+        seed=7,
+    )
+
+    oid = image_only_record["object_id"]
+    z_both = res_both["predictions"][oid]["Z"]
+    z_only = res_z_only["predictions"][oid]["Z"]
+    assert np.isclose(z_both["median"], z_only["median"], atol=1e-5)
+    assert z_both["q16"] <= z_both["median"] <= z_both["q84"]
+    assert z_both["std"] >= 0.0
+    assert np.isclose(sum(z_both["weights"]), 1.0, atol=1e-5)
+    assert isinstance(z_both["multimodal"], bool) and z_both["n_modes"] >= 1
+
+    phot = res_both["predictions"][oid]["photometry"]
+    assert phot["dim"] == 3
+    assert len(phot["median"]) == 3 and len(phot["q16"]) == 3
+
+    # Unconditional scalar prior (given=[])
+    prior = pipeline.predict([image_only_record], targets=["Z"], given=[], n_mc=128)
+    assert np.isfinite(prior["predictions"][oid]["Z"]["median"])
+
+    # Patch target without teacher_forced=True must fail clearly
+    with pytest.raises(ValueError, match="teacher_forced=True"):
+        pipeline.predict([image_only_record], targets=["legacy_north_g"])
+
+
+def test_predict_categorical_scalar(tiny_config, categorical_label, image_only_record):
+    cfg = AstroPT3Config(
+        **{**tiny_config.to_dict(), "modalities": [*tiny_config.modalities, categorical_label]}
+    )
+    torch.manual_seed(0)
+    pipe = AstroPTPipeline(AstroPT3Model(cfg).eval())
+    res = pipe.predict(
+        [image_only_record],
+        targets=["test_label"],
+        given=["legacy_north_g"],
+    )
+    oid = image_only_record["object_id"]
+    cat = res["predictions"][oid]["test_label"]
+    assert cat["kind"] == "categorical"
+    assert 0 <= cat["pred_class"] < 4
+    assert np.isclose(sum(cat["probs"]), 1.0, atol=1e-5)
+    assert cat["entropy"] >= 0.0
+
+
+def test_predict_teacher_forced_reconstruction_and_grad_attribution(pipeline, full_record):
+    rec_res = pipeline.predict(
+        [full_record],
+        targets=["legacy_north_g", "spectra"],
+        given=[],
+        teacher_forced=True,
+    )
+    oid = full_record["object_id"]
+    img_rec = rec_res["reconstructed"][oid]["legacy_north_g"]
+    spec_rec = rec_res["reconstructed"][oid]["spectra"]
+    assert img_rec["predicted"].shape == (1, 96, 96)
+    assert img_rec["observed"].shape == (1, 96, 96)
+    assert np.allclose(img_rec["residual"], img_rec["observed"] - img_rec["predicted"])
+    assert spec_rec["predicted"].shape == (DESI_LAMBDA_BINS,)
+    assert np.allclose(spec_rec["residual"], spec_rec["observed"] - spec_rec["predicted"])
+
+    # Gradient attribution from zero-shot scalar prediction back to image pixels
+    flux_t = torch.tensor(full_record["image"]["flux"], dtype=torch.float32, requires_grad=True)
+    rec = {**full_record, "image": {**full_record["image"], "flux": flux_t}}
+    attr = pipeline.predict([rec], targets=["Z"], given=["legacy_north_g"], grad=True)
+    attr["tensors"][oid]["Z"]["mean_norm"].sum().backward()
+    assert flux_t.grad is not None and flux_t.grad[0].abs().sum().item() > 0
+
+
+# ---------------------------------------------------------------------------
+# 3. generate
+# ---------------------------------------------------------------------------
+
+
+def test_generate_absent_spectrum_counterfactual_joint_scalars_and_prefix(
+    pipeline, image_only_record
+):
+    # 1. Image-only -> DESI spectrum (no spectrum key in input record!)
+    gen_spec = pipeline.generate(
+        [image_only_record],
+        targets=["spectra"],
+        given=["legacy_north_g"],
+        n=2,
+        temperature=0.8,
+        seed=11,
+    )
+    oid = image_only_record["object_id"]
+    sp = gen_spec["samples"][oid]["spectra"]
+    assert sp["values"].shape == (2, DESI_LAMBDA_BINS)
+    assert sp["lambda"].shape == (DESI_LAMBDA_BINS,)
+    assert "truth" not in sp
+    assert np.isfinite(sp["values"]).all()
+
+    # Deterministic given same seed
+    gen_spec_repeat = pipeline.generate(
+        [image_only_record],
+        targets=["spectra"],
+        given=["legacy_north_g"],
+        n=2,
+        temperature=0.8,
+        seed=11,
+    )
+    assert np.array_equal(sp["values"], gen_spec_repeat["samples"][oid]["spectra"]["values"])
+
+    # 2. Pure counterfactual from scalar override (no image/spectrum input at all!)
+    cf = pipeline.generate(
+        [{"object_id": "cf_0"}],
+        targets=["legacy_north_g"],
+        overrides={"Z": 0.75},
+        n=2,
+        seed=3,
+    )
+    assert cf["samples"]["cf_0"]["legacy_north_g"]["values"].shape == (2, 1, 96, 96)
+    assert cf["given"] == ["Z"]
+
+    # 3. Joint scalar sampling
+    joint = pipeline.generate(
+        [image_only_record],
+        targets=["Z", "photometry"],
+        given=["legacy_north_g"],
+        n=3,
+        seed=5,
+    )
+    assert len(joint["scalar_rows"]) == 3
+    assert joint["samples"][oid]["Z"]["values"].shape == (3,)
+    assert joint["samples"][oid]["photometry"]["values"].shape == (3, 3)
+
+    # 4. Spiral prefix continuation
+    inpaint = pipeline.generate(
+        [image_only_record],
+        targets=["legacy_north_g"],
+        prefix_tokens={"legacy_north_g": 12},
+        n=2,
+        seed=9,
+    )
+    assert inpaint["samples"][oid]["legacy_north_g"]["values"].shape == (2, 1, 96, 96)
+    assert "truth" in inpaint["samples"][oid]["legacy_north_g"]
+
+
+def test_generate_categorical_scalar(tiny_config, categorical_label, image_only_record):
+    cfg = AstroPT3Config(
+        **{**tiny_config.to_dict(), "modalities": [*tiny_config.modalities, categorical_label]}
+    )
+    torch.manual_seed(0)
+    pipe = AstroPTPipeline(AstroPT3Model(cfg).eval())
+    res = pipe.generate(
+        [image_only_record], targets=["test_label"], given=["legacy_north_g"], n=4, seed=2
+    )
+    vals = res["samples"][image_only_record["object_id"]]["test_label"]["values"]
+    assert vals.shape == (4,)
+    assert vals.dtype == np.int64
+    assert ((vals >= 0) & (vals < 4)).all()
+
+
+# ---------------------------------------------------------------------------
+# 4. embed
+# ---------------------------------------------------------------------------
+
+
+def test_embed_matches_linear_probe_and_supports_query_modality(
+    pipeline, tiny_model, tiny_config, full_record, image_only_record
+):
+    # Parity with eval.linear_probe.embed_objects on scalar-free sequences
+    res = pipeline.embed(
+        [full_record, image_only_record],
+        given=["legacy_north_g"],
+        modality="legacy_north_g",
+        layer="middle",
+        pool="mean",
+    )
+    seqs = [
+        ObjectSequencer(tiny_config).build(
+            r, modality_order=["legacy_north_g"], include_scalars=False, only_modalities=["legacy_north_g"]
+        )
+        for r in (full_record, image_only_record)
+    ]
+    ref = embed_objects(tiny_model, tiny_config, seqs, pool_modality="legacy_north_g")
+    assert res["embeddings"].shape == (2, tiny_config.hidden_size)
+    assert np.allclose(res["embeddings"], ref, atol=1e-4)
+
+    # Scalar-free default: removing Z from full_record must NOT change default embedding
+    no_scalars = {k: v for k, v in full_record.items() if k not in ("Z", "ebv", "flux_g", "flux_r", "flux_z")}
+    e_full = pipeline.embed([full_record], modality="legacy_north_g")["embeddings"]
+    e_clean = pipeline.embed([no_scalars], modality="legacy_north_g")["embeddings"]
+    assert np.allclose(e_full, e_clean, atol=1e-5)
+
+    # Cross-modal query_modality on image-only record
+    q = pipeline.embed(
+        [image_only_record],
+        given=["legacy_north_g"],
+        query_modality="spectra",
+        layer="last",
+    )
+    assert q["embeddings"].shape == (1, tiny_config.hidden_size)
+    assert q["layer_index"] == tiny_config.num_hidden_layers
+
+    # Token-level unpooled output
+    toks = pipeline.embed([image_only_record], given=["legacy_north_g"], pool=None)
+    assert isinstance(toks["embeddings"], list)
+    assert toks["embeddings"][0].shape == (144, tiny_config.hidden_size)
+
+
+# ---------------------------------------------------------------------------
+# 5. encode / decode (JetFormerFlow bijection)
+# ---------------------------------------------------------------------------
+
+
+def test_encode_decode_roundtrip_and_latent_interpolation(pipeline, full_record):
+    rec_b = make_record(7, image_only_fraction=0.0)
+    enc = pipeline.encode([full_record, rec_b], modality="legacy_north_g")
+    assert enc[0]["z"].shape == (144, 64)
+    assert enc[0]["logdet"].shape == (144,)
+
+    # Exact round-trip against cropped physical flux (tolerance accounts for noise-fill on exact zeros)
+    dec = pipeline.decode(
+        enc[0]["z"], modality="legacy_north_g", positions=enc[0]["positions"], meta=enc[0]["meta"]
+    )
+    expected_crop = full_record["image"]["flux"][0:1, 28:124, 28:124]
+    assert dec.shape == (1, 96, 96)
+    assert np.allclose(dec.cpu().numpy(), expected_crop, atol=1e-4)
+
+    # Latent interpolation between two galaxies decodes cleanly
+    z_mid = 0.5 * (enc[0]["z"] + enc[1]["z"])
+    mid = pipeline.decode(z_mid, modality="legacy_north_g", positions=enc[0]["positions"], meta=enc[0]["meta"])
+    assert mid.shape == (1, 96, 96) and torch.isfinite(mid).all()
+
+    # Spectrum round-trip
+    enc_s = pipeline.encode([full_record], modality="spectra")
+    dec_s = pipeline.decode(
+        enc_s[0]["z"], modality="spectra", positions=enc_s[0]["positions"], meta=enc_s[0]["meta"]
+    )
+    assert dec_s.shape == (DESI_LAMBDA_BINS,)
+    assert np.allclose(dec_s.cpu().numpy(), full_record["spectrum"]["flux"], atol=1e-3)
+
+    # Scalars bypass flow -> raise clear ValueError
+    with pytest.raises(ValueError, match="no JetFormerFlow"):
+        pipeline.encode([full_record], modality="Z")

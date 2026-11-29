@@ -1,0 +1,89 @@
+# AstroPTv3 Modalities, Physical Units, and I/O Schemas
+
+Always run `astropt inspect --checkpoint <ckpt>` to obtain the authoritative
+modality list, `record_keys`, `image_crop`, `image_resize`, `spiral`, and
+normalization divisors for a specific checkpoint.
+
+---
+
+## Input Record / Parquet / NPZ Contract
+
+Every record is an MMU-schema mapping (or Parquet row) keyed by `object_id`
+(auto-assigned `obj_<i>` if absent). Use `--map target_key=source_col` (CLI) or
+`column_map={...}` (Python) to rename LSDB crossmatch suffixes (e.g.,
+`spectrum_desi` -> `spectrum`, `dr8_id` -> `object_id`) without rewriting files.
+
+### Images
+* **Record field:** matches the modality's `record_keys[0]` (e.g., `image`,
+  `hsc_image`, `legacy_south_image`, `galaxy_image`).
+* **Payload dict / Arrow struct:**
+  * `flux`: float32 array shaped `(C, H, W)` in native survey flux units.
+  * `band`: list of `C` band strings matching `BAND_REGISTRY` or `RGB_CHANNELS`.
+  * `fill_mask` *(optional)*: bool array `(C, H, W)` marking invalid/no-data pixels.
+  * *Alternative for RGB composites:* HF-style `{"bytes": <png/jpeg bytes>}` struct
+    is decoded automatically to `[0, 1]` float32 `(3, H, W)` with bands
+    `["rgb-r", "rgb-g", "rgb-b"]`.
+* **Supported bands (`data/band_registry.py`):**
+
+| Survey | Band labels | Zeropoint | Pixel scale | Bright clamp ($m_{\text{bright}}$) |
+| :--- | :--- | :---: | :---: | :---: |
+| LegacySurvey / DES | `des-g`, `des-r`, `des-i`, `des-z` | 22.5 (nMgy) | 0.262″/pix | 16.0 |
+| HSC PDR3 Wide | `hsc-g`, `hsc-r`, `hsc-i`, `hsc-z`, `hsc-y` | 27.0 | 0.168″/pix | 18.0 |
+| JWST NIRCam SW | `jwst-f090w`, `f115w`, `f150w`, `f200w` | 28.9 | 0.02″/pix | 15.11–15.63 |
+| JWST NIRCam LW | `jwst-f277w`, `f356w`, `f444w` | 28.9 | 0.04″/pix | 13.82–15.48 |
+| Display RGB | `rgb-r`, `rgb-g`, `rgb-b` | `[0, 1]` × `RGB_SCALE=5.0` | — | — |
+
+Unknown bands (e.g., `euclid-*`) raise `NotImplementedError`. Per-band modalities
+(e.g., `legacy_north_g`, `hsc_r`) select their single declared `band` from the
+multi-band cube, center-crop to `image_crop`, optionally area-downsample to
+`image_resize`, apply `arcsinh(flux_nMgy / image_norm_divisor)`, noise-fill
+invalid/zero pixels, patchify, and spiralise when `config.spiral` is true.
+
+### Spectra
+* **Record field:** matches `record_keys[0]` (e.g., `spectrum`, `spectrum_sdss`).
+* **Payload dict / Arrow struct:**
+  * `flux`: 1-D float32 $f_\lambda$ in $10^{-17}\ \mathrm{erg\,s^{-1}\,cm^{-2}\,\AA^{-1}}$.
+  * `lambda`: 1-D float32 wavelengths in $\AA$.
+  * `mask`: 1-D bool bad-pixel mask (`True` = masked/invalid).
+* **Supported grids (`data/spectral.py`):**
+  * **DESI (`source="desi"`):** exact 7781-bin grid, 3600.0–9824.0 $\AA$, step 0.8 $\AA$.
+  * **SDSS (`source="sdss"`):** increasing wavelengths in $[3500, 11000]\ \AA$ with
+    constant $10^{-4}$ dex $\log_{10}\lambda$ spacing.
+* Converted via $f_\nu[\text{nMgy}] = f_\lambda \lambda^2 \times 9.19\times 10^{-8}$,
+  clamped at $\pm 10^4\ \text{nMgy}$, compressed via `arcsinh(f_nu / spectra_norm_divisor)`.
+
+### Scalars (`data/scalar_registry.py`)
+Flat numeric columns matching each scalar modality's `record_keys`. Values outside
+`VALID_RANGES` or failing `QUALITY_GATES` are treated as absent spans.
+
+| Modality family | Examples | Forward transform | Quality gate |
+| :--- | :--- | :--- | :--- |
+| Redshift | `Z`, `sdss_Z`, `gwh_redshift`, `provabgs_Z_HP` | $\log(1 + z)$ | `ZWARN == 0` / `sdss_ZWARNING == 0` |
+| Extinction | `ebv`, `legacy_south_ebv` | $\text{ebv} / 0.1$ | — |
+| Flux / photometry | `photometry`, `fiberflux` | $\operatorname{arcsinh}(f / 0.01)$ | — |
+| Stellar mass / gas | `gwh_mass_med_photoz`, `provabgs_LOG_MSTAR`, `gwh_logMH` | $(x - 10) / 2$ | $> -99$ |
+| SFR / sSFR | `gwh_total_sfr_median`, `gwh_total_ssfr_median` | identity / $x + 11$ | `gwh_total_sfr_flag == 0` |
+| Galaxy Zoo votes | `gwh_gz_<question>` (joint vector, null answer omitted) | $2x - 1$ | simplex-constrained on sample |
+| Categorical | Any modality with `categories >= 2` | one-hot vector | integer class in $[0, C)$ |
+
+---
+
+## Output Schemas
+
+* **`nll` Parquet (`nll.parquet`):** `object_id`, `nll_total` (exact sum $-\log p(x_T \mid x_G)$),
+  `n_target_tokens`, plus per target `m`: `nll_{m}` (mean/token), `nll_sum_{m}`,
+  `nll_per_dim_{m}` (patch modalities), `n_tokens_{m}`. With `--per-token`:
+  `per_token.npz` containing `token_nll`, `map_2d` (antispiralised image patch grid),
+  and `lambda_patch` (spectrum patch mean $\lambda$ in $\AA$).
+* **`predict` Parquet (`predictions.parquet`):** `object_id`, plus per scalar `t`:
+  * Continuous: `{t}_mean`, `{t}_std`, `{t}_q16`, `{t}_median`, `{t}_q84`,
+    `{t}_map_mode`, `{t}_entropy`, `{t}_n_modes`, `{t}_multimodal`,
+    `{t}_weights`, `{t}_modes_phys`.
+  * Categorical: `{t}_pred_class`, `{t}_confidence`, `{t}_entropy`, `{t}_probs`.
+  * With `--teacher-forced` on patch targets: `reconstructed.npz` with `predicted`,
+    `observed`, and `residual` (`observed - predicted`) in physical units.
+* **`generate` directory:** `samples.npz` (physical arrays `[n, C, H, W]` for
+  images, `[n, W]` + `lambda` for spectra), `manifest.json`, optional
+  `scalars.parquet`, and optional quicklook `.png`s (`--plot`).
+* **`embed` Parquet (`embeddings.parquet`):** `object_id`, `embedding` (`list<float>`
+  of length `hidden_size`), or `embeddings.npz` when `--pool none`.

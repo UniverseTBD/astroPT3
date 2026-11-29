@@ -241,7 +241,7 @@ class ObjectSequencer:
             # instead of teaching a zero-flux mode.
             idx = np.arange(flat.numel())
             valid_idx = idx[(~fill).numpy()]
-            valid_vals = flat.numpy()[valid_idx]
+            valid_vals = flat.detach().numpy()[valid_idx]
             interp = np.interp(
                 idx,
                 valid_idx,
