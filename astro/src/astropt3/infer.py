@@ -1,16 +1,16 @@
 """High-level inference pipeline and record I/O for AstroPTv3.
 
 Exposes the six core ML primitives over a uniform ``(given, targets)`` span
-contract, keeping physical normalization, cropping, spiral ordering, and exact
-inversion inside the boundary:
+contract, keeping survey preprocessing and inversion of the learned flow inside
+the boundary:
 
 - ``inspect``  checkpoint capability manifest (no weights needed)
 - ``nll``      normalized-token NLL (total, per-modality, per-token, optional grad)
-- ``predict``  zero-shot scalar GMM/categorical readout or 1-step teacher-forced
+- ``predict``  zero-shot scalar GMM/categorical readout or full-span teacher-forced
                reconstruction (optional grad)
 - ``generate`` autoregressive ancestral sampling into physical units
 - ``embed``    hidden-state extraction (scalar-free by default) & query states
-- ``encode`` / ``decode`` direct physical <-> JetFormerFlow latent bijection
+- ``encode`` / ``decode`` invertible mapping between preprocessed tokens and JetFormerFlow latents
 """
 
 from __future__ import annotations
@@ -1064,8 +1064,9 @@ class AstroPTPipeline:
           ``<|begin_t|>`` for each scalar target (continuous GMM quantiles,
           component centers, entropy and a weight/separation heuristic for
           multimodality; or categorical probabilities).
-        - ``teacher_forced=True``: 1-step teacher-forced readout for scalars
-          and/or patch modalities (inverted to physical flux + residuals).
+        - ``teacher_forced=True``: read out the next latent token given observed
+          latents. Patch predictions are inverted over the whole span: physical
+          residuals are reconstructions, not causal next-patch forecast errors.
         """
         _validate_positive_int(batch_size, "batch_size")
         _validate_positive_int(n_mc, "n_mc")
@@ -1108,7 +1109,7 @@ class AstroPTPipeline:
         if non_scalar:
             raise ValueError(
                 f"zero-shot predict only supports scalar targets, got {non_scalar}; "
-                "pass teacher_forced=True for 1-step reconstruction or use generate() for rollout"
+                "pass teacher_forced=True for full-span reconstruction or use generate() for rollout"
             )
 
         # Build independent marginal query sequences ending in <|begin_{target}|>.
@@ -1859,7 +1860,11 @@ class AstroPTPipeline:
         meta: Mapping[str, Any] | None = None,
         grad: bool = False,
     ) -> torch.Tensor:
-        """Invert JetFormerFlow latent ``z`` (``[T, D]`` or ``[B, T, D]``) to physical flux."""
+        """Decode ``[T, D]`` or ``[B, T, D]`` latents to preprocessed flux in physical units.
+
+        For SDSS, pass the original wavelength grid in ``meta['lambda']``.
+        Cropped, clamped or noise-filled measurements cannot be recovered.
+        """
         self.model.eval()
         _validate_modalities([modality], self.registry)
         if modality not in self.model.flows:

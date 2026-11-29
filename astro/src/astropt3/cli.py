@@ -4,7 +4,7 @@ Exposes the five model-side inference verbs:
 
 - ``astropt inspect``  checkpoint capabilities (modalities, units, norm knees)
 - ``astropt nll``      normalized-token NLL (total, per-modality, per-token)
-- ``astropt predict``  zero-shot scalar GMM/categorical posteriors or 1-step recon
+- ``astropt predict``  zero-shot scalar posteriors or full-span reconstruction
 - ``astropt generate`` autoregressive sampling into physical units (+ plots)
 - ``astropt embed``    hidden-state embeddings (scalar-free by default)
 
@@ -479,12 +479,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_nll.set_defaults(func=_cmd_nll)
 
     # predict
-    p_pred = sub.add_parser("predict", help="Zero-shot scalar GMM/categorical posteriors or 1-step recon")
+    p_pred = sub.add_parser("predict", help="Zero-shot scalar posteriors or full-span reconstruction")
     _add_model_args(p_pred)
     _add_common_io_args(p_pred, input_required=True)
     p_pred.add_argument("--target", action="append", required=True, help="target modality name(s)")
     p_pred.add_argument("--given", action="append", default=None, help="conditioning modality name(s); pass '' for unconditional")
-    p_pred.add_argument("--teacher-forced", action="store_true", help="1-step teacher-forced readout (supports patch reconstruction)")
+    p_pred.add_argument("--teacher-forced", action="store_true", help="use observed spans; patch predictions are decoded jointly, not physical next-patch forecasts")
     p_pred.add_argument("--n-mc", type=int, default=512, help="Monte Carlo draws for physical-space GMM quantiles")
     p_pred.add_argument("--seed", type=int, default=0)
     p_pred.add_argument("--plot", action="store_true", help="render quicklook PNGs for teacher-forced patch reconstructions")

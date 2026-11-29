@@ -23,8 +23,8 @@ model inference over local Parquet/NPZ files or in-memory MMU record dicts.
    ```bash
    astropt inspect --checkpoint <hf_ckpt_dir>
    ```
-2. **Check GPU availability** (`nvidia-smi`); pass `--device cuda` when available
-   (defaults to `cuda` + `bfloat16` if present, else `cpu` + `float32`).
+2. **Check GPU availability** (`nvidia-smi`). On shared hosts, pin your allocated GPU with
+   `CUDA_VISIBLE_DEVICES` before using `--device cuda`. Use `--device cpu` if no GPU is allocated.
 3. **Batch over objects**: pass a Parquet/NPZ table to one CLI call (or keep one
    `AstroPTPipeline` instance alive in Python). Never invoke the CLI inside a
    per-galaxy shell loop.
@@ -39,10 +39,10 @@ to stdout and write bulk outputs to Parquet/NPZ/PNG on disk.
 | :--- | :--- | :--- | :--- |
 | **Inspect** | `astropt inspect` | `pipe.inspect()` | Checkpoint modalities, `record_keys`, bands/grids, norm knees |
 | **Token NLL** | `astropt nll` | `pipe.nll(..., per_token, grad)` | Conditional NLL of normalized target tokens per object and modality, with optional per-token contributions and gradients |
-| **Predict** | `astropt predict` | `pipe.predict(..., teacher_forced, grad)` | Zero-shot scalar GMM/categorical posteriors at `<\|begin_t\|>`, or 1-step teacher-forced reconstruction |
+| **Predict** | `astropt predict` | `pipe.predict(..., teacher_forced, grad)` | Zero-shot scalar GMM/categorical posteriors at `<\|begin_t\|>`, or full-span teacher-forced reconstruction |
 | **Generate** | `astropt generate` | `pipe.generate(...)` | Sample complete target spans in physical units (cross-modal, unconditional, counterfactual) |
 | **Embed** | `astropt embed` | `pipe.embed(..., query_modality)` | Middle-layer (or chosen layer) representations, scalar-free by default |
-| **Biject** | *(Python only)* | `pipe.encode()` / `pipe.decode()` | Exact physical $\leftrightarrow$ `JetFormerFlow` latent $z$ mapping |
+| **Biject** | *(Python only)* | `pipe.encode()` / `pipe.decode()` | Invertible mapping between preprocessed tokens and flow latents. Decoding returns physical units, not discarded raw measurements. |
 
 ## CLI Quick Reference
 

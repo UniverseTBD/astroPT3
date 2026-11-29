@@ -97,7 +97,9 @@ for z_val in z_grid:
 
 ## 5. Neural Residual Subtraction
 
-Model-free residual image/spectrum (neural Sérsic/GALFIT analogue):
+Inspect differences between an observation and its teacher-forced reconstruction.
+The flow uses the whole span; these are not held-out, next-patch errors. Use `generate`
+with the target excluded from `given` if you need an independent prediction.
 
 ```bash
 astropt predict --checkpoint <ckpt> --input targets.parquet \

@@ -55,6 +55,7 @@ invalid/zero pixels, patchify, and spiralise when `config.spiral` is true.
   * **SDSS (`source="sdss"`):** increasing wavelengths in $[3500, 11000]\ \AA$ with
     constant $10^{-4}$ dex $\log_{10}\lambda$ spacing. Raw bins with nonpositive
     wavelengths are padding and are removed from all per-bin fields; NaNs are errors.
+    When decoding SDSS latents, pass the `meta` returned by `encode`: patch-mean positions do not specify individual wavelengths.
 * Converted via $f_\nu[\text{nMgy}] = f_\lambda \lambda^2 \times 9.19\times 10^{-8}$,
   clamped at $\pm 10^4\ \text{nMgy}$, compressed via `arcsinh(f_nu / spectra_norm_divisor)`.
 
@@ -110,7 +111,8 @@ NPZ, JSON manifest, and PNG sidecars in `run.parquet.artifacts/` (likewise for `
     The count is at least one; `multimodal` means `n_modes >= 2`.
   * Categorical: `{t}_pred_class`, `{t}_confidence`, `{t}_entropy`, `{t}_probs`.
   * With `--teacher-forced` on patch targets: `reconstructed.npz` with `predicted`,
-    `observed`, and `residual` (`observed - predicted`) in physical units.
+    `observed`, and `residual` (`observed - predicted`) in physical units after preprocessing.
+    The flow decodes the entire latent span jointly, so later observed patches can affect earlier physical residuals.
 * **`generate` directory:** `samples.npz` (physical arrays `[n, C, H, W]` for
   images, `[n, W]` + `lambda` for spectra), `manifest.json`, optional
   `scalars.parquet`, and optional quicklook `.png`s (`--plot`).
