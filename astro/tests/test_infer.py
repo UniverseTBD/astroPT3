@@ -17,6 +17,7 @@ from astropt3.data.packing import ObjectSequencer, PackedCollator
 from astropt3.data.spectral import DESI_LAMBDA_BINS
 from astropt3.eval.linear_probe import embed_objects
 from astropt3.infer import _summarize_gmm_scalar, load_records, save_records_parquet
+from astropt3.modalities import GMMHead
 
 
 @pytest.fixture(scope="module")
@@ -244,8 +245,6 @@ def test_nll_matches_model_forward_and_supports_per_token(pipeline, tiny_model, 
 
 
 def test_nll_fp16_centered_narrow_gaussian_for_scalar_and_patch(tiny_config):
-    from astropt3.modalities import GMMHead
-
     pipe = AstroPTPipeline(AstroPT3Model(tiny_config).half())
     band = "legacy_north_g"
     targets = ["Z", band]
@@ -278,6 +277,37 @@ def test_nll_fp16_centered_narrow_gaussian_for_scalar_and_patch(tiny_config):
         direct = pipe.model(**batch, compute_loss=True)
     assert direct.modality_losses["Z"].item() == pytest.approx(nll_at_mean)
     assert direct.modality_losses[band].item() == pytest.approx(expected_band)
+
+
+def test_bf16_nll_preserves_float32_observations(tiny_config):
+    model = AstroPT3Model(tiny_config).bfloat16().eval()
+    pipe = AstroPTPipeline(model)
+    band = "legacy_north_g"
+    with torch.no_grad():
+        for name in ("ebv", band):
+            head = model.decoders[name]
+            assert isinstance(head, GMMHead)
+            head.proj.weight.zero_()
+            bias = head.proj.weight.new_zeros(head.k, 1 + 2 * head.d)
+            bias[:, 1:1 + head.d] = 1
+            bias[:, 1 + head.d:] = -7
+            head.proj.bias = torch.nn.Parameter(bias.flatten())
+    # 1.003 and 1.0 round to the same bf16, but are over three sigmas apart.
+    rec = {"ebv": 0.1003, "image": {
+        "flux": torch.full((1, 8, 8), tiny_config.image_norm_divisor * np.sinh(1.003)),
+        "band": ["des-g"],
+    }}
+    expected = 0.5 * np.log(2 * np.pi) - 7 + 0.5 * (0.003 * np.exp(7)) ** 2
+    row = pipe.nll(rec, targets=["ebv", band])["rows"][0]
+    assert row["nll_ebv"] == pytest.approx(expected, abs=1e-3)
+    assert row[f"nll_per_dim_{band}"] == pytest.approx(expected, abs=1e-3)
+    seq = pipe.sequencer.build(rec, only_modalities=["ebv", band])
+    with torch.no_grad():
+        direct = model(**PackedCollator(tiny_config, seq_len=len(seq))([seq]))
+    assert direct.modality_losses["ebv"].item() == pytest.approx(expected, abs=1e-3)
+    assert direct.modality_losses[band].item() / 64 == pytest.approx(expected, abs=1e-3)
+    enc, = pipe.encode(rec, band)
+    torch.testing.assert_close(pipe.decode(enc["z"], band), rec["image"]["flux"])
 
 
 def test_nll_scores_all_normalized_spectrum_dimensions(tiny_config, full_record):

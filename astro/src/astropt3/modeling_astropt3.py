@@ -46,8 +46,8 @@ from transformers.utils.generic import ModelOutput
 from .configuration_astropt3 import AstroPT3Config
 from .flows import FlowCoupling, JetFormerFlow, flow_object_ids, pre_flow_noise_scale
 from .modalities import (
-    Encoder,
     CategoricalHead,
+    Encoder,
     GMMHead,
     PositionEmbedder,
     gmm_nll,
@@ -169,7 +169,7 @@ class AstroPT3Model(SmolLM3PreTrainedModel):
         self.jet_noise_frac = 1.0
         self.post_init()
         for flow in self.flows.values():
-            flow.reset_coupling_outputs()
+            cast(JetFormerFlow, flow).reset_coupling_outputs()
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -250,7 +250,7 @@ class AstroPT3Model(SmolLM3PreTrainedModel):
                 if sigma > 0 and values.numel():
                     values = values + sigma * torch.randn_like(values)
                 z, flow_logdets[name] = flow(
-                    values.to(next(flow.parameters()).dtype),
+                    values,
                     modality_positions[name],
                     flow_object_ids(position_ids, modality_masks[name]),
                 )
@@ -297,16 +297,14 @@ class AstroPT3Model(SmolLM3PreTrainedModel):
                     logits_pi, mu, log_sigma = self.decoders[name](
                         hidden[left_shift_mask(mask)]
                     )
-                    target = modality_values[name].to(mu.dtype)
-                    token_loss = gmm_nll(target, logits_pi, mu, log_sigma)
+                    token_loss = gmm_nll(modality_values[name], logits_pi, mu, log_sigma)
                     pi = torch.softmax(logits_pi, dim=-1)
                     predictions[name] = (pi.unsqueeze(-1) * mu).sum(dim=-2)
                 else:
                     logits_pi, mu, log_sigma = self.decoders[name](
                         hidden[left_shift_mask(mask)]
                     )
-                    target = modality_values[name].to(mu.dtype)  # latent z
-                    nll = gmm_nll(target, logits_pi, mu, log_sigma)
+                    nll = gmm_nll(modality_values[name], logits_pi, mu, log_sigma)
                     token_loss = nll - flow_logdets[name].to(nll.dtype)
                     # z-space mixture mean as the point prediction; inverse
                     # flow (self.flows[name](z, reverse=True)) maps it back.

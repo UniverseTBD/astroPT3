@@ -391,16 +391,10 @@ def save_table_parquet(rows: Sequence[Mapping[str, Any]], path: str | Path) -> P
 # ---------------------------------------------------------------------------
 
 
-def _move_batch(batch: dict[str, Any], device: torch.device, dtype: torch.dtype) -> dict[str, Any]:
+def _move_batch(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    # Observations are density coordinates; only cast inputs to learned projections.
     return {
-        k: (
-            {
-                kk: vv.to(device=device, dtype=dtype if vv.is_floating_point() else None)
-                for kk, vv in v.items()
-            }
-            if isinstance(v, dict)
-            else v.to(device)
-        )
+        k: {m: tensor.to(device) for m, tensor in v.items()} if isinstance(v, dict) else v.to(device)
         for k, v in batch.items()
     }
 
@@ -782,7 +776,7 @@ class AstroPTPipeline:
         packed_rows = collator.pack_rows(chunk)
         row_len = max(sum(len(obj) for obj in row) for row in packed_rows)
         trimmed = PackedCollator(self.config, seq_len=row_len) if row_len < collator.seq_len else collator
-        return packed_rows, _move_batch(trimmed.collate_rows(packed_rows), self.device, self.dtype)
+        return packed_rows, _move_batch(trimmed.collate_rows(packed_rows), self.device)
 
     # ------------------------------------------------------------------
     # 0. inspect
@@ -891,7 +885,7 @@ class AstroPTPipeline:
                     if name not in latents:
                         continue
                     z, ld = flow(
-                        latents[name].to(next(flow.parameters()).dtype),
+                        latents[name],
                         batch["modality_positions"][name],
                         flow_object_ids(batch["position_ids"], batch["modality_masks"][name]),
                     )
@@ -1812,7 +1806,6 @@ class AstroPTPipeline:
 
         mod = self.registry.get_config(modality)
         flow = self.model.flows[modality]
-        flow_dtype = next(flow.parameters()).dtype
         out_list: list[dict[str, Any]] = []
 
         ctx = nullcontext() if grad else torch.no_grad()
@@ -1826,7 +1819,7 @@ class AstroPTPipeline:
                     include_scalars=False,
                     only_modalities=[modality],
                 )
-                vals = seq.values[modality].to(device=self.device, dtype=flow_dtype)
+                vals = seq.values[modality].to(self.device)
                 pos = seq.positions[modality].to(self.device)
                 obj_ids = torch.zeros(len(vals), device=self.device, dtype=torch.long)
                 z, logdet = flow(vals, pos, obj_ids, reverse=False)
@@ -1868,7 +1861,6 @@ class AstroPTPipeline:
             )
         mod = self.registry.get_config(modality)
         flow = self.model.flows[modality]
-        flow_dtype = next(flow.parameters()).dtype
 
         single = z.ndim == 2
         z_batch = z.unsqueeze(0) if single else z
@@ -1902,7 +1894,7 @@ class AstroPTPipeline:
         ctx = nullcontext() if grad else torch.no_grad()
         with ctx:
             toks, _ = flow(
-                z_batch.reshape(batch_n * length, -1).to(device=self.device, dtype=flow_dtype),
+                z_batch.reshape(batch_n * length, -1).to(self.device),
                 pos_flat,
                 torch.arange(batch_n, device=self.device).repeat_interleave(length),
                 reverse=True,
