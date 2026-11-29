@@ -20,6 +20,17 @@ def test_parquet_keeps_sparse_columns(tmp_path, writer, reverse):
     ]
 
 
+def test_generate_absent_band_from_partial_cube(tiny_model, full_record):
+    pipe = AstroPTPipeline(tiny_model)
+    image = full_record["image"]
+    record = {"image": {"band": image["band"][:1], "flux": image["flux"][:1]}}
+    scores = pipe.nll(record)["rows"][0]
+    assert "nll_legacy_north_g" in scores and "nll_legacy_north_r" not in scores
+    result = pipe.generate(record, given=["legacy_north_g"], targets=["legacy_north_r"])
+    target = result["samples"]["obj_0"]["legacy_north_r"]
+    assert target["bands"] == ["des-r"] and "truth" not in target
+
+
 def test_column_map_is_a_simultaneous_rename():
     raw = {"image": {"band": ["rgb-r", "rgb-g", "rgb-b"]}, "x": 1, "y": 2}
     mapped, = load_records(raw, column_map={"galaxy_image": "image", "x": "y", "y": "x"})

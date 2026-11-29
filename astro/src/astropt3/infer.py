@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from .configuration_astropt3 import AstroPT3Config
-from .data.band_registry import RGB_CHANNELS, physical_inverse
+from .data.band_registry import RGB_CHANNELS, physical_inverse, validate_physical_bands
 from .data.nanotron_loader import _stack_nested
 from .data.packing import ObjectSeq, ObjectSequencer, PackedCollator, has_modality
 from .data.scalar_registry import (
@@ -437,6 +437,16 @@ def _apply_overrides(
     return rec
 
 
+def _observed(mod: ModalityConfig, record: dict) -> bool:
+    if not has_modality(mod, record):
+        return False
+    if mod.family == "image" and mod.band is not None:
+        bands = record[mod.record_keys[0]]["band"]
+        validate_physical_bands(bands)
+        return mod.band in bands
+    return True
+
+
 def _validate_modalities(names: Sequence[str], registry) -> list[str]:
     result = []
     seen = set()
@@ -790,7 +800,7 @@ class AstroPTPipeline:
             present = [
                 name
                 for name in self.registry.names()
-                if has_modality(self.registry.get_config(name), rec)
+                if _observed(self.registry.get_config(name), rec)
             ]
             if explicit_targets is None and explicit_given is None:
                 obj_given: list[str] = list(override_names)
@@ -1015,7 +1025,7 @@ class AstroPTPipeline:
                     if name not in cond and name not in target_names:
                         cond.append(name)
                 missing = [
-                    m for m in cond if not has_modality(self.registry.get_config(m), rec)
+                    m for m in cond if not _observed(self.registry.get_config(m), rec)
                 ]
                 if missing:
                     raise ValueError(
@@ -1030,7 +1040,7 @@ class AstroPTPipeline:
                         not self.registry.get_config(name).scalar
                         or name in override_names
                     )
-                    and has_modality(self.registry.get_config(name), rec)
+                    and _observed(self.registry.get_config(name), rec)
                 ]
             base_seq: ObjectSeq | None = None
             if cond:
@@ -1141,10 +1151,10 @@ class AstroPTPipeline:
                         not self.registry.get_config(name).scalar
                         or name in override_names
                     )
-                    and has_modality(self.registry.get_config(name), rec)
+                    and _observed(self.registry.get_config(name), rec)
                 ]
             order = [*cond, *target_names]
-            missing = [m for m in order if not has_modality(self.registry.get_config(m), rec)]
+            missing = [m for m in order if not _observed(self.registry.get_config(m), rec)]
             if missing:
                 raise ValueError(
                     f"record {rec['object_id']!r} is missing required modalities {missing}"
@@ -1352,7 +1362,7 @@ class AstroPTPipeline:
         meta: dict[str, dict[str, Any]] = {}
 
         if given:
-            missing = [m for m in given if not has_modality(self.registry.get_config(m), record)]
+            missing = [m for m in given if not _observed(self.registry.get_config(m), record)]
             if missing:
                 raise ValueError(
                     f"record {record['object_id']!r} is missing conditioning modalities {missing}"
@@ -1368,7 +1378,7 @@ class AstroPTPipeline:
 
         for name in targets:
             mod = self.registry.get_config(name)
-            has_rec = has_modality(mod, record)
+            has_rec = _observed(mod, record)
             k_prefix = prefix_tokens.get(name, 0)
             if k_prefix < 0:
                 raise ValueError(f"prefix_tokens[{name!r}] must be nonnegative, got {k_prefix}")
@@ -1770,7 +1780,7 @@ class AstroPTPipeline:
                 for name in override_names:
                     if name not in cond:
                         cond.append(name)
-                missing = [m for m in cond if not has_modality(self.registry.get_config(m), rec)]
+                missing = [m for m in cond if not _observed(self.registry.get_config(m), rec)]
                 if missing:
                     raise ValueError(
                         f"record {rec['object_id']!r} is missing requested modalities {missing}"
@@ -1781,7 +1791,7 @@ class AstroPTPipeline:
                     for name in self.registry.names()
                     if name != query_modality
                     and (include_scalars or not self.registry.get_config(name).scalar)
-                    and has_modality(self.registry.get_config(name), rec)
+                    and _observed(self.registry.get_config(name), rec)
                 ]
             if not cond and query_modality is None:
                 raise ValueError(f"record {rec['object_id']!r} has no modalities to embed")
@@ -1895,7 +1905,7 @@ class AstroPTPipeline:
         ctx = nullcontext() if grad else torch.no_grad()
         with ctx:
             for rec in recs:
-                if not has_modality(mod, rec):
+                if not _observed(mod, rec):
                     raise ValueError(f"record {rec['object_id']!r} is missing {modality!r}")
                 seq = self.sequencer.build(
                     rec,
