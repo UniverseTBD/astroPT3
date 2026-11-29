@@ -1434,8 +1434,8 @@ class AstroPTPipeline:
                 )
                 vals, pos = tgt_seq.values[name], tgt_seq.positions[name]
                 if mod.family == "spectrum":
-                    lam = torch.as_tensor(record[mod.record_keys[0]]["lambda"], dtype=torch.float32)
-                    meta[name] = {"lambda": lam, "has_truth": True}
+                    lam = torch.as_tensor(record[mod.record_keys[0]]["lambda"], dtype=torch.float32, device="cpu")
+                    meta[name] = {"lambda": lam.detach(), "has_truth": True}
                 elif mod.family == "image":
                     meta[name] = {"image_shape": tgt_seq.image_shapes[name], "has_truth": True}
                 else:
@@ -1453,7 +1453,7 @@ class AstroPTPipeline:
             else:
                 if has_custom_grid:
                     assert wavelength_grids is not None
-                    lam = torch.as_tensor(wavelength_grids[name], dtype=torch.float32)
+                    lam = torch.as_tensor(wavelength_grids[name], dtype=torch.float32, device="cpu").detach()
                     _check_grid(mod.source or "", lam)
                 else:
                     lam = _default_spectrum_grid(mod)

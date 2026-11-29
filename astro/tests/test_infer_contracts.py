@@ -234,10 +234,14 @@ def test_generate_honors_wavelength_grids_and_default_sdss_grid(tiny_config, ima
         **image_only_record,
         "spectrum_sdss": {
             "flux": np.ones(128, dtype=np.float32),
-            "lambda": lam_existing,
+            "lambda": torch.tensor(lam_existing, requires_grad=True),
             "mask": np.zeros(128, dtype=bool),
         },
     }
+    observed = pipe.generate([rec], targets=["spectra"], argmax=True)["samples"][rec["object_id"]]["spectra"]
+    np.testing.assert_array_equal(observed["lambda"], lam_existing)
+    assert observed["values"].shape == (1, 128)
+
     custom_out = pipe.generate(
         [rec],
         targets=["spectra"],
