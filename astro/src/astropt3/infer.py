@@ -31,12 +31,17 @@ import torch.nn.functional as F
 
 from .configuration_astropt3 import AstroPT3Config
 from .data.band_registry import RGB_CHANNELS, physical_inverse, validate_physical_bands
-from .data.nanotron_loader import _stack_nested, decode_rgb_bytes, legacy_south_flux, trim_sdss_padding
+from .data.nanotron_loader import (
+    _stack_nested,
+    decode_rgb_bytes,
+    legacy_south_flux,
+    trim_sdss_padding,
+)
 from .data.packing import ObjectSeq, ObjectSequencer, PackedCollator, has_modality
 from .data.scalar_registry import (
+    _ZERO_WARNING_FLAGS,
     QUALITY_GATES,
     VALID_RANGES,
-    _ZERO_WARNING_FLAGS,
     constrain_scalar_sample,
     scalar_inverse,
 )
@@ -830,10 +835,8 @@ class AstroPTPipeline:
 
         objects: list[ObjectSeq] = []
         per_obj_targets: list[list[str]] = []
-        prepared_recs: list[dict[str, Any]] = []
         for raw_rec in recs:
             rec = _apply_overrides(raw_rec, overrides, self.registry)
-            prepared_recs.append(rec)
             obj_given = list(explicit_given) if explicit_given is not None else []
             for name in override_names:
                 if name not in obj_given and (explicit_targets is None or name not in explicit_targets):
@@ -874,7 +877,6 @@ class AstroPTPipeline:
             for start in range(0, len(objects), batch_size):
                 chunk_objs = objects[start : start + batch_size]
                 chunk_targets = per_obj_targets[start : start + batch_size]
-                chunk_recs = prepared_recs[start : start + batch_size]
                 _, batch = self._collate_chunk(collator, chunk_objs)
 
                 # Flow patch modalities once to recover exact z and logdet without
@@ -921,8 +923,8 @@ class AstroPTPipeline:
                         token_nlls[name] = nll
 
                 # Slice flat modality token NLLs back to individual objects (row-major order).
-                offsets = {m: 0 for m in batch["modality_masks"]}
-                for obj, obj_targets, rec in zip(chunk_objs, chunk_targets, chunk_recs, strict=True):
+                offsets = dict.fromkeys(batch["modality_masks"], 0)
+                for obj, obj_targets in zip(chunk_objs, chunk_targets, strict=True):
                     obj_slices: dict[str, torch.Tensor] = {}
                     for m in obj.values:
                         count = len(obj.values[m])
@@ -1232,7 +1234,7 @@ class AstroPTPipeline:
                         hidden[left_shift_mask(mask)]
                     )
 
-                offsets = {m: 0 for m in batch["modality_masks"]}
+                offsets = dict.fromkeys(batch["modality_masks"], 0)
                 for local_i, (obj, rec) in enumerate(zip(chunk_objs, chunk_recs, strict=True)):
                     idx = start + local_i
                     obj_spans = {}
