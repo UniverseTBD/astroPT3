@@ -193,6 +193,34 @@ def test_nll_matches_model_forward_and_supports_per_token(pipeline, tiny_model, 
     )
 
 
+def test_nll_fp16_centered_narrow_gaussian_for_scalar_and_patch(tiny_config):
+    from astropt3.modalities import GMMHead
+
+    pipe = AstroPTPipeline(AstroPT3Model(tiny_config).half())
+    band = "legacy_north_g"
+    targets = ["Z", band]
+    with torch.no_grad():
+        for name in targets:
+            head = pipe.model.decoders[name]
+            assert isinstance(head, GMMHead)
+            head.proj.weight.zero_()
+            bias = head.proj.weight.new_zeros(head.k, 1 + 2 * head.d)
+            bias[:, 1 + head.d:] = -7  # identical components, centered at zero
+            head.proj.bias = torch.nn.Parameter(bias.flatten())
+        # Nonzero flow logdet, still mapping zero to zero.
+        scale_bias, _ = pipe.model.flows[band].get_parameter("blocks.0.out_proj.bias").chunk(2)
+        scale_bias.fill_(0.125)
+
+    record = {"Z": 0., "ZWARN": 0, "image": {
+        "flux": torch.zeros(1, 8, 8), "band": ["des-g"],
+        "fill_mask": torch.zeros(1, 8, 8, dtype=torch.bool),
+    }}
+    row = pipe.nll(record, targets=targets, seq_len=7)["rows"][0]
+    nll_at_mean = 0.5 * np.log(2 * np.pi) - 7
+    assert row["nll_Z"] == pytest.approx(nll_at_mean)
+    assert row[f"nll_{band}"] == pytest.approx(64 * nll_at_mean - 32 * np.tanh(0.125))
+
+
 def test_nll_multi_row_packing_and_conditional_pmi_and_overrides(
     pipeline, full_record, image_only_record
 ):
