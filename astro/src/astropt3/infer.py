@@ -851,31 +851,27 @@ class AstroPTPipeline:
         for raw_rec in recs:
             rec = _apply_overrides(raw_rec, overrides, self.registry)
             prepared_recs.append(rec)
-            present = [
-                name
-                for name in self.registry.names()
-                if _observed(self.registry.get_config(name), rec)
-            ]
-            if explicit_targets is None and explicit_given is None:
-                obj_given: list[str] = list(override_names)
-                obj_targets = [name for name in present if name not in set(obj_given)]
+            obj_given = list(explicit_given) if explicit_given is not None else []
+            for name in override_names:
+                if name not in obj_given and (explicit_targets is None or name not in explicit_targets):
+                    obj_given.append(name)
+            if explicit_targets is not None:
+                obj_targets = list(explicit_targets)
             else:
-                obj_given = list(explicit_given) if explicit_given is not None else []
-                for name in override_names:
-                    if name not in obj_given and (explicit_targets is None or name not in explicit_targets):
-                        obj_given.append(name)
-                if explicit_targets is not None:
-                    obj_targets = list(explicit_targets)
-                else:
-                    obj_targets = [name for name in present if name not in set(obj_given)]
+                obj_given_set = set(obj_given)
+                obj_targets = [
+                    name
+                    for name in self.registry.names()
+                    if name not in obj_given_set and _observed(self.registry.get_config(name), rec)
+                ]
             if not obj_targets:
                 raise ValueError(f"record {rec['object_id']!r} has no target modalities to score")
-            missing = [m for m in (*obj_given, *obj_targets) if m not in present]
+            order = [*obj_given, *obj_targets]
+            missing = [m for m in order if not _observed(self.registry.get_config(m), rec)]
             if missing:
                 raise ValueError(
                     f"record {rec['object_id']!r} is missing required modalities {missing}"
                 )
-            order = [*obj_given, *obj_targets]
             seq = self.sequencer.build(
                 rec,
                 modality_order=order,

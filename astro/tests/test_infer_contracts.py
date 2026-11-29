@@ -151,3 +151,10 @@ def test_predict_rejects_overridden_targets_and_invalid_sample_counts(tiny_model
             pipe.predict("nonexistent.parquet", targets=["Z"], n_mc=bad)
         with pytest.raises(ValueError, match="n must be"):
             pipe.generate("nonexistent.parquet", targets=["Z"], n=bad)
+
+
+def test_explicit_nll_ignores_bad_unrelated_columns(tiny_model, image_only_record):
+    pipe = AstroPTPipeline(tiny_model)
+    messy = {**image_only_record, "ebv": "N/A"}
+    row = pipe.nll([messy], targets=["legacy_north_g"], given=[])["rows"][0]
+    assert np.isfinite(row["nll_legacy_north_g"])
