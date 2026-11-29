@@ -191,13 +191,13 @@ class _Star:
             elif decoder == "hsc_image":
                 flux = loader._stack_nested(value.get("flux")).astype(np.float32, copy=False)
                 bands = [str(band) for band in value.get("band", ())]
-                if flux.shape != (5, 160, 160) or not np.isfinite(flux).all():
-                    raise ValueError("HSC Wide flux must be a finite (5, 160, 160) cube")
+                if flux.shape != (5, 160, 160):
+                    raise ValueError("HSC Wide flux must be a (5, 160, 160) cube")
                 if bands != [f"hsc-{band}" for band in "grizy"]:
                     raise ValueError("HSC Wide bands must be ordered hsc-g/r/i/z/y")
-                scale = np.asarray(value.get("scale"), dtype=np.float32)
-                if scale.shape != (5,) or not np.allclose(scale, 0.168, rtol=1e-6, atol=0):
-                    raise ValueError("HSC Wide pixel scale must be 0.168 arcsec in all five bands")
+                if value.get("scale") is None:
+                    raise ValueError("raw HSC Wide cutouts require a per-band pixel scale")
+                loader.validate_hsc_calibration(flux, value["scale"])
                 result = {"flux": flux, "band": bands}
             elif decoder == "rgb_png":
                 result = loader.decode_rgb_bytes(value["bytes"], f"{name}:{source_ids[name]}", seed=dequantize_seed)

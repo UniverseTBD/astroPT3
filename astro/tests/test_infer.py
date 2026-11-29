@@ -135,6 +135,25 @@ def test_load_records_handles_nested_pandas_parquet_and_rgb_bytes(tmp_path, full
     assert offsets.min() >= 0 and offsets.max() <= 1 and offsets.std() > 0.25
 
 
+def test_local_hsc_checks_flux_and_supplied_pixel_scale(tiny_config):
+    mod = {"name": "hsc_g", "source": "hsc", "family": "image", "record_keys": ["cutout"],
+           "band": "hsc-g", "input_size": 64, "patch_size": 8, "max_positions": 144}
+    config = AstroPT3Config(**{**tiny_config.to_dict(), "modalities": [mod], "vocab_size": None})
+    pipe = AstroPTPipeline(AstroPT3Model(config))
+    flux = torch.ones(1, 8, 8, requires_grad=True)
+    image = {"flux": flux, "band": ["hsc-g"]}
+    for scale in ([1.0], [0.168, 0.168]):
+        with pytest.raises(ValueError, match="pixel scale"):
+            pipe.nll({"cutout": {**image, "scale": scale}})
+    with pytest.raises(ValueError, match="finite"):
+        pipe.nll({"cutout": {**image, "flux": torch.full_like(flux, torch.nan)}})
+    calibrated, = pipe.encode({"cutout": {**image, "scale": [0.168]}}, "hsc_g", grad=True)
+    decoded, = pipe.encode({"cutout": image}, "hsc_g")  # training records omit scale after validation
+    torch.testing.assert_close(decoded["z"], calibrated["z"])
+    calibrated["z"].sum().backward()
+    assert flux.grad is not None and flux.grad.abs().sum() > 0
+
+
 def test_partial_south_tensor_encodes_like_training(tiny_config):
     mod = {**LEGACY_SOUTH_MODALITIES[1], "record_keys": ["cutout"]}
     config = AstroPT3Config(**{**tiny_config.to_dict(), "modalities": [mod], "vocab_size": None})

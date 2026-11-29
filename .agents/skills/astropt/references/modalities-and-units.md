@@ -22,6 +22,7 @@ after column mapping, default assignment, and conversion to strings: `42` and
   * `flux`: float32 array shaped `(C, H, W)` in native survey flux units.
   * `band`: list of `C` band strings matching `BAND_REGISTRY` or `RGB_CHANNELS`.
   * `fill_mask` *(optional)*: bool array `(C, H, W)` marking invalid/no-data pixels.
+  * For HSC Wide, flux must be finite. If `scale` is supplied, it must give 0.168 arcsec/pixel for each band. Omitting `scale` assumes native HSC sampling.
   * For Legacy South, nonfinite flux becomes zero (the survey's missing-pixel sentinel).
   * *Alternative for RGB composites:* HF-style `{"bytes": <png/jpeg bytes>}` structs
     decode to float32 `(3, H, W)` with bands `["rgb-r", "rgb-g", "rgb-b"]`.
@@ -59,7 +60,7 @@ invalid/zero pixels, patchify, and spiralise when `config.spiral` is true.
 
 The pipeline selects survey rules from the checkpoint's `source` and `record_keys`.
 When loading records separately, use `load_records(..., config=checkpoint_config)`
-for SDSS and Legacy South payloads.
+for HSC, SDSS, and Legacy South payloads.
 
 ### Scalars (`data/scalar_registry.py`)
 Flat numeric columns matching each scalar modality's `record_keys`. Values outside

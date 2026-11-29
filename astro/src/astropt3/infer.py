@@ -36,6 +36,7 @@ from .data.nanotron_loader import (
     decode_rgb_bytes,
     legacy_south_flux,
     trim_sdss_padding,
+    validate_hsc_calibration,
 )
 from .data.packing import ObjectSeq, ObjectSequencer, PackedCollator, has_modality
 from .data.scalar_registry import (
@@ -217,6 +218,8 @@ def _normalize_payload(value: Any, source: str | None, object_id: str) -> Any:
             del out["fill_mask"]
         elif not isinstance(fm, torch.Tensor):
             out["fill_mask"] = _stack_nested(fm).astype(bool, copy=False)
+    if source == "hsc" and out.get("flux") is not None:
+        validate_hsc_calibration(out["flux"], out.get("scale"))
     if source == "legacy_south" and out.get("flux") is not None:
         out["flux"] = legacy_south_flux(out["flux"])
     if source == "sdss" and out.get("lambda") is not None:

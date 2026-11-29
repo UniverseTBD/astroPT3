@@ -22,7 +22,7 @@ from PIL import Image
 
 from ..configuration_astropt3 import AstroPT3Config
 from . import telemetry
-from .band_registry import RGB_CHANNELS
+from .band_registry import BAND_REGISTRY, RGB_CHANNELS
 from .echo import echo_draw, validate_echo_factor
 from .hf_listing import share_hats_metadata, share_hf_listing
 from .packing import ObjectSequencer, PackedCollator
@@ -164,6 +164,20 @@ def decode_legacy_image(value: Any, *, shape: tuple[int, int, int] = IMAGE_SHAPE
     if len(bands) != shape[0]:
         raise ValueError(f"image has {len(bands)} bands, expected {shape[0]}")
     return {"flux": flux, "band": bands}
+
+
+def validate_hsc_calibration(flux, scale):
+    """Native HSC flux must be finite; decoded records may omit their per-band scales."""
+    finite = flux.isfinite().all() if isinstance(flux, torch.Tensor) else np.isfinite(flux).all()
+    if flux.ndim != 3 or not finite:
+        raise ValueError("HSC Wide flux must be a finite channel-first cube")
+    if scale is not None:
+        native_scale = BAND_REGISTRY["hsc-g"][1]
+        if isinstance(scale, torch.Tensor):
+            scale = scale.detach().float().cpu().numpy()
+        scale = np.asarray(scale, dtype=np.float32)
+        if scale.shape != (len(flux),) or not np.allclose(scale, native_scale, rtol=1e-6, atol=0):
+            raise ValueError(f"HSC Wide pixel scale must be {native_scale} arcsec in every supplied band")
 
 
 def legacy_south_flux(flux):
