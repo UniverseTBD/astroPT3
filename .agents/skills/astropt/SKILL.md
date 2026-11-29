@@ -27,7 +27,10 @@ model inference over local Parquet/NPZ files or in-memory MMU record dicts.
    `CUDA_VISIBLE_DEVICES` before using `--device cuda`. Use `--device cpu` if no GPU is allocated.
 3. **Batch over objects**: pass a Parquet/NPZ table to one CLI call (or keep one
    `AstroPTPipeline` instance alive in Python). Never invoke the CLI inside a
-   per-galaxy shell loop.
+   per-galaxy shell loop. Note that `--pool none`, `--per-token`, and
+   `--teacher-forced` hold per-object output arrays in RAM until NPZ export
+   regardless of `--batch-size`; split very large catalogs into shards for those
+   modes.
 
 ## Core Primitives (`(given, targets)` Contract)
 

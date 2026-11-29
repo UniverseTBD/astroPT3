@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 import torch
 from legacy_fixture import record_stream
@@ -255,3 +256,50 @@ def test_image_resize_downsamples_full_frame_and_propagates_fill_mask():
     small = torch.full((3, 64, 64), 0.5)
     with pytest.raises(ValueError, match="smaller than image_resize"):
         sequencer.build({"object_id": "g2", "galaxy_image": {"band": ["rgb-r", "rgb-g", "rgb-b"], "flux": small}})
+
+
+def test_legacy_south_resize_marks_missing_zeros_before_averaging():
+    from astropt3 import AstroPT3Config
+    from astropt3.data.band_registry import physical_normalize
+    from astropt3.data.packing import ObjectSequencer
+    from astropt3.tokenization import unpatchify_image
+
+    south = {
+        "name": "legacy_south_g",
+        "family": "image",
+        "source": "legacy_south",
+        "record_keys": ["legacy_south_image"],
+        "band": "des-g",
+        "token_ids": [169, 170, 171],
+        "input_size": 64,
+        "patch_size": 8,
+        "max_positions": 1,
+        "image_crop": 0,
+        "image_resize": 8,
+    }
+    sequencer = ObjectSequencer(AstroPT3Config(modalities=[south], spiral=False))
+    flux = torch.full((1, 16, 16), 2.0, dtype=torch.float32)
+    flux[0, 0, 1] = 0.0  # one missing zero in the top-left 2x2 block
+    fill_mask = torch.zeros_like(flux, dtype=torch.bool)
+    seq = sequencer.build({"object_id": "s1", "legacy_south_image": {"band": ["des-g"], "flux": flux, "fill_mask": fill_mask}})
+    recovered = unpatchify_image(seq.values["legacy_south_g"], patch_size=8, channels=1, side=8)
+    expected = physical_normalize(torch.nn.functional.avg_pool2d(flux, 2), ["des-g"], divisor=sequencer.image_norm_divisor)
+    torch.testing.assert_close(recovered[0, 1:], expected[0, 1:])
+    torch.testing.assert_close(recovered[0, 0, 1:], expected[0, 0, 1:])
+    assert not torch.isclose(recovered[0, 0, 0], expected[0, 0, 0])  # zero-containing block was noise-filled
+
+
+def test_spectrum_packing_rejects_mismatched_shapes_and_unmasked_nonfinite(sequencer, full_record):
+    lam = full_record["spectrum"]["lambda"]
+    with pytest.raises(ValueError, match="matching 1-D"):
+        sequencer.build({"object_id": "bad_len", "spectrum": {"flux": [1.0], "lambda": lam, "mask": [False]}})
+    with pytest.raises(ValueError, match="matching 1-D"):
+        sequencer.build({"object_id": "bad_2d", "spectrum": {"flux": [[1.0]], "lambda": [[3600.0]], "mask": [[False]]}})
+    bad_flux = full_record["spectrum"]["flux"].copy()
+    bad_mask = np.zeros(len(lam), dtype=bool)
+    bad_flux[10] = np.nan
+    with pytest.raises(ValueError, match="nonfinite flux"):
+        sequencer.build({"object_id": "unmasked_nan", "spectrum": {"flux": bad_flux, "lambda": lam, "mask": bad_mask}})
+    bad_mask[10] = True
+    obj = sequencer.build({"object_id": "masked_nan", "spectrum": {"flux": bad_flux, "lambda": lam, "mask": bad_mask}})
+    assert torch.isfinite(obj.values["spectra"]).all()

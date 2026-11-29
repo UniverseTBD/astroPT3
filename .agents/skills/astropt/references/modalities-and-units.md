@@ -73,8 +73,9 @@ Flat numeric columns matching each scalar modality's `record_keys`. Values outsi
 | Redshift | `Z`, `sdss_Z`, `gwh_redshift`, `provabgs_Z_HP` | $\log(1 + z)$ | `ZWARN == 0` / `sdss_ZWARNING == 0` |
 | Extinction | `ebv`, `legacy_south_ebv` | $\text{ebv} / 0.1$ | — |
 | Flux / photometry | `photometry`, `fiberflux` | $\operatorname{arcsinh}(f / 0.01)$ | — |
-| Stellar mass / gas | `gwh_mass_med_photoz`, `provabgs_LOG_MSTAR`, `gwh_logMH` | $(x - 10) / 2$ | $> -99$ |
-| SFR / sSFR | `gwh_total_sfr_median`, `gwh_total_ssfr_median` | identity / $x + 11$ | `gwh_total_sfr_flag == 0` |
+| Stellar mass (photo-z) | `gwh_mass_med_photoz` | $(x - 10) / 2$ | $> -99$ |
+| Stellar mass / gas | `provabgs_LOG_MSTAR`, `gwh_logMH` | $(x - 10) / 2$ | — |
+| SFR / sSFR | `gwh_total_sfr_median`, `gwh_total_ssfr_median` | identity / $x + 11$ | $> -99$, `gwh_total_sfr_flag == 0` |
 | Galaxy Zoo votes | `gwh_gz_<question>` (joint vector, null answer omitted) | $2x - 1$ | simplex-constrained on sample |
 | Categorical | Any modality with `categories >= 2` | one-hot vector | integer class in $[0, C)$ |
 

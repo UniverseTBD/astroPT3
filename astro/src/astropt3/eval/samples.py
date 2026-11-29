@@ -18,7 +18,6 @@ inverse normalization; display imagery stays RGB and spectra use the
 source-specific f_ν map.
 """
 
-import math
 from pathlib import Path
 
 import numpy as np
@@ -219,10 +218,7 @@ def render_sampled_tokens(
         png = out_dir / f"{name}_{tag}.png"
         if mod.family == "image":
             bands: list[str] = [*RGB_CHANNELS] if mod.band is None else [mod.band]
-            patches_per_side = math.isqrt(tokens.shape[1])
-            if patches_per_side**2 != tokens.shape[1]:
-                raise ValueError(f"{name} has a non-square patch count")
-            side = patches_per_side * mod.patch_size
+            shape = template.image_shapes[name]
             # the checkpoint's own arcsinh knee, so the inverse matches
             # the normalization its training data went through
             divisor = model.config.image_norm_divisor
@@ -237,10 +233,10 @@ def render_sampled_tokens(
                 spiral=spiral,
                 patch_size=mod.patch_size,
                 channels=len(bands),
-                side=side,
+                shape=shape,
             ):
                 return unpatchify_image(
-                    antispiralise(t) if spiral else t, patch_size, channels, side
+                    antispiralise(t) if spiral else t, patch_size, channels, shape
                 )
 
             imgs = physical_inverse(

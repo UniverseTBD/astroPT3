@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Iterable
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
@@ -109,7 +110,7 @@ def _add_model_and_io_args(parser: argparse.ArgumentParser, *, input_required: b
 
 
 def _emit(payload: dict[str, Any]) -> None:
-    print(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2, allow_nan=False))
 
 
 def _table_output_paths(out: Path, default_name: str) -> tuple[Path, Path]:
@@ -117,6 +118,16 @@ def _table_output_paths(out: Path, default_name: str) -> tuple[Path, Path]:
     if out.suffix.lower() in (".parquet", ".pq"):
         return out, out.with_name(f"{out.name}.artifacts")
     return out / default_name, out
+
+
+def _reject_input_overwrite(input_path: str | None, output_paths: Iterable[Path]) -> None:
+    if input_path is None:
+        return
+    src = Path(input_path).resolve()
+    for dst in output_paths:
+        resolved = dst.resolve()
+        if resolved == src or (src.exists() and resolved.exists() and src.samefile(resolved)):
+            raise ValueError(f"refusing to overwrite input file {input_path!r} with output {str(dst)!r}")
 
 
 def _check_plot_dependency(plot: bool) -> None:
@@ -194,6 +205,13 @@ def _cmd_nll(args: argparse.Namespace) -> None:
     targets = _parse_csv_list(args.target)
     if args.per_token and args.out is None:
         raise ValueError("--per-token requires --out to write per_token.npz")
+    pq_path = aux_dir = None
+    if args.out is not None:
+        pq_path, aux_dir = _table_output_paths(Path(args.out), "nll.parquet")
+        planned = [pq_path]
+        if args.per_token:
+            planned.extend((aux_dir / "per_token.npz", aux_dir / "per_token_manifest.json"))
+        _reject_input_overwrite(args.input, planned)
 
     res = _load_pipeline(args).nll(
         args.input,
@@ -207,8 +225,7 @@ def _cmd_nll(args: argparse.Namespace) -> None:
     )
     rows = res["rows"]
     outputs: dict[str, Any] = {}
-    if args.out is not None:
-        pq_path, aux_dir = _table_output_paths(Path(args.out), "nll.parquet")
+    if pq_path is not None and aux_dir is not None:
         outputs["parquet"] = str(save_table_parquet(rows, pq_path))
         if args.per_token:
             outputs.update(_save_per_token_npz(res["per_token"], aux_dir))
@@ -235,10 +252,19 @@ def _cmd_predict(args: argparse.Namespace) -> None:
     targets = _parse_csv_list(args.target)
     if not targets:
         raise ValueError("--target is required")
-    if args.teacher_forced and args.out is None:
+    has_patch_target = False
+    if args.teacher_forced:
         families = {m["name"]: m["family"] for m in inspect_checkpoint(args.checkpoint)["modalities"]}
-        if any(families.get(t) in ("image", "spectrum") for t in targets):
+        has_patch_target = any(families.get(t) in ("image", "spectrum") for t in targets)
+        if has_patch_target and args.out is None:
             raise ValueError("--teacher-forced on patch targets requires --out to write reconstructed.npz")
+    pq_path = aux_dir = None
+    if args.out is not None:
+        pq_path, aux_dir = _table_output_paths(Path(args.out), "predictions.parquet")
+        planned = [pq_path]
+        if has_patch_target:
+            planned.extend((aux_dir / "reconstructed.npz", aux_dir / "reconstructed_manifest.json"))
+        _reject_input_overwrite(args.input, planned)
 
     pipe = _load_pipeline(args)
     res = pipe.predict(
@@ -255,8 +281,7 @@ def _cmd_predict(args: argparse.Namespace) -> None:
     )
     rows = res["rows"]
     outputs: dict[str, Any] = {}
-    if args.out is not None:
-        pq_path, aux_dir = _table_output_paths(Path(args.out), "predictions.parquet")
+    if pq_path is not None and aux_dir is not None:
         outputs["parquet"] = str(save_table_parquet(rows, pq_path))
         if "reconstructed" in res:
             outputs.update(_save_reconstructed_outputs(res["reconstructed"], aux_dir, plot=args.plot))
@@ -305,6 +330,13 @@ def _cmd_generate(args: argparse.Namespace) -> None:
     targets = _parse_csv_list(args.target)
     if not targets:
         raise ValueError("--target is required")
+    if args.input is not None:
+        out_dir = Path(args.out)
+        planned = [out_dir / "samples.npz", out_dir / "manifest.json"]
+        families = {m["name"]: m["family"] for m in inspect_checkpoint(args.checkpoint)["modalities"]}
+        if any(families.get(t) == "scalar" for t in targets):
+            planned.append(out_dir / "scalars.parquet")
+        _reject_input_overwrite(args.input, planned)
 
     records: Any = args.input if args.input is not None else [{"object_id": "generated_0"}]
     res = _load_pipeline(args).generate(
@@ -334,8 +366,16 @@ def _cmd_embed(args: argparse.Namespace) -> None:
     layer = _parse_layer(args.layer)
     pool = None if args.pool == "none" else args.pool
     out_path = Path(args.out)
-    if pool is None and not args.query_modality and out_path.suffix.lower() in (".parquet", ".pq"):
+    is_pooled = bool(args.query_modality) or pool in ("mean", "last")
+    if not is_pooled and out_path.suffix.lower() in (".parquet", ".pq"):
         raise ValueError("--pool none writes per-token arrays to NPZ, not Parquet; pass an .npz path or output directory")
+    if is_pooled:
+        out_file = out_path if out_path.suffix.lower() in (".parquet", ".pq", ".npz") else (out_path / "embeddings.parquet")
+        _reject_input_overwrite(args.input, [out_file])
+    else:
+        npz_path = out_path if out_path.suffix.lower() == ".npz" else (out_path / "embeddings.npz")
+        manifest_path = npz_path.with_name(f"{npz_path.stem}_manifest.json")
+        _reject_input_overwrite(args.input, [npz_path, manifest_path])
 
     res = _load_pipeline(args).embed(
         args.input,
@@ -353,19 +393,15 @@ def _cmd_embed(args: argparse.Namespace) -> None:
 
     outputs: dict[str, Any] = {}
     if "rows" in res:
-        if out_path.suffix.lower() in (".parquet", ".pq"):
-            out_file = save_table_parquet(res["rows"], out_path)
-        elif out_path.suffix.lower() == ".npz":
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            np.savez(out_path, object_id=np.asarray(res["object_ids"]), embeddings=res["embeddings"])
-            out_file = out_path
+        if out_file.suffix.lower() in (".parquet", ".pq"):
+            save_table_parquet(res["rows"], out_file)
         else:
-            out_file = save_table_parquet(res["rows"], out_path / "embeddings.parquet")
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            with out_file.open("wb") as handle:
+                np.savez(handle, object_id=np.asarray(res["object_ids"]), embeddings=res["embeddings"])
         outputs["embeddings"] = str(out_file)
     else:
-        npz_path = out_path if out_path.suffix.lower() == ".npz" else (out_path / "embeddings.npz")
         manifest = {oid: f"obj_{i}" for i, oid in enumerate(res["object_ids"])}
-        manifest_path = npz_path.with_name(f"{npz_path.stem}_manifest.json")
         _write_npz_manifest(npz_path, manifest_path, dict(zip(manifest.values(), res["embeddings"], strict=True)), manifest)
         outputs["embeddings_npz"] = str(npz_path)
         outputs["embeddings_manifest"] = str(manifest_path)

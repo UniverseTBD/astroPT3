@@ -45,9 +45,15 @@ from .data.scalar_registry import (
     quality_flag_passes,
     scalar_inverse,
 )
-from .data.spectral import DESI_LAMBDA_GRID, _check_grid, spectral_inverse
+from .data.spectral import (
+    DESI_LAMBDA_BINS,
+    DESI_LAMBDA_GRID,
+    DESI_LAMBDA_MIN,
+    DESI_LAMBDA_STEP,
+    _check_grid,
+    spectral_inverse,
+)
 from .eval.samples import save_image_png, save_spectra_png
-from .flows import flow_object_ids
 from .generation import generate, sample_gmm
 from .modalities import ModalityConfig, gmm_nll
 from .modeling_astropt3 import AstroPT3Model, left_shift_mask
@@ -89,6 +95,24 @@ _CONTINUOUS_SUMMARY_KEYS = (
     "weights",
     "component_centers_phys",
 )
+
+
+_SPECTRUM_GRIDS: dict[str, dict[str, Any]] = {
+    "desi": {
+        "spacing": "linear",
+        "min_angstrom": DESI_LAMBDA_MIN,
+        "max_angstrom": DESI_LAMBDA_MIN + DESI_LAMBDA_STEP * (DESI_LAMBDA_BINS - 1),
+        "step_angstrom": DESI_LAMBDA_STEP,
+        "n_bins": DESI_LAMBDA_BINS,
+    },
+    "sdss": {
+        "spacing": "log10",
+        "min_angstrom": 3500.0,
+        "max_angstrom": 11000.0,
+        "step_dex": 1e-4,
+        "variable_length": True,
+    },
+}
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +159,9 @@ def inspect_checkpoint(checkpoint_or_config: str | Path | AstroPT3Config) -> dic
                 image_crop=mod.image_crop,
                 image_resize=mod.image_resize,
             )
+        elif mod.family == "spectrum":
+            if mod.source in _SPECTRUM_GRIDS:
+                entry["wavelength_grid"] = dict(_SPECTRUM_GRIDS[mod.source])
         elif mod.family == "scalar":
             entry["kind"] = "categorical" if mod.categories else "continuous"
             if mod.categories:
@@ -514,7 +541,8 @@ def _write_npz_manifest(
     manifest: Mapping[str, Any],
 ) -> None:
     npz_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(npz_path, **arrays)
+    with npz_path.open("wb") as handle:
+        np.savez(handle, **arrays)
     manifest_path.write_text(json.dumps(manifest, indent=2))
 
 
@@ -688,6 +716,13 @@ def _unpatchify_to_physical_spectrum(
     """Invert ``[..., T, D]`` normalized spectrum tokens to physical ``[..., W]`` f_lambda."""
     single = tokens.ndim == 2
     batch_tokens = tokens.unsqueeze(0) if single else tokens
+    if lam.ndim == 2:
+        return torch.stack(
+            [
+                _unpatchify_to_physical_spectrum(tok, mod, row, spectra_norm_divisor=spectra_norm_divisor)
+                for tok, row in zip(batch_tokens, lam, strict=True)
+            ]
+        )
     unpatched = torch.stack([unpatchify_spectrum(t, len(lam)) for t in batch_tokens])
     phys = spectral_inverse(unpatched, lam.to(unpatched.dtype), divisor=spectra_norm_divisor, source=mod.source or "")
     return phys[0] if single else phys
@@ -961,17 +996,12 @@ class AstroPTPipeline:
 
                 _, batch = self._collate_chunk(chunk_objs, seq_len)
 
-                # Flow patch modalities once to recover exact z and logdet without duplicating flow compute.
-                latents = dict(batch["modality_values"])
-                logdets: dict[str, torch.Tensor] = {}
-                for name, flow in self.model.flows.items():
-                    if name in latents:
-                        latents[name], logdets[name] = flow(
-                            latents[name],
-                            batch["modality_positions"][name],
-                            flow_object_ids(batch["position_ids"], batch["modality_masks"][name]),
-                        )
-
+                latents, _, logdets = self.model.flow_modalities(
+                    batch["modality_values"],
+                    batch["modality_masks"],
+                    batch["modality_positions"],
+                    batch["position_ids"],
+                )
                 hidden = self.model(
                     input_ids=batch["input_ids"],
                     position_ids=batch["position_ids"],
@@ -983,16 +1013,12 @@ class AstroPTPipeline:
                 ).last_hidden_state
 
                 needed = {m for tlist in chunk_targets for m in tlist}
-                token_nlls: dict[str, torch.Tensor] = {}
-                for name in sorted(needed):
-                    h_pred = hidden[left_shift_mask(batch["modality_masks"][name])]
-                    if name in self.model.categorical_names:
-                        logits = self.model.decoders[name](h_pred).float()
-                        token_nlls[name] = F.cross_entropy(logits, latents[name].argmax(dim=-1), reduction="none")
-                    else:
-                        logits_pi, mu, log_sigma = self.model.decoders[name](h_pred)
-                        nll = gmm_nll(latents[name], logits_pi, mu, log_sigma)
-                        token_nlls[name] = nll - logdets[name].to(nll.dtype) if name in logdets else nll
+                token_nlls = {
+                    name: self.model.score_modality_tokens(
+                        name, hidden, batch["modality_masks"][name], latents[name], logdets.get(name)
+                    )[0]
+                    for name in sorted(needed)
+                }
 
                 offsets = dict.fromkeys(batch["modality_masks"], 0)
                 for obj, obj_targets in zip(chunk_objs, chunk_targets, strict=True):
@@ -1124,38 +1150,26 @@ class AstroPTPipeline:
         if explicit_given is not None and (overlap := set(target_names) & set(explicit_given)):
             raise ValueError(f"modalities cannot be in both given and targets: {sorted(overlap)}")
 
-        active = (
-            [*target_names, *explicit_given, *override_names]
-            if explicit_given is not None
-            else [*(m for m in self.registry.names() if not self.registry.get_config(m).scalar), *target_names, *override_names]
-        )
-        needed_keys = _needed_record_keys(self.registry, active)
-
-        if teacher_forced:
-            return self._predict_teacher_forced(
-                records,
-                target_names,
-                explicit_given,
-                override_names,
-                overrides=overrides,
-                column_map=column_map,
-                needed_keys=needed_keys,
-                n_mc=n_mc,
-                seed=seed,
-                grad=grad,
-                seq_len=seq_len,
-                batch_size=batch_size,
-            )
-
-        if non_scalar := [t for t in target_names if not self.registry.get_config(t).scalar]:
+        scalar_targets = [t for t in target_names if self.registry.get_config(t).scalar]
+        patch_targets = [t for t in target_names if not self.registry.get_config(t).scalar]
+        if patch_targets and not teacher_forced:
             raise ValueError(
-                f"zero-shot predict only supports scalar targets, got {non_scalar}; "
+                f"zero-shot predict only supports scalar targets, got {patch_targets}; "
                 "pass teacher_forced=True for full-span reconstruction or use generate() for rollout"
             )
 
+        active = (
+            [*patch_targets, *explicit_given, *override_names]
+            if explicit_given is not None
+            else [*(m for m in self.registry.names() if not self.registry.get_config(m).scalar), *override_names]
+        )
+        needed_keys = _needed_record_keys(self.registry, active)
+        registry_pos = {name: i for i, name in enumerate(self.registry.names())}
+
         object_ids: list[str] = []
         predictions: dict[str, dict[str, dict[str, Any]]] = {}
-        tensors_out: dict[str, dict[str, dict[str, torch.Tensor]]] = {}
+        reconstructed: dict[str, dict[str, dict[str, Any]]] = {}
+        tensors_out: dict[str, dict[str, Any]] = {}
         record_idx = 0
 
         with torch.set_grad_enabled(grad):
@@ -1164,18 +1178,24 @@ class AstroPTPipeline:
             ):
                 query_seqs: list[ObjectSeq] = []
                 query_meta: list[tuple[int, str, str]] = []
+                tf_objs: list[ObjectSeq] = []
+                tf_recs: list[dict[str, Any]] = []
                 for raw_rec in rec_chunk:
                     rec = _apply_overrides(raw_rec, overrides, self.registry)
                     oid = rec["object_id"]
                     object_ids.append(oid)
-                    predictions[oid] = {}
                     cond = self._predict_conditioning(rec, target_names, explicit_given, override_names)
-                    base_seq = self._build_seq(rec, cond, missing_label="conditioning") if cond else None
-                    for target in target_names:
-                        token_ids = self.registry.get_config(target).token_ids
-                        assert token_ids is not None
-                        query_seqs.append(_append_begin_token(base_seq, token_ids[0], oid))
-                        query_meta.append((record_idx, oid, target))
+                    if scalar_targets:
+                        predictions[oid] = {}
+                        base_seq = self._build_seq(rec, cond, missing_label="conditioning") if cond else None
+                        for target in scalar_targets:
+                            token_ids = self.registry.get_config(target).token_ids
+                            assert token_ids is not None
+                            query_seqs.append(_append_begin_token(base_seq, token_ids[0], oid))
+                            query_meta.append((record_idx, oid, target))
+                    if patch_targets:
+                        tf_recs.append(rec)
+                        tf_objs.append(self._build_seq(rec, [*cond, *patch_targets]))
                     record_idx += 1
 
                 for start in range(0, len(query_seqs), batch_size):
@@ -1195,92 +1215,26 @@ class AstroPTPipeline:
                                 target,
                                 self.model.decoders[target](h_last),
                                 n_mc=n_mc,
-                                seed=seed + idx * 1009 + target_names.index(target),
+                                seed=seed + idx * 1009 + registry_pos[target],
                                 grad=grad,
                             )
                             predictions[oid][target] = summary
                             if grad_tensors is not None:
                                 tensors_out.setdefault(oid, {})[target] = grad_tensors
 
-        if not object_ids:
-            raise ValueError("no records provided")
-
-        rows = self._flatten_scalar_predictions(object_ids, target_names, predictions)
-        result: dict[str, Any] = {"rows": rows, "predictions": predictions}
-        if grad:
-            result["tensors"] = tensors_out
-        return result
-
-    def _predict_teacher_forced(
-        self,
-        records: Any,
-        target_names: list[str],
-        explicit_given: list[str] | None,
-        override_names: list[str],
-        *,
-        overrides: Mapping[str, Any] | None,
-        column_map: Mapping[str, str] | None,
-        needed_keys: Collection[str],
-        n_mc: int,
-        seed: int,
-        grad: bool,
-        seq_len: int,
-        batch_size: int,
-    ) -> dict[str, Any]:
-        object_ids: list[str] = []
-        predictions: dict[str, dict[str, dict[str, Any]]] = {}
-        reconstructed: dict[str, dict[str, dict[str, Any]]] = {}
-        tensors_out: dict[str, dict[str, Any]] = {}
-        record_idx = 0
-
-        with torch.set_grad_enabled(grad):
-            for rec_chunk in _iter_record_chunks(
-                records, config=self.config, column_map=column_map, needed_keys=needed_keys, chunk_size=batch_size
-            ):
-                chunk_objs: list[ObjectSeq] = []
-                chunk_recs: list[dict[str, Any]] = []
-                for raw_rec in rec_chunk:
-                    rec = _apply_overrides(raw_rec, overrides, self.registry)
-                    oid = rec["object_id"]
-                    object_ids.append(oid)
-                    predictions[oid] = {}
-                    chunk_recs.append(rec)
-                    cond = self._predict_conditioning(rec, target_names, explicit_given, override_names)
-                    chunk_objs.append(self._build_seq(rec, [*cond, *target_names]))
-
-                _, batch = self._collate_chunk(chunk_objs, seq_len)
-                hidden = self.model(**batch, compute_loss=False).last_hidden_state
-                decoded_heads = {
-                    t: self.model.decoders[t](hidden[left_shift_mask(batch["modality_masks"][t])])
-                    for t in target_names
-                }
-
-                offsets = dict.fromkeys(batch["modality_masks"], 0)
-                for obj, rec in zip(chunk_objs, chunk_recs, strict=True):
-                    idx = record_idx
-                    record_idx += 1
-                    obj_spans = _slice_object_spans(obj, offsets)
-
-                    for target in target_names:
-                        s, e = obj_spans[target]
-                        mod = self.registry.get_config(target)
-                        if target in self.model.scalar_names:
-                            head = (
-                                decoded_heads[target][s:e][0]
-                                if target in self.model.categorical_names
-                                else tuple(t[s:e][0] for t in decoded_heads[target])
-                            )
-                            summary, grad_tensors = self._readout_scalar_head(
-                                target,
-                                head,
-                                n_mc=n_mc,
-                                seed=seed + idx * 1009 + target_names.index(target),
-                                grad=grad,
-                            )
-                            predictions[obj.object_id][target] = summary
-                            if grad_tensors is not None:
-                                tensors_out.setdefault(obj.object_id, {})[target] = grad_tensors
-                        else:
+                if tf_objs:
+                    _, batch = self._collate_chunk(tf_objs, seq_len)
+                    hidden = self.model(**batch, compute_loss=False).last_hidden_state
+                    decoded_heads = {
+                        t: self.model.decoders[t](hidden[left_shift_mask(batch["modality_masks"][t])])
+                        for t in patch_targets
+                    }
+                    offsets = dict.fromkeys(batch["modality_masks"], 0)
+                    for obj, rec in zip(tf_objs, tf_recs, strict=True):
+                        obj_spans = _slice_object_spans(obj, offsets)
+                        for target in patch_targets:
+                            s, e = obj_spans[target]
+                            mod = self.registry.get_config(target)
                             lpi, mu, _ = (t[s:e] for t in decoded_heads[target])
                             z_pred = (torch.softmax(lpi, dim=-1).unsqueeze(-1) * mu).sum(dim=-2)
                             tok_pred, _ = self.model.flows[target](
@@ -1316,7 +1270,6 @@ class AstroPTPipeline:
         if not object_ids:
             raise ValueError("no records provided")
 
-        scalar_targets = [t for t in target_names if self.registry.get_config(t).scalar]
         rows = (
             self._flatten_scalar_predictions(object_ids, scalar_targets, predictions)
             if scalar_targets
@@ -1605,7 +1558,7 @@ class AstroPTPipeline:
                     object_ids.append(obj.object_id)
 
                     if query_modality is not None:
-                        features.append(h_obj[-1].cpu().numpy())
+                        features.append(h_obj[-1].cpu().numpy().copy())
                         continue
                     if modality is not None:
                         sel = obj.masks[modality].to(h_obj.device)
@@ -1615,7 +1568,7 @@ class AstroPTPipeline:
                             sel |= m_mask.to(h_obj.device)
                     toks = h_obj[sel]
                     vec = toks.mean(dim=0) if pool == "mean" else (toks[-1] if pool == "last" else toks)
-                    features.append(vec.cpu().numpy())
+                    features.append(vec.cpu().numpy().copy())
 
         if not object_ids:
             raise ValueError("no records provided")
@@ -1701,13 +1654,31 @@ class AstroPTPipeline:
             batch_n, length, _ = z_batch.shape
 
             lam = None
+            grid_pos = None
             if mod.family == "spectrum":
                 if mod.source == "sdss" and (meta is None or meta.get("lambda") is None):
                     raise ValueError("SDSS decode requires the original meta['lambda'] wavelength grid")
                 grid = meta["lambda"] if meta and meta.get("lambda") is not None else _default_spectrum_grid(mod)
                 lam = torch.as_tensor(grid, dtype=torch.float32, device=self.device)
-                if lam.ndim != 1 or (len(lam) + mod.patch_size - 1) // mod.patch_size != length:
-                    raise ValueError("wavelength grid does not match the latent span length")
+                if lam.ndim == 1:
+                    if (len(lam) + mod.patch_size - 1) // mod.patch_size != length:
+                        raise ValueError("wavelength grid does not match the latent span length")
+                    _, lam_mean = patchify_spectrum(torch.zeros_like(lam), lam, mod.patch_size)
+                    grid_pos = normalize_wavelength(lam_mean).unsqueeze(-1).repeat(batch_n, 1)
+                elif lam.ndim == 2 and not single and lam.shape[0] == batch_n:
+                    if (lam.shape[1] + mod.patch_size - 1) // mod.patch_size != length:
+                        raise ValueError("wavelength grid does not match the latent span length")
+                    grid_pos = torch.cat(
+                        [
+                            normalize_wavelength(
+                                patchify_spectrum(torch.zeros_like(row), row, mod.patch_size)[1]
+                            ).unsqueeze(-1)
+                            for row in lam
+                        ],
+                        dim=0,
+                    )
+                else:
+                    raise ValueError("wavelength grid must be 1-D or batched [B, L] matching z")
 
             if positions is not None:
                 pos = positions.to(self.device)
@@ -1719,9 +1690,10 @@ class AstroPTPipeline:
                     pos_flat = pos.reshape(batch_n * length, *expected_single[1:])
                 else:
                     raise ValueError(f"expected positions shaped {expected_single} or {expected_batched}, got {tuple(pos.shape)}")
-            elif lam is not None:
-                _, lam_mean = patchify_spectrum(torch.zeros_like(lam), lam, mod.patch_size)
-                pos_flat = normalize_wavelength(lam_mean).unsqueeze(-1).repeat(batch_n, 1)
+                if grid_pos is not None and not torch.allclose(pos_flat.float(), grid_pos.float(), atol=1e-5, rtol=0.0):
+                    raise ValueError("supplied positions do not match the spectrum wavelength grid")
+            elif grid_pos is not None:
+                pos_flat = grid_pos
             else:
                 pos_flat = torch.arange(length, device=self.device, dtype=torch.long).repeat(batch_n)
 

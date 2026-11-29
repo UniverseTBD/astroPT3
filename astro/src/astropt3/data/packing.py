@@ -240,6 +240,11 @@ class ObjectSequencer:
             flux = flux[region]
             if fill is not None:
                 fill = fill[region]
+        if fill is None:
+            fill = flux == 0
+        elif mod.source == "legacy_south":
+            # Legacy South zeros denote missing pixels even with an explicit mask.
+            fill = fill | (flux == 0)
         resize = mod.image_resize  # 0 keeps the native/cropped size
         if resize:
             h, w = flux.shape[-2:]
@@ -249,15 +254,9 @@ class ObjectSequencer:
                 )
             if (h, w) != (resize, resize):
                 flux = F.interpolate(flux.unsqueeze(0), size=(resize, resize), mode="area").squeeze(0)
-                if fill is not None:
-                    # Any invalid source pixel invalidates the averaged output pixel.
-                    fill = F.interpolate(fill.float().unsqueeze(0), size=(resize, resize), mode="area").squeeze(0) > 0
+                # Any invalid source pixel invalidates the averaged output pixel.
+                fill = F.interpolate(fill.float().unsqueeze(0), size=(resize, resize), mode="area").squeeze(0) > 0
         flux = physical_normalize(flux, bands[selected], divisor=self.image_norm_divisor)
-        if fill is None:
-            fill = flux == 0
-        elif mod.source == "legacy_south":
-            # Legacy South zeros denote missing pixels even with an explicit mask.
-            fill = fill | (flux == 0)
         flux = noise_fill(flux, fill, seed)
         height, width = flux.shape[-2:]
         if self.spiral and height != width:
@@ -274,6 +273,13 @@ class ObjectSequencer:
         flux = torch.as_tensor(spec["flux"], dtype=torch.float32, device="cpu")
         lam = torch.as_tensor(spec["lambda"], dtype=torch.float32, device="cpu")
         mask = torch.as_tensor(spec["mask"], dtype=torch.bool, device="cpu")
+        if flux.ndim != 1 or lam.ndim != 1 or mask.ndim != 1 or not (flux.shape == lam.shape == mask.shape):
+            raise ValueError(
+                f"spectrum modality {name!r} requires matching 1-D flux, lambda, and mask shapes; "
+                f"got {tuple(flux.shape)}, {tuple(lam.shape)}, {tuple(mask.shape)}"
+            )
+        if not torch.isfinite(flux[~mask]).all():
+            raise ValueError(f"spectrum modality {name!r} has nonfinite flux in unmasked bins")
         # Masked and exact-zero bins carry no measurement; zero before normalization
         # so masked garbage never reaches arcsinh, then fill along the local continuum.
         invalid = mask | (flux == 0)

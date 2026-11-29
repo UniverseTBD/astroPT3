@@ -77,6 +77,15 @@ def test_inspect_checkpoint_from_config_pipeline_and_dir(tiny_config, pipeline, 
     assert set(from_cfg["families"]["scalar"]) == {"Z", "ebv", "photometry"}
     z_info = next(m for m in from_cfg["modalities"] if m["name"] == "Z")
     assert z_info["kind"] == "continuous" and z_info["quality_gates"] == {"ZWARN": 0.0}
+    desi_info = next(m for m in from_cfg["modalities"] if m["name"] == "spectra")
+    assert desi_info["wavelength_grid"] == {
+        "spacing": "linear", "min_angstrom": 3600.0, "max_angstrom": 9824.0, "step_angstrom": 0.8, "n_bins": DESI_LAMBDA_BINS
+    }
+    sdss_mod = {**next(m for m in tiny_config.modalities if m["name"] == "spectra"), "source": "sdss", "record_keys": ["spectrum_sdss"]}
+    sdss_info = next(m for m in inspect_checkpoint(_pipe_with(tiny_config, modalities=[sdss_mod]).config)["modalities"] if m["name"] == "spectra")
+    assert sdss_info["wavelength_grid"] == {
+        "spacing": "log10", "min_angstrom": 3500.0, "max_angstrom": 11000.0, "step_dex": 1e-4, "variable_length": True
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -385,10 +394,16 @@ def test_nll_mixed_precision_fp16_bf16_and_full_spectrum_dimensions(tiny_config,
     assert row_bf["nll_ebv"] == pytest.approx(expected_bf, abs=1e-3)
     assert row_bf[f"nll_per_dim_{band}"] == pytest.approx(expected_bf, abs=1e-3)
     seq_bf = pipe_bf.sequencer.build(rec_bf, only_modalities=["ebv", band])
+    batch_bf = PackedCollator(tiny_config, seq_len=len(seq_bf))([seq_bf])
     with torch.no_grad():
-        direct_bf = model_bf(**PackedCollator(tiny_config, seq_len=len(seq_bf))([seq_bf]))
+        direct_bf = model_bf(**batch_bf)
     assert direct_bf.modality_losses["ebv"].item() == pytest.approx(expected_bf, abs=1e-3)
     assert direct_bf.modality_losses[band].item() / 64 == pytest.approx(expected_bf, abs=1e-3)
+    from astropt3.eval import val_loss
+
+    eval_bf = val_loss.evaluate(model_bf, batches=[batch_bf])["modality_losses"]
+    assert eval_bf["ebv"] == pytest.approx(expected_bf, abs=1e-3)
+    assert eval_bf[band] / 64 == pytest.approx(expected_bf, abs=1e-3)
     enc_bf, = pipe_bf.encode(rec_bf, band)
     torch.testing.assert_close(pipe_bf.decode(enc_bf["z"], band), rec_bf["image"]["flux"])
 
@@ -534,6 +549,14 @@ def test_predict_zero_shot_teacher_forced_and_highest_weight_center(pipeline, im
     assert recon["spectra"]["predicted"].shape == (DESI_LAMBDA_BINS,)
     assert np.allclose(recon["spectra"]["residual"], recon["spectra"]["observed"] - recon["spectra"]["predicted"])
 
+    # Mixed teacher_forced patch + scalar targets keep scalar predictions absent-safe and order-invariant
+    mixed_absent = pipeline.predict([image_only_record], targets=["legacy_north_g", "Z"], given=[], teacher_forced=True, n_mc=64, seed=3)
+    assert "Z" in mixed_absent["predictions"][oid] and "legacy_north_g" in mixed_absent["reconstructed"][oid]
+    z_only = pipeline.predict([full_record], targets=["Z"], given=[], n_mc=64, seed=3)["predictions"][full_record["object_id"]]["Z"]
+    mixed_a = pipeline.predict([full_record], targets=["legacy_north_g", "Z"], given=[], teacher_forced=True, n_mc=64, seed=3)["predictions"][full_record["object_id"]]["Z"]
+    mixed_b = pipeline.predict([full_record], targets=["Z", "legacy_north_g"], given=[], teacher_forced=True, n_mc=64, seed=3)["predictions"][full_record["object_id"]]["Z"]
+    assert mixed_a == mixed_b == z_only
+
 
 def test_categorical_scalar_predict_nll_and_generate(tiny_config, image_only_record):
     label = {"name": "review_class", "family": "scalar", "source": "legacy", "record_keys": ["review_class"], "input_size": 4, "categories": 4, "patch_size": 1, "pos_type": "index", "max_positions": 1}
@@ -632,6 +655,50 @@ def test_embed_parity_scalar_exclusion_and_one_layer_query(pipeline, tiny_model,
     ]
     assert embs[0]["layer_index"] == 1 and not np.array_equal(embs[0]["embeddings"], embs[1]["embeddings"])
 
+    # CPU embed copies slices so earlier batch hidden states are freed and no views are retained
+    import gc, weakref
+
+    for kwargs in ({"query_modality": "spectra"}, {"modality": "legacy_north_g", "pool": "last"}, {"modality": "legacy_north_g", "pool": None}):
+        refs: list[weakref.ref] = []
+        first_freed = False
+        orig_fwd = pipe_1l.model.forward
+
+        def spy_forward(*a, _orig=orig_fwd, _refs=refs, **kw):
+            nonlocal first_freed
+            if len(_refs) >= 2:
+                gc.collect()
+                first_freed = _refs[0]() is None
+            out = _orig(*a, **kw)
+            _refs.append(weakref.ref(out.hidden_states[-1]))
+            return out
+
+        seen_bases: list[object] = []
+        orig_asarray = np.asarray
+        is_unpooled = "pool" in kwargs and kwargs["pool"] is None
+        pipe_1l.model.forward = spy_forward
+        if not is_unpooled:
+            import astropt3.infer as infer_mod
+
+            def spy_asarray(obj, *a, _orig=orig_asarray, _bases=seen_bases, **kw):
+                if isinstance(obj, list) and obj and isinstance(obj[0], np.ndarray):
+                    _bases.extend(arr.base for arr in obj)
+                return _orig(obj, *a, **kw)
+
+            infer_mod.np.asarray = spy_asarray  # type: ignore[assignment]
+        try:
+            recs = [image_only_record, {**image_only_record, "object_id": "d1"}, {**image_only_record, "object_id": "d2"}]
+            out = pipe_1l.embed(recs, given=["legacy_north_g"], batch_size=1, **kwargs)
+        finally:
+            pipe_1l.model.forward = orig_fwd
+            if not is_unpooled:
+                infer_mod.np.asarray = orig_asarray  # type: ignore[assignment]
+        gc.collect()
+        assert len(refs) == 3 and first_freed and all(r() is None for r in refs)
+        if is_unpooled:
+            assert all(arr.base is None for arr in out["embeddings"])
+        else:
+            assert len(seen_bases) == 3 and all(base is None for base in seen_bases)
+
 
 def test_encode_decode_roundtrip_batched_positions_and_rectangular_images(pipeline, tiny_config, full_record):
     rec_b = make_record(7, image_only_fraction=0.0)
@@ -659,6 +726,31 @@ def test_encode_decode_roundtrip_batched_positions_and_rectangular_images(pipeli
 
     with pytest.raises(ValueError, match="no JetFormerFlow"):
         pipeline.encode([full_record], modality="Z")
+
+    # Conflicting spectrum positions vs meta['lambda'] are rejected; batched [B, L] SDSS grids decode per object
+    sdss_mod = {**next(m for m in tiny_config.modalities if m["name"] == "spectra"), "source": "sdss", "record_keys": ["spectrum_sdss"]}
+    pipe_sdss = _pipe_with(tiny_config, modalities=[sdss_mod])
+    lam_4k = (4000.0 * 10 ** (np.arange(128) * 1e-4)).astype(np.float32)
+    lam_5k = (5000.0 * 10 ** (np.arange(128) * 1e-4)).astype(np.float32)
+    lam_8k = (8000.0 * 10 ** (np.arange(128) * 1e-4)).astype(np.float32)
+    enc_4k, enc_5k = pipe_sdss.encode(
+        [
+            {"object_id": "s4", "spectrum_sdss": {"flux": np.ones(128, dtype=np.float32), "lambda": lam_4k, "mask": np.zeros(128, dtype=bool)}},
+            {"object_id": "s5", "spectrum_sdss": {"flux": np.ones(128, dtype=np.float32), "lambda": lam_5k, "mask": np.zeros(128, dtype=bool)}},
+        ],
+        "spectra",
+    )
+    with pytest.raises(ValueError, match="positions do not match"):
+        pipe_sdss.decode(enc_4k["z"], "spectra", positions=enc_4k["positions"], meta={"lambda": lam_8k})
+    z_sdss = torch.stack([enc_4k["z"], enc_5k["z"]])
+    pos_sdss = torch.stack([enc_4k["positions"], enc_5k["positions"]])
+    with pytest.raises(ValueError, match="positions do not match"):
+        pipe_sdss.decode(z_sdss, "spectra", positions=pos_sdss, meta={"lambda": lam_4k})
+    with pytest.raises(ValueError, match="1-D or batched"):
+        pipe_sdss.decode(z_sdss, "spectra", meta={"lambda": lam_4k[None, :]})
+    for pos_arg in (pos_sdss, None):
+        dec_pair = pipe_sdss.decode(z_sdss, "spectra", positions=pos_arg, meta={"lambda": np.stack([lam_4k, lam_5k])})
+        torch.testing.assert_close(dec_pair, torch.ones(2, 128), atol=1e-3, rtol=0)
 
     # Rectangular non-spiral image preserves shape across all primitives
     pipe_rect = _pipe_with(tiny_config, spiral=False)

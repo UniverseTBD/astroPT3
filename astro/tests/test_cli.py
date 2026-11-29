@@ -147,14 +147,26 @@ def test_cli_embed_parquet_and_unpooled_npz_and_column_map(capsys, tmp_path, cli
     rows = pq.read_table(emb_pq).to_pylist()
     assert len(rows) == 2 and len(rows[0]["embedding"]) == payload["hidden_size"]
 
+    emb_npz = tmp_path / "emb.NPZ"
+    payload_npz = _run_cli(capsys, [
+        "embed", "--checkpoint", str(cli_env["ckpt"]), "--input", str(cli_env["img_pq"]),
+        "--modality", "legacy_north_g", "--out", str(emb_npz), "--device", "cpu",
+    ])
+    assert Path(payload_npz["outputs"]["embeddings"]) == emb_npz and emb_npz.is_file()
+    assert not emb_npz.with_name("emb.NPZ.npz").exists()
+    with np.load(emb_npz) as arrs:
+        assert arrs["embeddings"].shape == (2, payload_npz["hidden_size"])
+
     renamed_pq = save_records_parquet([{"dr8_id": oid, "img_north": full_record["image"]} for oid in COLLIDING_IDS], tmp_path / "renamed.parquet")
-    tok_npz = tmp_path / "toks.npz"
+    tok_npz = tmp_path / "toks.NPZ"
     payload2 = _run_cli(capsys, [
         "embed", "--checkpoint", str(cli_env["ckpt"]), "--input", str(renamed_pq),
         "--map", "object_id=dr8_id,image=img_north", "--given", "legacy_north_g",
         "--pool", "none", "--out", str(tok_npz), "--device", "cpu",
     ])
     assert payload2["pool"] == "none"
+    assert Path(payload2["outputs"]["embeddings_npz"]) == tok_npz and tok_npz.is_file()
+    assert not tok_npz.with_name("toks.NPZ.npz").exists()
     manifest = json.loads(Path(payload2["outputs"]["embeddings_manifest"]).read_text())
     with np.load(tok_npz) as arrs:
         assert set(manifest) == set(COLLIDING_IDS) and len(arrs.files) == 2 and set(manifest.values()) == set(arrs.files)
@@ -176,16 +188,29 @@ def test_cli_error_exit_and_early_validation(capsys, monkeypatch, tmp_path, cli_
         captured = capsys.readouterr()
         assert err.value.code == 2 and captured.out == "" and "--plot requires matplotlib" in captured.err and not out.exists()
 
-    # Invalid output path combinations fail before loading checkpoint weights
+    # Invalid output path combinations and input-overwrite collisions fail before loading weights
     monkeypatch.setattr(cli.AstroPTPipeline, "from_pretrained", staticmethod(lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not load"))))
     bad_pq = tmp_path / "unpooled.parquet"
+    run_dir = tmp_path / "in_place"
+    run_dir.mkdir()
+    in_nll = run_dir / "nll.parquet"
+    in_pred = run_dir / "predictions.parquet"
+    in_gen = run_dir / "samples.npz"
+    in_emb = run_dir / "emb.NPZ"
+    for path in (in_nll, in_pred, in_gen, in_emb):
+        path.write_bytes(b"original")
     for argv, expected in (
         (["nll", "--checkpoint", str(cli_env["ckpt"]), "--input", str(cli_env["full_pq"]), "--target", "legacy_north_g", "--per-token"], "--per-token requires --out"),
         (["predict", "--checkpoint", str(cli_env["ckpt"]), "--input", str(cli_env["full_pq"]), "--target", "legacy_north_g", "--teacher-forced"], "reconstructed.npz"),
         (["embed", "--checkpoint", str(cli_env["ckpt"]), "--input", str(cli_env["img_pq"]), "--given", "legacy_north_g", "--pool", "none", "--out", str(bad_pq)], "--pool none"),
+        (["nll", "--checkpoint", str(cli_env["ckpt"]), "--input", str(in_nll), "--target", "legacy_north_g", "--out", str(run_dir)], "overwrite input"),
+        (["predict", "--checkpoint", str(cli_env["ckpt"]), "--input", str(in_pred), "--target", "Z", "--out", str(run_dir)], "overwrite input"),
+        (["generate", "--checkpoint", str(cli_env["ckpt"]), "--input", str(in_gen), "--target", "spectra", "--out", str(run_dir)], "overwrite input"),
+        (["embed", "--checkpoint", str(cli_env["ckpt"]), "--input", str(in_emb), "--modality", "legacy_north_g", "--out", str(in_emb)], "overwrite input"),
     ):
         with pytest.raises(SystemExit) as err:
             cli.main(argv)
         captured = capsys.readouterr()
         assert err.value.code == 2 and captured.out == "" and expected in captured.err
     assert not bad_pq.exists()
+    assert all(path.read_bytes() == b"original" for path in (in_nll, in_pred, in_gen, in_emb))
