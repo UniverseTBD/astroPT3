@@ -182,7 +182,7 @@ def _one_hot(classes: int):
 def scalar_valid(name: str, values, record: dict) -> bool:
     """Whether a scalar's raw values pass its range and quality predicates."""
     try:
-        numbers = [float(value) for value in values]
+        numbers = [float(v.detach() if isinstance(v, torch.Tensor) else v) for v in values]
     except (TypeError, ValueError) as error:
         raise ValueError(f"modality {name!r} has a non-numeric value") from error
     low, high = VALID_RANGES.get(name, (-math.inf, math.inf))

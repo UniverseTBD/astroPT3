@@ -38,7 +38,6 @@ import zlib
 from collections.abc import Collection
 from dataclasses import dataclass
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -235,21 +234,20 @@ class ObjectSequencer:
         fill[: len(invalid)] = invalid
         flat = patches.reshape(-1)
         center = None
-        if fill.any() and (~fill).any():
-            # Linearly interpolate across interior masked bins (and hold robust end
-            # medians on leading/tail padding) so noise_fill tracks the local continuum
-            # instead of teaching a zero-flux mode.
-            idx = np.arange(flat.numel())
-            valid_idx = idx[(~fill).numpy()]
-            valid_vals = flat.detach().numpy()[valid_idx]
-            interp = np.interp(
-                idx,
-                valid_idx,
-                valid_vals,
-                left=float(np.median(valid_vals[:16])),
-                right=float(np.median(valid_vals[-16:])),
-            ).astype(np.float32)
-            center = torch.from_numpy(interp).unsqueeze(0)
+        valid = (~fill).nonzero(as_tuple=True)[0]
+        if 0 < len(valid) < len(flat):
+            center = torch.zeros_like(flat)
+            first, last = int(valid[0]), int(valid[-1])
+            # Unlike Tensor.median(), quantile averages the middle pair for even windows.
+            if first:
+                center[:first] = flat[valid[:16]].quantile(0.5)
+            if last + 1 < len(flat):
+                center[last + 1:] = flat[valid[-16:]].quantile(0.5)
+            gaps = fill[first:last].nonzero(as_tuple=True)[0] + first
+            if len(gaps):
+                right = torch.searchsorted(valid, gaps)
+                lo, hi = valid[right - 1], valid[right]
+                center[gaps] = torch.lerp(flat[lo], flat[hi], (gaps - lo) / (hi - lo))
         patches = noise_fill(flat.unsqueeze(0), fill.unsqueeze(0), seed, center=center).view_as(patches)
         positions = normalize_wavelength(lam_mean).unsqueeze(-1)
         return patches, positions
@@ -264,7 +262,14 @@ class ObjectSequencer:
         mod = self.registry.get_config(name)
         if not has_modality(mod, record):
             return None
-        return [float(record[key]) for key in mod.record_keys]
+        raw = [record[key] for key in mod.record_keys]
+        scalars = [v if isinstance(v, torch.Tensor) else float(v) for v in raw]
+        if any(isinstance(v, torch.Tensor) for v in scalars):
+            # Stack scalar tensors rather than copying their values out of the graph.
+            return torch.stack([
+                torch.as_tensor(v, dtype=torch.float32, device="cpu").reshape(()) for v in scalars
+            ])
+        return torch.tensor(scalars, dtype=torch.float32)
 
     def _scalar_tokens(self, name: str, record: dict):
         value = self._scalar_value(name, record)
@@ -273,7 +278,7 @@ class ObjectSequencer:
         # one token of input_size values; per-patch standardization never
         # applies (the mean/std of a single value are degenerate) — the
         # scalar_registry transform is the whole normalization
-        values = scalar_normalize(name, torch.tensor([value], dtype=torch.float32))
+        values = scalar_normalize(name, value.unsqueeze(0))
         return values, torch.zeros(1, dtype=torch.long)
 
     def build(

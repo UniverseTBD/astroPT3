@@ -428,15 +428,18 @@ def _apply_overrides(
                 f"overrides only support scalar modalities; {name!r} has family {mod.family!r}"
             )
         if len(mod.record_keys) == 1:
-            rec[mod.record_keys[0]] = float(raw_val)
+            rec[mod.record_keys[0]] = raw_val
         else:
-            if not isinstance(raw_val, Sequence) or len(raw_val) != len(mod.record_keys):
+            is_vector = isinstance(raw_val, Sequence) or (
+                isinstance(raw_val, (torch.Tensor, np.ndarray)) and raw_val.ndim == 1
+            )
+            if not is_vector or len(raw_val) != len(mod.record_keys):
                 raise ValueError(
                     f"override for {name!r} needs {len(mod.record_keys)} values "
                     f"for keys {list(mod.record_keys)}"
                 )
             for key, val in zip(mod.record_keys, raw_val, strict=True):
-                rec[key] = float(val)
+                rec[key] = val
         for flag, limit in QUALITY_GATES.get(name, {}).items():
             rec[flag] = 0.0 if flag in _ZERO_WARNING_FLAGS else float(limit)
         if not has_modality(mod, rec):

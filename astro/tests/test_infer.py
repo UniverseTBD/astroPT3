@@ -221,6 +221,35 @@ def test_nll_multi_row_packing_and_conditional_pmi_and_overrides(
     assert hyp_a["rows"][0]["nll_total"] != hyp_b["rows"][0]["nll_total"]
 
 
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize("name,keys,physical", [
+    ("Z", ["Z"], 0.4),
+    ("photometry", ["flux_g", "flux_r", "flux_z"], [0.1, 0.2, 0.3]),
+])
+def test_nll_physical_scalar_gradients(pipeline, override, name, keys, physical):
+    def score(value):
+        if override:
+            record, overrides = {}, {name: value}
+        else:
+            record = dict(zip(keys, value.reshape(-1), strict=True), ZWARN=0)
+            overrides = None
+        return pipeline.nll(record, targets=[name], overrides=overrides, seq_len=4, grad=True)["loss"]
+
+    x = torch.tensor(physical, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(score, x, eps=1e-3, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("name,value,message", [
+    ("Z", torch.tensor(-1.), "valid range"),
+    ("photometry", torch.tensor([1., float("nan"), 2.]), "valid range"),
+    ("photometry", torch.ones(2), "needs 3 values"),
+    ("photometry", torch.ones(3, 1), "needs 3 values"),
+])
+def test_nll_rejects_invalid_tensor_overrides(pipeline, name, value, message):
+    with pytest.raises(ValueError, match=message):
+        pipeline.nll({}, targets=[name], overrides={name: value})
+
+
 def test_nll_grad_flows_to_image_and_spectrum_inputs(pipeline, full_record):
     img_flux = torch.tensor(full_record["image"]["flux"], dtype=torch.float32, requires_grad=True)
     spec_flux = torch.tensor(full_record["spectrum"]["flux"], dtype=torch.float32, requires_grad=True)

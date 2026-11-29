@@ -98,6 +98,29 @@ def test_masked_zeroed_padded_spectra_follow_continuum_and_images_noise_filled(s
     assert not torch.equal(other_epoch.values["legacy_north_g"], obj.values["legacy_north_g"])
 
 
+def test_spectral_fill_endpoint_medians_and_gap_gradients(sequencer, full_record):
+    lam = torch.as_tensor(full_record["spectrum"]["lambda"])
+    valid = torch.tensor([2, 4, 8, 10])
+    mask = torch.ones_like(lam, dtype=torch.bool)
+    mask[valid] = False
+    mask[5] = False  # exact zero, not flagged, inside the gap
+
+    def tokens(levels):
+        flux = torch.zeros_like(lam).scatter(0, valid, levels.float())
+        record = {"spectrum": {"flux": flux, "lambda": lam, "mask": mask}}
+        return sequencer.build(record).values["spectra"].flatten()
+
+    levels = torch.tensor([1., 2., 4., 6.], dtype=torch.float64, requires_grad=True)
+    selected = [0, 5, -1]  # leading edge, interior gap, patch tail padding
+    flat = tokens(levels)
+    # Isolated measurements keep sigma at its floor. With the same seed,
+    # subtracting an all-missing record exposes the continuum without noise.
+    center = flat[selected] - tokens(torch.zeros_like(levels))[selected]
+    median = (flat[4] + flat[8]) / 2
+    torch.testing.assert_close(center, torch.stack([median, flat[4].lerp(flat[8], 0.25), median]))
+    assert torch.autograd.gradcheck(lambda x: tokens(x)[selected], levels, eps=1e-3, atol=1e-4)
+
+
 def test_collator_packs_whole_objects(sequencer, tiny_config):
     objs = [sequencer.build(r) for r in record_stream(6)]
     batch = PackedCollator(tiny_config, seq_len=1024)(objs)
