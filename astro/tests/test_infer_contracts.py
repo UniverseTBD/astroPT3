@@ -1,8 +1,10 @@
 """Regression checks for the public inference and interchange contracts."""
 
+import numpy as np
 import pyarrow.parquet as pq
 import pytest
 
+from astropt3 import AstroPTPipeline
 from astropt3.infer import save_records_parquet, save_table_parquet
 
 
@@ -16,3 +18,19 @@ def test_parquet_keeps_sparse_columns(tmp_path, writer, reverse):
     assert table.to_pylist() == [
         {"image_score": None, "spectrum_score": None, **row} for row in rows
     ]
+
+
+def test_embed_excludes_labels_and_query_target(tiny_model, full_record):
+    pipe = AstroPTPipeline(tiny_model)
+    with pytest.raises(ValueError, match="include_scalars"):
+        pipe.embed([full_record], given=["Z"])
+    with pytest.raises(ValueError, match="include_scalars"):
+        pipe.embed([full_record], overrides={"Z": 0.3})
+    assert len(pipe.embed([full_record], given=["Z"], include_scalars=True)["rows"]) == 1
+    with pytest.raises(ValueError, match="query_modality"):
+        pipe.embed([full_record], given=["spectra"], query_modality="spectra")
+    without_spec = {k: v for k, v in full_record.items() if k != "spectrum"}
+    np.testing.assert_array_equal(
+        pipe.embed([full_record], query_modality="spectra")["embeddings"],
+        pipe.embed([without_spec], query_modality="spectra")["embeddings"],
+    )

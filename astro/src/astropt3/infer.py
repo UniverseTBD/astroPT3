@@ -1750,6 +1750,11 @@ class AstroPTPipeline:
             _validate_modalities([query_modality], self.registry)
             if modality is not None:
                 raise ValueError("pass either modality or query_modality, not both")
+        requested = set(explicit_given or ()) | set(override_names)
+        if not include_scalars and any(self.registry.get_config(m).scalar for m in requested):
+            raise ValueError("scalar embedding context requires include_scalars=True")
+        if query_modality in requested:
+            raise ValueError("query_modality cannot also be in the embedding context")
         if pool not in ("mean", "last", None, "none"):
             raise ValueError(f"unsupported pool {pool!r} (expected 'mean', 'last', or None)")
 
@@ -1772,11 +1777,8 @@ class AstroPTPipeline:
                 cond = [
                     name
                     for name in self.registry.names()
-                    if (
-                        include_scalars
-                        or not self.registry.get_config(name).scalar
-                        or name in override_names
-                    )
+                    if name != query_modality
+                    and (include_scalars or not self.registry.get_config(name).scalar)
                     and has_modality(self.registry.get_config(name), rec)
                 ]
             if not cond and query_modality is None:
