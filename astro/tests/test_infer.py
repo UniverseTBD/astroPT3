@@ -221,6 +221,25 @@ def test_nll_fp16_centered_narrow_gaussian_for_scalar_and_patch(tiny_config):
     assert row[f"nll_{band}"] == pytest.approx(64 * nll_at_mean - 32 * np.tanh(0.125))
 
 
+def test_nll_scores_all_normalized_spectrum_dimensions(tiny_config, full_record):
+    # Initial flow only permutes features; zero GMM parameters give a unit Gaussian.
+    model = AstroPT3Model(tiny_config)
+    proj = model.decoders["spectra"].proj
+    assert isinstance(proj, torch.nn.Linear)
+    torch.nn.init.zeros_(proj.weight)
+    pipe = AstroPTPipeline(model)
+    spec = full_record["spectrum"]
+    mask = spec["mask"].copy()
+    mask[:64] = True
+    rec = {**full_record, "spectrum": {**spec, "mask": mask}}
+    tokens = pipe.sequencer.build(rec, only_modalities=["spectra"]).values["spectra"]
+    assert tokens.numel() > len(mask)  # last patch includes tail padding
+    expected = 0.5 * (tokens.square() + np.log(2 * np.pi)).sum(dim=1)
+    result = pipe.nll([rec], targets=["spectra"], given=[], per_token=True)
+    actual = result["per_token"][rec["object_id"]]["spectra"]["token_nll"]
+    np.testing.assert_allclose(actual, expected.numpy(), rtol=1e-6)
+
+
 def test_nll_multi_row_packing_and_conditional_pmi_and_overrides(
     pipeline, full_record, image_only_record
 ):

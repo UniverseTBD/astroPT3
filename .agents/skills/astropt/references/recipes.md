@@ -8,7 +8,8 @@ produced by upstream tools (LSDB, HF Datasets, `astropy`).
 
 ## 1. Survey Anomaly Hunt & Spatial/Spectral Localization
 
-Rank a catalog slice by exact NLL, then inspect localized 2D/1D surprise maps:
+Rank a catalog slice with the same target spans and dimensions by normalized-token
+NLL. The maps show patch contributions, including filled pixels/bins:
 
 ```bash
 astropt nll --checkpoint <ckpt> --input field.parquet \
@@ -29,19 +30,20 @@ Check whether a candidate optical counterpart actually matches a DESI/SDSS
 spectrum (catches chance alignments and blended fibers):
 
 ```bash
-# Unconditional spectrum NLL: -log p(spectra)
+# Unconditional NLL of the normalized spectrum tokens
 astropt nll --checkpoint <ckpt> --input candidates.parquet \
   --given "" --target spectra --out nll_uncond.parquet
 
-# Image-conditioned spectrum NLL: -log p(spectra | images)
+# NLL of the same spectrum tokens, conditioned on images
 astropt nll --checkpoint <ckpt> --input candidates.parquet \
   --given legacy_north_g,legacy_north_r,legacy_north_z \
   --target spectra --out nll_cond.parquet
 ```
 
 Compute $\text{PMI} = \text{nll\_total}_{\text{uncond}} - \text{nll\_total}_{\text{cond}} = \log p(\text{spectra} \mid \text{images}) - \log p(\text{spectra})$.
-Positive PMI supports a true physical association; near-zero or negative PMI
-flags a likely mismatch or fiber contamination.
+Here `spectra` denotes identical normalized target tokens (including fill and pad)
+for the same object in both runs. Positive PMI means the image context raises the
+model's score for this spectrum; it does not establish a physical association.
 
 ---
 
@@ -68,15 +70,15 @@ critic = pipe.nll(
     given=["legacy_north_g", "legacy_north_r", "legacy_north_z", "spectra"],
     overrides={"Z": classical_z_fit},
 )
-# High nll_Z flags a classical fit outside AstroPT's posterior support.
+# High nll_Z means low model density at the fit's normalized redshift.
 ```
 
 ---
 
-## 4. Bayesian Redshift / Hypothesis Profiling
+## 4. Redshift Hypothesis Profiling
 
-Score the **full continuous data likelihood** across a grid of physical
-hypotheses instead of relying on a single scalar token:
+Hold the observed target tokens (including fill and padding) fixed and compare
+their model likelihood under different conditioning redshifts:
 
 ```python
 z_grid = [0.1, 0.3, 0.5, 0.7, 0.9, 1.2]
@@ -88,7 +90,7 @@ for z_val in z_grid:
         overrides={"Z": z_val},
     )
     profile.append((z_val, res["rows"][0]["nll_total"]))
-# Lower nll_total = higher log-evidence log p(obs | Z=z_val).
+# Lower nll_total = higher conditional likelihood for these normalized tokens.
 ```
 
 ---
@@ -134,27 +136,13 @@ eig = h_before - h_after  # higher EIG => higher follow-up value
 
 ---
 
-## 7. Differentiable MAP Denoising & Pixel/Wavelength Attribution
+## 7. Pixel Attribution
 
-Use exact $\nabla_x \log p(x \mid \text{context})$ as a Bayesian prior:
+Compute the sensitivity of the predicted normalized redshift mean to image flux:
 
 ```python
 import torch
 
-x = torch.tensor(noisy_spec_flux, dtype=torch.float32, requires_grad=True)
-opt = torch.optim.Adam([x], lr=1e-2)
-for _ in range(50):
-    opt.zero_grad()
-    rec = {**base_rec, "spectrum": {**base_rec["spectrum"], "flux": x}}
-    prior_nll = pipe.nll([rec], targets=["spectra"], given=img_bands, grad=True)["loss"]
-    data_nll = 0.5 * ((x - y_obs) ** 2 * ivar)[~mask].sum()
-    (data_nll + prior_nll).backward()
-    opt.step()
-```
-
-Or compute pixel attribution of a redshift prediction:
-
-```python
 flux_t = torch.tensor(rec["image"]["flux"], dtype=torch.float32, requires_grad=True)
 out = pipe.predict(
     [{**rec, "image": {**rec["image"], "flux": flux_t}}],

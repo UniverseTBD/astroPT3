@@ -3,7 +3,7 @@
 Exposes the five model-side inference verbs:
 
 - ``astropt inspect``  checkpoint capabilities (modalities, units, norm knees)
-- ``astropt nll``      exact continuous NLL (total, per-modality, per-token)
+- ``astropt nll``      normalized-token NLL (total, per-modality, per-token)
 - ``astropt predict``  zero-shot scalar GMM/categorical posteriors or 1-step recon
 - ``astropt generate`` autoregressive sampling into physical units (+ plots)
 - ``astropt embed``    hidden-state embeddings (scalar-free by default)
@@ -452,7 +452,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.set_defaults(func=_cmd_inspect)
 
     # nll
-    p_nll = sub.add_parser("nll", help="Compute exact per-object / per-token continuous NLL")
+    p_nll = sub.add_parser(
+        "nll",
+        help="Compute normalized-token NLL",
+        description="Score normalized target tokens, including fill values and spectral tail "
+        "padding. This is not a density on raw physical flux.",
+    )
     _add_model_args(p_nll)
     _add_common_io_args(p_nll, input_required=True)
     p_nll.add_argument("--target", action="append", default=None, help="target modality name(s)")

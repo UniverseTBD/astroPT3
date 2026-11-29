@@ -81,11 +81,14 @@ For `nll` and `predict`, a directory `--out run/` puts the table and sidecars
 in `run/`. An explicit `--out run.parquet` writes the table there and puts any
 NPZ, JSON manifest, and PNG sidecars in `run.parquet.artifacts/` (likewise for `.pq`).
 
-* **`nll` Parquet (`nll.parquet`):** `object_id`, `nll_total` (exact sum $-\log p(x_T \mid x_G)$),
+* **`nll` Parquet (`nll.parquet`):** `object_id`, `nll_total` (sum of conditional NLLs for normalized target tokens),
   `n_target_tokens`, plus per target `m`: `nll_{m}` (mean/token), `nll_sum_{m}`,
   `nll_per_dim_{m}` (patch modalities), `n_tokens_{m}`. With `--per-token`:
   `per_token.npz` containing `token_nll`, `map_2d` (antispiralised image patch grid),
-  and `lambda_patch` (spectrum patch mean $\lambda$ in $\AA$).
+  and `lambda_patch` (spectrum patch mean $\lambda$ in $\AA$). Filled image pixels,
+  masked/zero spectral bins and spectral tail padding contribute their fill values.
+  The score includes the patch flow Jacobian, not a raw-flux preprocessing Jacobian;
+  it is not a physical-flux density or a missing-data likelihood.
 * **`predict` Parquet (`predictions.parquet`):** `object_id`, plus per scalar `t`:
   * Continuous: `{t}_mean`, `{t}_std`, `{t}_q16`, `{t}_median`, `{t}_q84`,
     `{t}_map_mode`, `{t}_entropy`, `{t}_n_modes`, `{t}_multimodal`,

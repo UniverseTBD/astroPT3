@@ -2,8 +2,8 @@
 name: astropt
 description: >-
   Run AstroPTv3 multimodal astronomical foundation models on sky-survey records
-  (LegacySurvey, HSC, DESI, SDSS, RGB cutouts, catalog scalars) for exact
-  continuous NLL / anomaly / cross-match PMI scoring, zero-shot GMM and
+  (LegacySurvey, HSC, DESI, SDSS, RGB cutouts, catalog scalars) for normalized-token
+  NLL / anomaly / cross-match PMI scoring, zero-shot GMM and
   categorical posterior prediction, autoregressive image/spectrum/scalar
   generation, hidden-state embedding extraction, and invertible JetFormerFlow
   encoding/decoding. Use whenever analyzing astronomical cutouts, spectra, or
@@ -12,8 +12,8 @@ description: >-
 
 # AstroPT Inference Skill
 
-AstroPTv3 is a continuous, exact-likelihood multimodal foundation model trained
-under uniform random modality ordering. Upstream tools (LSDB, Hugging Face
+AstroPTv3 models the likelihood of normalized tokens under uniform random
+modality ordering. Upstream tools (LSDB, Hugging Face
 Datasets, `astropy`) handle catalog querying and data fetching; AstroPT handles
 model inference over local Parquet/NPZ files or in-memory MMU record dicts.
 
@@ -38,7 +38,7 @@ to stdout and write bulk outputs to Parquet/NPZ/PNG on disk.
 | Primitive | CLI | Python (`AstroPTPipeline`) | What it computes |
 | :--- | :--- | :--- | :--- |
 | **Inspect** | `astropt inspect` | `pipe.inspect()` | Checkpoint modalities, `record_keys`, bands/grids, norm knees |
-| **Exact NLL** | `astropt nll` | `pipe.nll(..., per_token, grad)` | $-\log p(x_T \mid x_G)$ per object, per modality, optional per-token maps & gradients |
+| **Token NLL** | `astropt nll` | `pipe.nll(..., per_token, grad)` | Conditional NLL of normalized target tokens per object and modality, with optional per-token contributions and gradients |
 | **Predict** | `astropt predict` | `pipe.predict(..., teacher_forced, grad)` | Zero-shot scalar GMM/categorical posteriors at `<\|begin_t\|>`, or 1-step teacher-forced reconstruction |
 | **Generate** | `astropt generate` | `pipe.generate(...)` | Sample complete target spans in physical units (cross-modal, unconditional, counterfactual) |
 | **Embed** | `astropt embed` | `pipe.embed(..., query_modality)` | Middle-layer (or chosen layer) representations, scalar-free by default |
@@ -52,7 +52,7 @@ astropt predict --checkpoint <ckpt> --input field.parquet \
   --given legacy_north_g,legacy_north_r,legacy_north_z \
   --target Z,photometry --out posteriors.parquet
 
-# 2. Exact NLL + cross-modal surprise (and 2D/1D per-token anomaly maps)
+# 2. Normalized-token NLL + cross-modal surprise (and 2D/1D per-token anomaly maps)
 astropt nll --checkpoint <ckpt> --input field.parquet \
   --given legacy_north_g,legacy_north_r,legacy_north_z \
   --target spectra --per-token --out nll_out/
@@ -91,7 +91,7 @@ nll  = pipe.nll(records, targets=["spectra"], given=["legacy_north_g"], per_toke
 gen  = pipe.generate(records[:3], targets=["spectra"], given=["legacy_north_g"], n=4, temperature=0.8)
 emb  = pipe.embed(records, modality="legacy_north_g")
 
-# Differentiable prior / attribution (pass torch.Tensor flux with requires_grad=True)
+# Attribute the token score to input flux (pass a torch.Tensor with requires_grad=True)
 res = pipe.nll(records[:1], targets=["legacy_north_g"], grad=True)
 res["loss"].backward()
 ```
@@ -108,10 +108,12 @@ res["loss"].backward()
    `{t}_n_modes`, `{t}_weights`, and `{t}_q16`/`{t}_median`/`{t}_q84`. When two
    modes hold significant mass (e.g., Balmer/Lyman-break photo-$z$ degeneracy),
    report both modes instead of the mixture mean.
-3. **Continuous NLL can be negative**: Flow+GMM NLL is a differential
-   negative log-density, not discrete cross-entropy. Compare NLLs only within
-   the same modality and checkpoint, and use `nll_total` (sum over tokens, not
-   per-token mean) when computing Bayes factors or cross-match PMI.
+3. **NLL scores normalized tokens, not raw physical flux**: Continuous NLL
+   can be negative. It includes the learned flow Jacobian for patches, not a
+   Jacobian for survey preprocessing. Filled pixels/bins and padded spectral
+   tail bins contribute to the score; they are not marginalized out. For
+   context comparisons, keep the checkpoint and target tokens (including fill
+   values and span order) fixed and compare `nll_total`, not per-token means.
 4. **Prevent label leakage**: Keep `--include-scalars` off (the default) when
    extracting embeddings for downstream probes or clustering.
 5. **Respect causal span order**: Conditioning spans (`--given`) always precede
@@ -131,5 +133,5 @@ res["loss"].backward()
 - Input/output schemas, band zeropoints, spectral grids, and scalar transforms:
   [modalities-and-units.md](./references/modalities-and-units.md)
 - Multi-step astrophysics compositions (PMI cross-match check, modality
-  conflicts, hypothesis profiling, EIG follow-up planning, MAP denoising,
-  neural residuals, attribution): [recipes.md](./references/recipes.md)
+  conflicts, hypothesis profiling, EIG follow-up planning, neural residuals,
+  attribution): [recipes.md](./references/recipes.md)

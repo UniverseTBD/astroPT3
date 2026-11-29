@@ -5,7 +5,7 @@ contract, keeping physical normalization, cropping, spiral ordering, and exact
 inversion inside the boundary:
 
 - ``inspect``  checkpoint capability manifest (no weights needed)
-- ``nll``      exact continuous NLL (total, per-modality, per-token, optional grad)
+- ``nll``      normalized-token NLL (total, per-modality, per-token, optional grad)
 - ``predict``  zero-shot scalar GMM/categorical readout or 1-step teacher-forced
                reconstruction (optional grad)
 - ``generate`` autoregressive ancestral sampling into physical units
@@ -787,12 +787,15 @@ class AstroPTPipeline:
         seq_len: int = 4096,
         batch_size: int = 8,
     ) -> dict[str, Any]:
-        """Compute exact per-object (and optional per-token) continuous NLL.
+        """Score normalized target tokens conditioned on ``given``.
 
-        Evaluates ``-log p(targets | given)`` with exact flow logdet and GMM
-        likelihood (or cross-entropy for categorical scalars). Set ``grad=True``
-        to preserve autograd for MAP priors, hypothesis optimization, or
-        gradient attribution.
+        Patch NLL includes the flow log-determinant and every dimension of each
+        patch, including filled pixels/bins and spectral tail padding. It is not
+        a density on raw physical flux: there is no preprocessing Jacobian or
+        marginalization over missing measurements. Continuous scalars are also
+        scored in normalized units; categorical scalars use cross-entropy.
+        Use ``grad=True`` for attribution, or compare ``nll_total`` across
+        contexts for identical target tokens.
         """
         _validate_batch_size(batch_size)
         self.model.eval()
