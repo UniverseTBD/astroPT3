@@ -11,6 +11,8 @@ from legacy_fixture import make_record, nested_frame
 from PIL import Image
 
 from astropt3 import AstroPT3Config, AstroPT3Model, AstroPTPipeline, inspect_checkpoint
+from astropt3.configuration_astropt3 import LEGACY_SOUTH_MODALITIES
+from astropt3.data.nanotron_loader import decode_legacy_south_image
 from astropt3.data.packing import ObjectSequencer, PackedCollator
 from astropt3.data.spectral import DESI_LAMBDA_BINS
 from astropt3.eval.linear_probe import embed_objects
@@ -128,7 +130,50 @@ def test_load_records_handles_nested_pandas_parquet_and_rgb_bytes(tmp_path, full
     rec_rgb = load_records([{"object_id": "rgb_0", "galaxy_image": {"bytes": buf.getvalue()}}])[0]
     assert rec_rgb["galaxy_image"]["band"] == ["rgb-r", "rgb-g", "rgb-b"]
     assert rec_rgb["galaxy_image"]["flux"].shape == (3, 16, 16)
-    assert np.allclose(rec_rgb["galaxy_image"]["flux"], 128.0 / 255.0, atol=1e-4)
+    offsets = rec_rgb["galaxy_image"]["flux"] * 255.0 - 128.0
+    assert offsets.min() >= 0 and offsets.max() <= 1 and offsets.std() > 0.25
+
+
+def test_partial_south_tensor_encodes_like_training(tiny_config):
+    mod = {**LEGACY_SOUTH_MODALITIES[1], "record_keys": ["cutout"]}
+    config = AstroPT3Config(**{**tiny_config.to_dict(), "modalities": [mod], "vocab_size": None})
+    pipe = AstroPTPipeline(AstroPT3Model(config))
+    flux = np.random.default_rng(7).normal(0, 0.01, (4, 160, 160)).astype(np.float32)
+    flux[1, 80, 80:83] = [np.nan, np.inf, -np.inf]
+    decoded = decode_legacy_south_image({"flux": flux, "band": [f"des-{b}" for b in "griz"]})
+    expected, = pipe.encode({"object_id": "S", "cutout": decoded}, modality=mod["name"])
+    red = torch.tensor(flux[1:2], requires_grad=True)
+    local, = pipe.encode({"object_id": "S", "cutout": {"flux": red, "band": ["des-r"]}},
+                         modality=mod["name"], grad=True)
+    torch.testing.assert_close(local["z"], expected["z"])
+    local["z"].sum().backward()
+    assert red.grad is not None and torch.isfinite(red.grad).all() and red.grad.abs().sum() > 0
+    assert not red[0, 80, 80:83].isfinite().any()  # caller input not mutated
+
+
+def test_padded_sdss_tensor_alignment_and_grad(tiny_config):
+    mod = {**next(m for m in tiny_config.modalities if m["name"] == "spectra"),
+           "source": "sdss", "record_keys": ["observed"]}
+    config = AstroPT3Config(**{**tiny_config.to_dict(), "modalities": [mod]})
+    pipe = AstroPTPipeline(AstroPT3Model(config))
+    lam = (4000 * 10 ** (np.arange(64) * 1e-4)).astype(np.float32)
+    flux = torch.linspace(1, 2, 66, requires_grad=True)
+    spec = {"lambda": torch.tensor([-1, *lam, 0]), "flux": flux, "mask": [False] * 66,
+            "ivar": list(range(66))}
+    raw = {"observed": spec}
+    encoded, = pipe.encode(raw, modality="spectra", grad=True)
+    torch.testing.assert_close(encoded["meta"]["lambda"], torch.from_numpy(lam))
+    encoded["z"].sum().backward()
+    assert flux.grad is not None and flux.grad[1:-1].abs().sum() > 0
+    assert flux.grad[0] == flux.grad[-1] == 0
+    local, = load_records(raw, config=config)
+    np.testing.assert_array_equal(local["observed"]["ivar"], np.arange(1, 65))
+    with pytest.raises(ValueError, match="aligned"):
+        load_records({"observed": {**spec, "mask": [False]}}, config=config)
+    # NaNs are malformed wavelengths, not padding to silently drop.
+    spec["lambda"][1] = torch.nan
+    with pytest.raises(NotImplementedError, match="SDSS"):
+        pipe.encode(raw, modality="spectra")
 
 
 def test_load_records_npz_flat_and_batched(tmp_path, full_record):

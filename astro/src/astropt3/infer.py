@@ -15,7 +15,6 @@ inversion inside the boundary:
 
 from __future__ import annotations
 
-import io
 import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
@@ -28,11 +27,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 import torch.nn.functional as F
-from PIL import Image
 
 from .configuration_astropt3 import AstroPT3Config
 from .data.band_registry import RGB_CHANNELS, physical_inverse, validate_physical_bands
-from .data.nanotron_loader import _stack_nested
+from .data.nanotron_loader import _stack_nested, decode_rgb_bytes, legacy_south_flux, trim_sdss_padding
 from .data.packing import ObjectSeq, ObjectSequencer, PackedCollator, has_modality
 from .data.scalar_registry import (
     QUALITY_GATES,
@@ -158,13 +156,7 @@ def _is_missing(value: Any) -> bool:
     return False
 
 
-def _decode_rgb_bytes(raw_bytes: bytes) -> dict[str, Any]:
-    with Image.open(io.BytesIO(raw_bytes)) as img:
-        rgb = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
-    return {"flux": rgb.transpose(2, 0, 1), "band": list(RGB_CHANNELS)}
-
-
-def _normalize_payload(value: Any) -> Any:
+def _normalize_payload(value: Any, source: str | None, object_id: str) -> Any:
     """Normalize Arrow/nested-pandas/Parquet structs into ObjectSequencer payloads."""
     if value is None:
         return None
@@ -185,7 +177,7 @@ def _normalize_payload(value: Any) -> Any:
 
     # HF / galaxies-with-hats PNG bytes struct
     if "bytes" in value and isinstance(value["bytes"], (bytes, bytearray)) and "flux" not in value:
-        return _decode_rgb_bytes(bytes(value["bytes"]))
+        return decode_rgb_bytes(value["bytes"], object_id, seed=0)
 
     out = dict(value)
     if "flux" in out and out["flux"] is not None:
@@ -206,12 +198,17 @@ def _normalize_payload(value: Any) -> Any:
         fm = out["fill_mask"]
         if not isinstance(fm, torch.Tensor):
             out["fill_mask"] = _stack_nested(fm).astype(bool, copy=False)
+    if source == "legacy_south" and out.get("flux") is not None:
+        out["flux"] = legacy_south_flux(out["flux"])
+    if source == "sdss" and out.get("lambda") is not None:
+        return trim_sdss_padding(out)
     return out
 
 
 def _normalize_record(
     raw: Mapping[str, Any],
     index: int,
+    sources_by_key: Mapping[str, str],
     column_map: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     record = dict(raw)
@@ -225,15 +222,13 @@ def _normalize_record(
             record[target_key] = raw[source_col]
         for source_col in set(column_map.values()) - column_map.keys():
             del record[source_col]
+    oid = record.get("object_id")
+    object_id = f"obj_{index}" if _is_missing(oid) or str(oid) == "" else str(oid)
+    record["object_id"] = object_id
     for key, val in list(record.items()):
         if isinstance(val, (Mapping, list)) or hasattr(val, "as_py") or hasattr(val, "to_dict"):
-            if key not in ("object_id",):
-                record[key] = _normalize_payload(val)
-    oid = record.get("object_id")
-    if _is_missing(oid) or str(oid) == "":
-        record["object_id"] = f"obj_{index}"
-    else:
-        record["object_id"] = str(oid)
+            if key != "object_id":
+                record[key] = _normalize_payload(val, sources_by_key.get(key), object_id)
     return record
 
 
@@ -315,9 +310,10 @@ def _load_npz_records(path: Path) -> list[dict[str, Any]]:
 def load_records(
     source: str | Path | Mapping[str, Any] | Iterable[Mapping[str, Any]] | pa.Table | Any,
     *,
+    config: AstroPT3Config | None = None,
     column_map: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Load MMU-schema records from Parquet, NPZ, JSONL, Arrow, DataFrame, or dicts."""
+    """Load MMU records; pass the checkpoint config for source-specific survey decoding."""
     raw_rows: list[Mapping[str, Any]]
     if isinstance(source, (str, Path)):
         path = Path(source)
@@ -351,10 +347,14 @@ def load_records(
     else:
         raw_rows = list(source)
 
+    sources_by_key = {
+        m["record_keys"][0]: m["source"] for m in (config.modalities if config else ())
+        if m["family"] in ("spectrum", "image")
+    }
     records = []
     seen: dict[str, int] = {}
     for i, row in enumerate(raw_rows):
-        record = _normalize_record(row, i, column_map=column_map)
+        record = _normalize_record(row, i, sources_by_key, column_map=column_map)
         oid = record["object_id"]
         if oid in seen:
             raise ValueError(f"duplicate object_id {oid!r} after normalization (rows {seen[oid]} and {i})")
@@ -795,7 +795,7 @@ class AstroPTPipeline:
         """
         _validate_batch_size(batch_size)
         self.model.eval()
-        recs = load_records(records, column_map=column_map)
+        recs = load_records(records, column_map=column_map, config=self.config)
         if not recs:
             raise ValueError("no records provided")
 
@@ -995,7 +995,7 @@ class AstroPTPipeline:
         """
         _validate_batch_size(batch_size)
         self.model.eval()
-        recs = load_records(records, column_map=column_map)
+        recs = load_records(records, column_map=column_map, config=self.config)
         if not recs:
             raise ValueError("no records provided")
 
@@ -1490,7 +1490,7 @@ class AstroPTPipeline:
         self.model.eval()
         if n < 1:
             raise ValueError(f"n must be >= 1, got {n}")
-        recs = load_records(records, column_map=column_map)
+        recs = load_records(records, column_map=column_map, config=self.config)
         if not recs:
             raise ValueError("no records provided")
 
@@ -1635,7 +1635,7 @@ class AstroPTPipeline:
         """Extract hidden-state representations (scalar-free by default)."""
         _validate_batch_size(batch_size)
         self.model.eval()
-        recs = load_records(records, column_map=column_map)
+        recs = load_records(records, column_map=column_map, config=self.config)
         if not recs:
             raise ValueError("no records provided")
 
@@ -1778,7 +1778,7 @@ class AstroPTPipeline:
             raise ValueError(
                 f"modality {modality!r} has no JetFormerFlow (scalar modalities bypass the flow)"
             )
-        recs = load_records(records, column_map=column_map)
+        recs = load_records(records, column_map=column_map, config=self.config)
         if not recs:
             raise ValueError("no records provided")
 

@@ -6,6 +6,7 @@ because nanotron only moves top-level tensors to the device.
 
 from __future__ import annotations
 
+import io
 import math
 import re
 import zlib
@@ -17,14 +18,18 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.distributed as dist
+from PIL import Image
 
 from ..configuration_astropt3 import AstroPT3Config
+from .band_registry import RGB_CHANNELS
 from .echo import echo_draw, validate_echo_factor
 from .hf_listing import share_hats_metadata, share_hf_listing
 from .packing import ObjectSequencer, PackedCollator
 from . import telemetry
 from .telemetry import ANCHOR_METADATA, install_byte_probe, instrument, telemetry_dir
 
+# Independent dequantization draws in each training worker; evaluation uses a fixed seed.
+_DEQUANTIZE = np.random.default_rng()
 IMAGE_SHAPE = (3, 152, 152)
 _MAX_NET_RETRIES = 60
 _MAX_NET_RETRY_WAIT = 120
@@ -161,6 +166,13 @@ def decode_legacy_image(value: Any, *, shape: tuple[int, int, int] = IMAGE_SHAPE
     return {"flux": flux, "band": bands}
 
 
+def legacy_south_flux(flux):
+    """DR10 South uses zero as the missing-pixel sentinel before noise fill."""
+    if isinstance(flux, torch.Tensor):
+        return torch.nan_to_num(flux, nan=0.0, posinf=0.0, neginf=0.0)
+    return np.where(np.isfinite(flux), flux, np.float32(0))
+
+
 def decode_legacy_south_image(value: Any) -> dict:
     """Decode the DR10 South griz cube with Legacy's zero-as-missing rule."""
     image = _as_mapping(value)
@@ -168,8 +180,7 @@ def decode_legacy_south_image(value: Any) -> dict:
     if bands != ["des-g", "des-r", "des-i", "des-z"]:
         raise ValueError(f"Legacy South bands must be ordered des-g/r/i/z, got {bands}")
     decoded = decode_legacy_image(image, shape=(4, 160, 160))
-    flux = decoded["flux"]
-    decoded["flux"] = np.where(np.isfinite(flux), flux, np.float32(0))
+    decoded["flux"] = legacy_south_flux(decoded["flux"])
     return decoded
 
 
@@ -187,6 +198,34 @@ def _decode_spectrum(value: Any) -> dict:
         "lambda": _stack_nested(spec.get("lambda")).astype(np.float32, copy=False),
         "mask": _stack_nested(spec.get("mask")).astype(bool, copy=False),
     }
+
+
+def trim_sdss_padding(spec: dict) -> dict:
+    """Drop nonpositive wavelengths across aligned columns; NaNs must fail grid validation."""
+    keep = ~(spec["lambda"] <= 0)
+    if keep.ndim != 1 or any(spec[k].shape != keep.shape for k in ("flux", "mask")):
+        raise ValueError("SDSS flux, lambda and mask must be aligned 1-D arrays")
+    if keep.all():
+        return spec
+    out = dict(spec)
+    for key, values in spec.items():
+        if isinstance(values, (list, tuple)):
+            values = np.asarray(values)
+        if getattr(values, "shape", None) == keep.shape:
+            if isinstance(keep, torch.Tensor) and not isinstance(values, torch.Tensor):
+                out[key] = values[keep.cpu().numpy()]
+            else:
+                out[key] = values[keep]
+    return out
+
+
+def decode_rgb_bytes(raw: bytes | bytearray, object_id: str, *, seed: int | None) -> dict:
+    """Dequantize each 8-bit RGB sample uniformly within its bin, without clipping."""
+    with Image.open(io.BytesIO(raw)) as png:
+        rgb = np.asarray(png.convert("RGB"), dtype=np.float32)
+    rng = _DEQUANTIZE if seed is None else np.random.default_rng(zlib.crc32(object_id.encode(), seed))
+    rgb = (rgb + rng.random(rgb.shape, dtype=np.float32)) / 255.0
+    return {"flux": rgb.transpose(2, 0, 1), "band": list(RGB_CHANNELS)}
 
 
 def consumer_seed(seed: int, rank: int, worker: int, retry_generation: int) -> int:
