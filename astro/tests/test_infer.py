@@ -118,6 +118,22 @@ def test_parquet_roundtrip_column_map_and_null_fill_mask(tmp_path, tiny_model, f
     pipe = AstroPTPipeline(tiny_model)
     assert pipe.nll(img_pq)["rows"] == pipe.nll(rows)["rows"]
 
+    # Indexed Parquet keeps object_id / mapped ID columns instead of dropping DataFrame index
+    idx_pq = tmp_path / "indexed.parquet"
+    pd.DataFrame({"object_id": ["gal_A", "gal_B"], "Z": [0.1, 0.2]}).set_index("object_id").to_parquet(idx_pq)
+    assert [r["object_id"] for r in load_records(idx_pq)] == ["gal_A", "gal_B"]
+    mapped_idx_pq = tmp_path / "indexed_mapped.parquet"
+    pd.DataFrame({"dr8_id": ["gal_A", "gal_B"], "Z": [0.1, 0.2]}).set_index("dr8_id").to_parquet(mapped_idx_pq)
+    assert [r["object_id"] for r in load_records(mapped_idx_pq, column_map={"object_id": "dr8_id"})] == ["gal_A", "gal_B"]
+
+    # Sparse JSONL allows optional mapped columns to be omitted per row, while rejecting typos
+    jsonl = tmp_path / "sparse.jsonl"
+    jsonl.write_text('{"object_id": "a", "Z": 0.1, "ebv_src": 0.05}\n{"object_id": "b", "Z": 0.2}\n')
+    sparse_recs = load_records(jsonl, column_map={"ebv": "ebv_src"})
+    assert sparse_recs == [{"object_id": "a", "Z": 0.1, "ebv": 0.05}, {"object_id": "b", "Z": 0.2}]
+    with pytest.raises(KeyError, match="ebv_typo"):
+        load_records(jsonl, column_map={"ebv": "ebv_typo"})
+
 
 @pytest.mark.parametrize("writer", [save_records_parquet, save_table_parquet])
 @pytest.mark.parametrize("reverse", [False, True])
@@ -187,13 +203,17 @@ def test_load_records_npz_variants_and_rgb_bytes(tmp_path, full_record):
     rec, = load_records(single_path)
     assert rec["object_id"] == "obj_single" and rec["image"]["flux"].shape == full_record["image"]["flux"].shape
 
-    # Batched NPZ on mapped object_id
+    # Batched NPZ on mapped object_id; batched payloads without an ID array fail clearly
     mapped_npz = tmp_path / "mapped.npz"
     np.savez(mapped_npz, dr8_id=[42, 43], Z=[0.1, 0.2])
     assert load_records(mapped_npz, column_map={"object_id": "dr8_id"}) == [
         {"object_id": "42", "Z": 0.1},
         {"object_id": "43", "Z": 0.2},
     ]
+    unindexed_npz = tmp_path / "unindexed_batch.npz"
+    np.savez(unindexed_npz, image__flux=np.zeros((2, 1, 8, 8), dtype=np.float32), image__band=["des-g"])
+    with pytest.raises(ValueError, match="batched NPZ archive requires a 1-D"):
+        load_records(unindexed_npz)
 
     # Shared vs per-object 1-D subfields when N == len(bands)
     bands = ["des-g", "des-r", "des-z"]
@@ -362,7 +382,12 @@ def test_nll_matches_model_forward_and_supports_per_token(pipeline, tiny_model, 
     assert np.isclose(row["nll_total"], row["nll_sum_legacy_north_g"] + row["nll_sum_spectra"], atol=1e-3)
 
 
-def test_nll_mixed_precision_fp16_bf16_and_full_spectrum_dimensions(tiny_config, full_record):
+def test_nll_mixed_precision_fp16_bf16_and_full_spectrum_dimensions(tiny_config, full_record, saved_checkpoint):
+    # from_pretrained(dtype=bfloat16) keeps RoPE inv_freq in float32
+    loaded_bf = AstroPTPipeline.from_pretrained(saved_checkpoint, device="cpu", dtype=torch.bfloat16)
+    assert loaded_bf.dtype == torch.bfloat16
+    assert loaded_bf.model.model.rotary_emb.inv_freq.dtype == torch.float32
+
     # fp16 narrow Gaussian (no overflow) for scalar and patch
     pipe16 = AstroPTPipeline(AstroPT3Model(tiny_config).half())
     band = "legacy_north_g"

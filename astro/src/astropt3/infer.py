@@ -300,7 +300,7 @@ def _validate_and_project_columns(
 def _record_batch_to_rows(batch: pa.RecordBatch) -> list[dict[str, Any]]:
     if batch.num_columns == 0:
         return [{} for _ in range(batch.num_rows)]
-    return batch.to_pandas(integer_object_nulls=True).to_dict(orient="records")
+    return batch.to_pandas(integer_object_nulls=True, ignore_metadata=True).to_dict(orient="records")
 
 
 def _normalize_record(
@@ -310,27 +310,26 @@ def _normalize_record(
     column_map: Mapping[str, str] | None = None,
     needed_keys: Collection[str] | None = None,
 ) -> dict[str, Any]:
-    if column_map:
-        for target_key, source_col in column_map.items():
-            if source_col not in raw:
-                raise KeyError(
-                    f"column_map requested source column {source_col!r} for {target_key!r}, "
-                    f"but record {index} only has {sorted(raw.keys())}"
-                )
     removed = (set(column_map.values()) - set(column_map.keys())) if column_map else set()
     if needed_keys is None:
         record = dict(raw)
         if column_map:
             for target_key, source_col in column_map.items():
-                record[target_key] = raw[source_col]
+                if source_col in raw:
+                    record[target_key] = raw[source_col]
+                else:
+                    record.pop(target_key, None)
             for source_col in removed:
-                del record[source_col]
+                record.pop(source_col, None)
     else:
-        record = {
-            key: raw[column_map[key]] if column_map and key in column_map else raw[key]
-            for key in needed_keys
-            if (column_map and key in column_map) or (key not in removed and key in raw)
-        }
+        record = {}
+        for key in needed_keys:
+            if column_map and key in column_map:
+                source_col = column_map[key]
+                if source_col in raw:
+                    record[key] = raw[source_col]
+            elif key not in removed and key in raw:
+                record[key] = raw[key]
     oid = record.get("object_id")
     object_id = f"obj_{index}" if _is_missing(oid) or str(oid) == "" else str(oid)
     record["object_id"] = object_id
@@ -382,6 +381,18 @@ def _load_npz_records(path: Path, *, id_column: str) -> list[dict[str, Any]]:
                 }
                 for i in range(n)
             ]
+
+        for k, v in grouped.items():
+            if isinstance(v, dict):
+                flux = v.get("flux")
+                raw_bytes = v.get("bytes")
+                if (isinstance(flux, np.ndarray) and flux.ndim in (2, 4)) or (
+                    isinstance(raw_bytes, np.ndarray) and raw_bytes.ndim >= 1
+                ):
+                    raise ValueError(
+                        f"batched NPZ archive requires a 1-D {id_column!r} array "
+                        f"(or map an ID array via column_map={{'object_id': ...}}); found batched {k!r}"
+                    )
 
         return [
             {
@@ -474,12 +485,18 @@ def _iter_record_chunks(
         if m["family"] in ("spectrum", "image")
     }
     seen: dict[str, int] = {}
+    seen_mapped: set[str] = set()
+    expected_map: Mapping[str, str] | None = None
     index = 0
     for raw_chunk, effective_map in _iter_raw_chunks(
         source, column_map=column_map, needed_keys=needed_keys, chunk_size=chunk_size
     ):
+        if effective_map:
+            expected_map = effective_map
         records: list[dict[str, Any]] = []
         for row in raw_chunk:
+            if effective_map:
+                seen_mapped.update(src for src in effective_map.values() if src in row)
             record = _normalize_record(
                 row, index, sources_by_key, column_map=effective_map, needed_keys=needed_keys
             )
@@ -491,6 +508,13 @@ def _iter_record_chunks(
             records.append(record)
         if records:
             yield records
+    if index > 0 and expected_map:
+        for target_key, source_col in expected_map.items():
+            if source_col not in seen_mapped:
+                raise KeyError(
+                    f"column_map requested source column {source_col!r} for {target_key!r}, "
+                    "which did not appear in any input record"
+                )
 
 
 def load_records(
@@ -873,7 +897,7 @@ class AstroPTPipeline:
             resolved_dtype = _DTYPE_MAP[dtype]
         else:
             resolved_dtype = dtype
-        return cls(AutoModel.from_pretrained(checkpoint).to(device=device, dtype=resolved_dtype).eval())
+        return cls(AutoModel.from_pretrained(checkpoint, dtype=resolved_dtype).to(device=device).eval())
 
     @property
     def device(self) -> torch.device:
@@ -1566,9 +1590,13 @@ class AstroPTPipeline:
                         sel = torch.zeros(length, dtype=torch.bool, device=h_obj.device)
                         for m_mask in obj.masks.values():
                             sel |= m_mask.to(h_obj.device)
-                    toks = h_obj[sel]
-                    vec = toks.mean(dim=0) if pool == "mean" else (toks[-1] if pool == "last" else toks)
-                    features.append(vec.cpu().numpy().copy())
+                    if pool == "last":
+                        last_idx = int(sel.nonzero(as_tuple=True)[0][-1].item())
+                        features.append(h_obj[last_idx].cpu().numpy().copy())
+                    else:
+                        toks = h_obj[sel]
+                        vec = toks.mean(dim=0) if pool == "mean" else toks
+                        features.append(vec.cpu().numpy().copy())
 
         if not object_ids:
             raise ValueError("no records provided")

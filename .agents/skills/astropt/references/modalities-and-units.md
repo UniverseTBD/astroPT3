@@ -9,7 +9,8 @@ normalization divisors for a specific checkpoint.
 ## Input Record / Parquet / NPZ Contract
 
 Every record is an MMU-schema mapping (or Parquet row) keyed by `object_id`
-(auto-assigned `obj_<i>` if missing or empty). IDs must be unique within an input
+(auto-assigned `obj_<i>` if missing or empty; multi-record `.npz` archives must
+include a 1-D `object_id` array or map one via `--map object_id=<key>`). IDs must be unique within an input
 after column mapping, default assignment, and conversion to strings: `42` and
 `"42"` are the same ID. Use `--map target_key=source_col` (CLI) or
 `column_map={...}` (Python) to rename LSDB crossmatch suffixes (e.g.,
