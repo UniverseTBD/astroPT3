@@ -288,7 +288,7 @@ def _load_npz_records(path: Path) -> list[dict[str, Any]]:
                         rec[k] = {
                             sk: (
                                 sv[i]
-                                if isinstance(sv, np.ndarray) and sv.ndim >= 1 and len(sv) == n
+                                if sv.ndim >= (2 if sk == "band" else 1) and len(sv) == n
                                 else sv
                             )
                             for sk, sv in v.items()

@@ -4,7 +4,7 @@ import numpy as np
 import pyarrow.parquet as pq
 import pytest
 
-from astropt3 import AstroPTPipeline
+from astropt3 import AstroPTPipeline, load_records
 from astropt3.infer import save_records_parquet, save_table_parquet
 
 
@@ -18,6 +18,15 @@ def test_parquet_keeps_sparse_columns(tmp_path, writer, reverse):
     assert table.to_pylist() == [
         {"image_score": None, "spectrum_score": None, **row} for row in rows
     ]
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_npz_three_objects_with_three_bands(tmp_path, shared):
+    bands = ["des-g", "des-r", "des-z"]
+    labels = [bands, bands[::-1], bands]
+    path = tmp_path / "three.npz"
+    np.savez(path, object_id=["a", "b", "c"], image__band=bands if shared else labels)
+    assert [r["image"]["band"] for r in load_records(path)] == ([bands] * 3 if shared else labels)
 
 
 def test_embed_excludes_labels_and_query_target(tiny_model, full_record):

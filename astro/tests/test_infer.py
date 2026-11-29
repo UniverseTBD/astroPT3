@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import io
-from pathlib import Path
 
 import numpy as np
-import pyarrow.parquet as pq
 import pytest
 import torch
 from legacy_fixture import make_record, nested_frame
@@ -147,10 +145,8 @@ def test_load_records_npz_flat_and_batched(tmp_path, full_record):
     np.savez(
         batched_path,
         object_id=np.asarray(["a", "b"]),
-        **{
-            "image__flux": np.stack([full_record["image"]["flux"], full_record["image"]["flux"]]),
-            "image__band": np.asarray(full_record["image"]["band"]),
-        },
+        image__flux=np.stack([full_record["image"]["flux"], full_record["image"]["flux"]]),
+        image__band=np.asarray(full_record["image"]["band"]),
     )
     brecs = load_records(batched_path)
     assert [r["object_id"] for r in brecs] == ["a", "b"]
