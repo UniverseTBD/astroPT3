@@ -447,6 +447,11 @@ def _observed(mod: ModalityConfig, record: dict) -> bool:
     return True
 
 
+def _validate_batch_size(batch_size: int) -> None:
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+
+
 def _validate_modalities(names: Sequence[str], registry) -> list[str]:
     result = []
     seen = set()
@@ -777,6 +782,7 @@ class AstroPTPipeline:
         to preserve autograd for MAP priors, hypothesis optimization, or
         gradient attribution.
         """
+        _validate_batch_size(batch_size)
         self.model.eval()
         recs = load_records(records, column_map=column_map)
         if not recs:
@@ -977,6 +983,7 @@ class AstroPTPipeline:
         - ``teacher_forced=True``: 1-step teacher-forced readout for scalars
           and/or patch modalities (inverted to physical flux + residuals).
         """
+        _validate_batch_size(batch_size)
         self.model.eval()
         recs = load_records(records, column_map=column_map)
         if not recs:
@@ -1752,6 +1759,7 @@ class AstroPTPipeline:
         batch_size: int = 8,
     ) -> dict[str, Any]:
         """Extract hidden-state representations (scalar-free by default)."""
+        _validate_batch_size(batch_size)
         self.model.eval()
         recs = load_records(records, column_map=column_map)
         if not recs:

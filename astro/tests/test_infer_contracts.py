@@ -56,6 +56,16 @@ def test_npz_three_objects_with_three_bands(tmp_path, shared):
     assert [r["image"]["band"] for r in load_records(path)] == ([bands] * 3 if shared else labels)
 
 
+@pytest.mark.parametrize("size", [-1, 0])
+def test_reject_invalid_batch_size_before_loading_records(tiny_model, size):
+    pipe = AstroPTPipeline(tiny_model)
+    for call in (pipe.embed, pipe.nll):
+        with pytest.raises(ValueError, match="batch_size"):
+            call("nonexistent.parquet", batch_size=size)
+    with pytest.raises(ValueError, match="batch_size"):
+        pipe.predict("nonexistent.parquet", targets=["Z"], batch_size=size)
+
+
 def test_embed_excludes_labels_and_query_target(tiny_model, full_record):
     pipe = AstroPTPipeline(tiny_model)
     with pytest.raises(ValueError, match="include_scalars"):
