@@ -4,7 +4,7 @@ import numpy as np
 import pyarrow.parquet as pq
 import pytest
 
-from astropt3 import AstroPTPipeline, load_records
+from astropt3 import AstroPT3Config, AstroPT3Model, AstroPTPipeline, load_records
 from astropt3.infer import save_records_parquet, save_table_parquet
 
 
@@ -80,3 +80,27 @@ def test_embed_excludes_labels_and_query_target(tiny_model, full_record):
         pipe.embed([full_record], query_modality="spectra")["embeddings"],
         pipe.embed([without_spec], query_modality="spectra")["embeddings"],
     )
+
+
+def test_override_does_not_unlock_bad_sibling_scalar_sharing_quality_flag(tiny_config, image_only_record):
+    modalities = [
+        *tiny_config.modalities,
+        {"name": "sdss_Z", "family": "scalar", "source": "sdss", "record_keys": ["sdss_Z"],
+         "input_size": 1, "patch_size": 1, "pos_type": "index", "max_positions": 1},
+        {"name": "sdss_vdisp", "family": "scalar", "source": "sdss", "record_keys": ["sdss_VDISP"],
+         "input_size": 1, "patch_size": 1, "pos_type": "index", "max_positions": 1},
+    ]
+    cfg = AstroPT3Config(**{**tiny_config.to_dict(), "modalities": modalities, "vocab_size": None})
+    pipe = AstroPTPipeline(AstroPT3Model(cfg).eval())
+
+    bad_rec = {**image_only_record, "sdss_Z": 0.5, "sdss_VDISP": 200.0, "sdss_ZWARNING": 4.0}
+    row = pipe.nll([bad_rec], overrides={"sdss_Z": 0.3})["rows"][0]
+    assert "nll_sdss_vdisp" not in row
+
+    missing_flag_rec = {**image_only_record, "sdss_Z": 0.5, "sdss_VDISP": 200.0}
+    row_missing = pipe.nll([missing_flag_rec], overrides={"sdss_Z": 0.3})["rows"][0]
+    assert "nll_sdss_vdisp" not in row_missing
+
+    good_rec = {**image_only_record, "sdss_Z": 0.5, "sdss_VDISP": 200.0, "sdss_ZWARNING": 0.0}
+    row_good = pipe.nll([good_rec], overrides={"sdss_Z": 0.3})["rows"][0]
+    assert "nll_sdss_vdisp" in row_good

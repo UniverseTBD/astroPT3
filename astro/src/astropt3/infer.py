@@ -411,6 +411,14 @@ def _move_batch(batch: dict[str, Any], device: torch.device, dtype: torch.dtype)
     }
 
 
+def _flag_passes(record: Mapping[str, Any], flag: str, limit: float) -> bool:
+    raw = record.get(flag)
+    if raw is None:
+        return False
+    val = float(raw.detach() if isinstance(raw, torch.Tensor) else raw)
+    return val == limit if flag in _ZERO_WARNING_FLAGS else val <= limit
+
+
 def _apply_overrides(
     record: dict[str, Any],
     overrides: Mapping[str, Any] | None,
@@ -419,6 +427,8 @@ def _apply_overrides(
     if not overrides:
         return record
     rec = dict(record)
+    touched_flags: set[str] = set()
+    overridden_keys: set[str] = set()
     for name, raw_val in overrides.items():
         if name not in registry.modalities:
             raise ValueError(f"override modality {name!r} is not in checkpoint config")
@@ -427,10 +437,13 @@ def _apply_overrides(
             raise ValueError(
                 f"overrides only support scalar modalities; {name!r} has family {mod.family!r}"
             )
+        overridden_keys.update(mod.record_keys)
         if len(mod.record_keys) == 1:
             rec[mod.record_keys[0]] = raw_val
         else:
-            is_vector = isinstance(raw_val, Sequence) or (
+            is_vector = (
+                isinstance(raw_val, Sequence) and not isinstance(raw_val, (str, bytes))
+            ) or (
                 isinstance(raw_val, (torch.Tensor, np.ndarray)) and raw_val.ndim == 1
             )
             if not is_vector or len(raw_val) != len(mod.record_keys):
@@ -442,10 +455,21 @@ def _apply_overrides(
                 rec[key] = val
         for flag, limit in QUALITY_GATES.get(name, {}).items():
             rec[flag] = 0.0 if flag in _ZERO_WARNING_FLAGS else float(limit)
+            touched_flags.add(flag)
         if not has_modality(mod, rec):
             raise ValueError(
                 f"override {name}={raw_val!r} failed valid range or category constraints"
             )
+    if touched_flags:
+        # Resetting a shared quality flag for an override must not un-gate sibling scalars.
+        for other_name, other_mod in registry.modalities.items():
+            if other_name in overrides:
+                continue
+            gates = QUALITY_GATES.get(other_name, {})
+            if any(flag in touched_flags and not _flag_passes(record, flag, limit) for flag, limit in gates.items()):
+                for key in other_mod.record_keys:
+                    if key not in overridden_keys:
+                        rec[key] = None
     return rec
 
 
