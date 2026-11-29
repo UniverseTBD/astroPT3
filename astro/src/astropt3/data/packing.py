@@ -208,8 +208,12 @@ class ObjectSequencer:
                     # Any invalid source pixel invalidates the averaged output pixel.
                     fill = F.interpolate(fill.float().unsqueeze(0), size=(resize, resize), mode="area").squeeze(0) > 0
         flux = physical_normalize(flux, bands[selected], divisor=self.image_norm_divisor)
-        # Use the published pixel validity when available; do not erase measured zeros.
-        flux = noise_fill(flux, flux == 0 if fill is None else fill, seed)
+        if fill is None:
+            fill = flux == 0
+        elif mod.source == "legacy_south":
+            # Legacy South zeros denote missing pixels even with an explicit mask.
+            fill = fill | (flux == 0)
+        flux = noise_fill(flux, fill, seed)
         patches = patchify_image(flux, mod.patch_size)
         if self.spiral:
             patches = spiralise(patches)

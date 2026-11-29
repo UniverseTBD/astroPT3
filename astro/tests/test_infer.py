@@ -170,8 +170,9 @@ def test_partial_south_tensor_encodes_like_training(tiny_config):
     decoded = decode_legacy_south_image({"flux": flux, "band": [f"des-{b}" for b in "griz"]})
     expected, = pipe.encode({"object_id": "S", "cutout": decoded}, modality=mod["name"])
     red = torch.tensor(flux[1:2], requires_grad=True)
-    local, = pipe.encode({"object_id": "S", "cutout": {"flux": red, "band": ["des-r"]}},
-                         modality=mod["name"], grad=True)
+    local, = pipe.encode({"object_id": "S", "cutout": {
+        "flux": red, "band": ["des-r"], "fill_mask": torch.zeros_like(red, dtype=torch.bool),
+    }}, modality=mod["name"], grad=True)
     torch.testing.assert_close(local["z"], expected["z"])
     local["z"].sum().backward()
     assert red.grad is not None and torch.isfinite(red.grad).all() and red.grad.abs().sum() > 0
