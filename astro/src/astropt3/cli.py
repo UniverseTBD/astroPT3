@@ -16,13 +16,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from .eval.samples import save_image_png, save_spectra_png
 from .infer import (
     AstroPTPipeline,
     inspect_checkpoint,
@@ -143,13 +143,12 @@ def _save_per_token_npz(
 ) -> dict[str, str]:
     arrays: dict[str, np.ndarray] = {}
     manifest: dict[str, Any] = {}
-    for oid, mod_map in per_token.items():
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", oid)
+    for i, (oid, mod_map) in enumerate(per_token.items()):
         manifest[oid] = {}
-        for m, detail in mod_map.items():
+        for j, (m, detail) in enumerate(mod_map.items()):
             entry: dict[str, str] = {}
             for field, arr in detail.items():
-                key = f"{safe}__{m}__{field}"
+                key = f"obj_{i}_mod_{j}__{field}"
                 arrays[key] = np.asarray(arr)
                 entry[field] = key
             manifest[oid][m] = entry
@@ -171,16 +170,13 @@ def _save_reconstructed_outputs(
     manifest: dict[str, Any] = {}
     plots: dict[str, str] = {}
 
-    if plot:
-        from .eval.samples import save_image_png, save_spectra_png
-
-    for oid, mod_map in reconstructed.items():
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", oid)
+    for i, (oid, mod_map) in enumerate(reconstructed.items()):
         manifest[oid] = {}
-        for m, entry in mod_map.items():
-            key_pred = f"{safe}__{m}__predicted"
-            key_obs = f"{safe}__{m}__observed"
-            key_res = f"{safe}__{m}__residual"
+        for j, (m, entry) in enumerate(mod_map.items()):
+            key = f"obj_{i}_mod_{j}"
+            key_pred = f"{key}__predicted"
+            key_obs = f"{key}__observed"
+            key_res = f"{key}__residual"
             arrays[key_pred] = np.asarray(entry["predicted"])
             arrays[key_obs] = np.asarray(entry["observed"])
             arrays[key_res] = np.asarray(entry["residual"])
@@ -192,7 +188,7 @@ def _save_reconstructed_outputs(
             if "bands" in entry:
                 item["bands"] = list(entry["bands"])
                 if plot:
-                    png = out_dir / f"{safe}_{m}_reconstruct.png"
+                    png = out_dir / f"{key}_reconstruct.png"
                     save_image_png(
                         np.stack([entry["predicted"], entry["residual"]], axis=0),
                         png,
@@ -201,11 +197,11 @@ def _save_reconstructed_outputs(
                     )
                     plots[f"{oid}/{m}"] = str(png)
             if "lambda" in entry:
-                key_lam = f"{safe}__{m}__lambda"
+                key_lam = f"{key}__lambda"
                 arrays[key_lam] = np.asarray(entry["lambda"])
                 item["lambda_key"] = key_lam
                 if plot:
-                    png = out_dir / f"{safe}_{m}_reconstruct.png"
+                    png = out_dir / f"{key}_reconstruct.png"
                     save_spectra_png(
                         np.stack([entry["predicted"], entry["residual"]], axis=0),
                         entry["lambda"],
@@ -442,12 +438,13 @@ def _cmd_embed(args: argparse.Namespace) -> None:
     else:
         npz_path = out_path if out_path.suffix.lower() == ".npz" else (out_path / "embeddings.npz")
         npz_path.parent.mkdir(parents=True, exist_ok=True)
-        arrays = {
-            oid.replace("/", "_"): arr
-            for oid, arr in zip(res["object_ids"], res["embeddings"], strict=True)
-        }
+        manifest = {oid: f"obj_{i}" for i, oid in enumerate(res["object_ids"])}
+        arrays = dict(zip(manifest.values(), res["embeddings"], strict=True))
         np.savez(npz_path, **arrays)
+        manifest_path = npz_path.with_name(f"{npz_path.stem}_manifest.json")
+        manifest_path.write_text(json.dumps(manifest, indent=2))
         outputs["embeddings_npz"] = str(npz_path)
+        outputs["embeddings_manifest"] = str(manifest_path)
 
     _emit(
         {

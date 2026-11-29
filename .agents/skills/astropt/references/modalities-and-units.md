@@ -9,7 +9,9 @@ normalization divisors for a specific checkpoint.
 ## Input Record / Parquet / NPZ Contract
 
 Every record is an MMU-schema mapping (or Parquet row) keyed by `object_id`
-(auto-assigned `obj_<i>` if absent). Use `--map target_key=source_col` (CLI) or
+(auto-assigned `obj_<i>` if missing or empty). IDs must be unique within an input
+after column mapping, default assignment, and conversion to strings: `42` and
+`"42"` are the same ID. Use `--map target_key=source_col` (CLI) or
 `column_map={...}` (Python) to rename LSDB crossmatch suffixes (e.g.,
 `spectrum_desi` -> `spectrum`, `dr8_id` -> `object_id`) without rewriting files.
 
@@ -70,6 +72,11 @@ Flat numeric columns matching each scalar modality's `record_keys`. Values outsi
 
 ## Output Schemas
 
+NPZ member names for individual objects are indexed, not derived from catalog IDs.
+Use `per_token_manifest.json`, `reconstructed_manifest.json`, or the `objects`
+map in the generation `manifest.json` to look up array keys by `object_id` and
+modality. The CLI's `outputs.plots` gives the PNG paths by `object_id/modality`.
+
 * **`nll` Parquet (`nll.parquet`):** `object_id`, `nll_total` (exact sum $-\log p(x_T \mid x_G)$),
   `n_target_tokens`, plus per target `m`: `nll_{m}` (mean/token), `nll_sum_{m}`,
   `nll_per_dim_{m}` (patch modalities), `n_tokens_{m}`. With `--per-token`:
@@ -86,4 +93,5 @@ Flat numeric columns matching each scalar modality's `record_keys`. Values outsi
   images, `[n, W]` + `lambda` for spectra), `manifest.json`, optional
   `scalars.parquet`, and optional quicklook `.png`s (`--plot`).
 * **`embed` Parquet (`embeddings.parquet`):** `object_id`, `embedding` (`list<float>`
-  of length `hidden_size`), or `embeddings.npz` when `--pool none`.
+  of length `hidden_size`). `--pool none` writes one token array per object to NPZ;
+  the adjacent `<npz_stem>_manifest.json` maps each original `object_id` to its array key.

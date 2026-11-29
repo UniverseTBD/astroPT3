@@ -92,6 +92,12 @@ def test_parquet_roundtrip_and_column_map(tmp_path, full_record):
     assert "image" not in suffixed  # caller dict is never mutated
 
 
+@pytest.mark.parametrize("ids, duplicate", [([42, "42"], "42"), ([None, "obj_0"], "obj_0")])
+def test_load_records_rejects_duplicate_normalized_ids(ids, duplicate):
+    with pytest.raises(ValueError, match=f"duplicate object_id {duplicate!r}"):
+        load_records([{"src_id": oid} for oid in ids], column_map={"object_id": "src_id"})
+
+
 def test_load_records_handles_nested_pandas_parquet_and_rgb_bytes(tmp_path, full_record):
     # NestedFrame -> Parquet roundtrip (list-of-structs serialization)
     nf = nested_frame(

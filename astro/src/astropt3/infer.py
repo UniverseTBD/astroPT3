@@ -18,7 +18,6 @@ from __future__ import annotations
 import io
 import json
 import math
-import re
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
@@ -46,6 +45,7 @@ from .data.spectral import (
     DESI_LAMBDA_GRID,
     spectral_inverse,
 )
+from .eval.samples import save_image_png, save_spectra_png
 from .flows import flow_object_ids
 from .generation import sample_gmm
 from .modalities import ModalityConfig, gmm_nll
@@ -351,7 +351,16 @@ def load_records(
     else:
         raw_rows = list(source)
 
-    return [_normalize_record(row, i, column_map=column_map) for i, row in enumerate(raw_rows)]
+    records = []
+    seen: dict[str, int] = {}
+    for i, row in enumerate(raw_rows):
+        record = _normalize_record(row, i, column_map=column_map)
+        oid = record["object_id"]
+        if oid in seen:
+            raise ValueError(f"duplicate object_id {oid!r} after normalization (rows {seen[oid]} and {i})")
+        seen[oid] = i
+        records.append(record)
+    return records
 
 
 def _to_pyarrow_friendly(value: Any) -> Any:
@@ -2049,14 +2058,10 @@ def save_generation_outputs(
     }
     plots: dict[str, str] = {}
 
-    if plot:
-        from .eval.samples import save_image_png, save_spectra_png
-
-    for oid, target_map in result["samples"].items():
-        safe_oid = re.sub(r"[^A-Za-z0-9._-]+", "_", oid)
+    for i, (oid, target_map) in enumerate(result["samples"].items()):
         obj_meta: dict[str, Any] = {}
-        for name, entry in target_map.items():
-            key = f"{safe_oid}__{name}"
+        for j, (name, entry) in enumerate(target_map.items()):
+            key = f"obj_{i}_mod_{j}"
             arrays[key] = np.asarray(entry["values"])
             item_meta: dict[str, Any] = {"family": entry["family"], "npz_key": key}
             if "bands" in entry:
@@ -2072,7 +2077,7 @@ def save_generation_outputs(
             obj_meta[name] = item_meta
 
             if plot and entry["family"] == "image":
-                png = out / f"{safe_oid}_{name}.png"
+                png = out / f"{key}.png"
                 save_image_png(
                     entry["values"],
                     png,
@@ -2081,7 +2086,7 @@ def save_generation_outputs(
                 )
                 plots[f"{oid}/{name}"] = str(png)
             elif plot and entry["family"] == "spectrum":
-                png = out / f"{safe_oid}_{name}.png"
+                png = out / f"{key}.png"
                 save_spectra_png(
                     entry["values"],
                     entry["lambda"],
