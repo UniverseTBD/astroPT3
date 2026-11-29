@@ -30,8 +30,8 @@ def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
     spec = yaml.safe_load(Path(__file__).with_name("validation_catalogs.yaml").read_text())
     stream = CatalogStream(spec, config)
     sequencer = ObjectSequencer(config)
+    panel = {}
     for attempt in range(_RETRIES + 1):
-        panel = {}
         try:
             # Bound the scan if the footprint is sparse or objects repeat across draws.
             with closing(stream.draws(seed=PANEL_SEED, rank=0, worker_id=0, rows_per_draw=_ROWS_PER_DRAW)) as draws:
@@ -49,6 +49,7 @@ def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
             # A fresh stream replays the same draws from the start; the manifest catches drift.
             if attempt == _RETRIES or not _retryable(error):
                 raise
+            panel.clear()
             time.sleep(5 * 2**attempt)
     if len(panel) != objects:
         raise ValueError(f"Validation panel found only {len(panel)} of {objects} unique objects")
