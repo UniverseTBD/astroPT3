@@ -53,6 +53,7 @@ from .modeling_astropt3 import AstroPT3Model, left_shift_mask
 from .tokenization import (
     BOS_ID,
     antispiralise,
+    denormalize_wavelength,
     normalize_wavelength,
     patchify_spectrum,
     unpatchify_image,
@@ -963,9 +964,11 @@ class AstroPTPipeline:
                                     )
                                     detail["map_2d"] = unsp.reshape(n_side, n_side)
                             elif mod.family == "spectrum":
-                                pos_norm = obj.positions[m].detach().cpu().numpy().reshape(-1)
-                                detail["lambda_patch"] = (pos_norm * 7000.0 + 3000.0).astype(
-                                    np.float32
+                                detail["lambda_patch"] = (
+                                    denormalize_wavelength(obj.positions[m].detach().cpu())
+                                    .numpy()
+                                    .reshape(-1)
+                                    .astype(np.float32)
                                 )
                             per_token_out.setdefault(obj.object_id, {})[m] = detail
 
@@ -985,6 +988,56 @@ class AstroPTPipeline:
     # ------------------------------------------------------------------
     # 2. predict
     # ------------------------------------------------------------------
+
+    def _predict_conditioning(
+        self,
+        rec: dict[str, Any],
+        target_names: Sequence[str],
+        explicit_given: Sequence[str] | None,
+        override_names: Sequence[str],
+    ) -> list[str]:
+        if explicit_given is not None:
+            cond = list(explicit_given)
+            for name in override_names:
+                if name not in cond and name not in target_names:
+                    cond.append(name)
+            return cond
+        return [
+            name
+            for name in self.registry.names()
+            if name not in target_names
+            and (not self.registry.get_config(name).scalar or name in override_names)
+            and _observed(self.registry.get_config(name), rec)
+        ]
+
+    def _readout_scalar_head(
+        self,
+        target: str,
+        head: Any,
+        *,
+        n_mc: int,
+        seed: int,
+        grad: bool,
+    ) -> tuple[dict[str, Any], dict[str, torch.Tensor] | None]:
+        if target in self.model.categorical_names:
+            summary = _summarize_categorical_scalar(head)
+            tensors = (
+                {"logits": head.float(), "probs": torch.softmax(head.float(), dim=-1)}
+                if grad
+                else None
+            )
+            return summary, tensors
+        logits_pi, mu, log_sigma = head
+        summary = _summarize_gmm_scalar(target, logits_pi, mu, log_sigma, n_mc=n_mc, seed=seed)
+        if not grad:
+            return summary, None
+        pi = torch.softmax(logits_pi.float(), dim=-1)
+        return summary, {
+            "logits_pi": logits_pi.float(),
+            "mu": mu.float(),
+            "log_sigma": log_sigma.float(),
+            "mean_norm": (pi.unsqueeze(-1) * mu.float()).sum(dim=-2),
+        }
 
     def predict(
         self,
@@ -1059,29 +1112,13 @@ class AstroPTPipeline:
         query_meta: list[tuple[int, str, str]] = []  # (record_idx, object_id, target)
         for idx, raw_rec in enumerate(recs):
             rec = _apply_overrides(raw_rec, overrides, self.registry)
+            cond = self._predict_conditioning(rec, target_names, explicit_given, override_names)
             if explicit_given is not None:
-                cond = list(explicit_given)
-                for name in override_names:
-                    if name not in cond and name not in target_names:
-                        cond.append(name)
-                missing = [
-                    m for m in cond if not _observed(self.registry.get_config(m), rec)
-                ]
+                missing = [m for m in cond if not _observed(self.registry.get_config(m), rec)]
                 if missing:
                     raise ValueError(
                         f"record {rec['object_id']!r} is missing conditioning modalities {missing}"
                     )
-            else:
-                cond = [
-                    name
-                    for name in self.registry.names()
-                    if name not in target_names
-                    and (
-                        not self.registry.get_config(name).scalar
-                        or name in override_names
-                    )
-                    and _observed(self.registry.get_config(name), rec)
-                ]
             base_seq: ObjectSeq | None = None
             if cond:
                 base_seq = self.sequencer.build(
@@ -1122,34 +1159,16 @@ class AstroPTPipeline:
                         cursor += 1
                         h_last = hidden[b, pos + len(obj) - 1]
                         pos += len(obj)
-                        head = self.model.decoders[target](h_last)
-                        if target in self.model.categorical_names:
-                            summary = _summarize_categorical_scalar(head)
-                            if grad:
-                                tensors_out.setdefault(oid, {})[target] = {
-                                    "logits": head.float(),
-                                    "probs": torch.softmax(head.float(), dim=-1),
-                                }
-                        else:
-                            logits_pi, mu, log_sigma = head
-                            summary = _summarize_gmm_scalar(
-                                target,
-                                logits_pi,
-                                mu,
-                                log_sigma,
-                                n_mc=n_mc,
-                                seed=seed + idx * 1009 + target_names.index(target),
-                            )
-                            if grad:
-                                pi = torch.softmax(logits_pi.float(), dim=-1)
-                                mean_norm = (pi.unsqueeze(-1) * mu.float()).sum(dim=-2)
-                                tensors_out.setdefault(oid, {})[target] = {
-                                    "logits_pi": logits_pi.float(),
-                                    "mu": mu.float(),
-                                    "log_sigma": log_sigma.float(),
-                                    "mean_norm": mean_norm,
-                                }
+                        summary, grad_tensors = self._readout_scalar_head(
+                            target,
+                            self.model.decoders[target](h_last),
+                            n_mc=n_mc,
+                            seed=seed + idx * 1009 + target_names.index(target),
+                            grad=grad,
+                        )
                         predictions[oid][target] = summary
+                        if grad_tensors is not None:
+                            tensors_out.setdefault(oid, {})[target] = grad_tensors
 
         rows = self._flatten_scalar_predictions(recs, target_names, predictions)
         result: dict[str, Any] = {"rows": rows, "predictions": predictions}
@@ -1176,22 +1195,7 @@ class AstroPTPipeline:
         for raw_rec in recs:
             rec = _apply_overrides(raw_rec, overrides, self.registry)
             prepared_recs.append(rec)
-            if explicit_given is not None:
-                cond = list(explicit_given)
-                for name in override_names:
-                    if name not in cond and name not in target_names:
-                        cond.append(name)
-            else:
-                cond = [
-                    name
-                    for name in self.registry.names()
-                    if name not in target_names
-                    and (
-                        not self.registry.get_config(name).scalar
-                        or name in override_names
-                    )
-                    and _observed(self.registry.get_config(name), rec)
-                ]
+            cond = self._predict_conditioning(rec, target_names, explicit_given, override_names)
             order = [*cond, *target_names]
             missing = [m for m in order if not _observed(self.registry.get_config(m), rec)]
             if missing:
@@ -1243,32 +1247,22 @@ class AstroPTPipeline:
                     for target in target_names:
                         s, e = obj_spans[target]
                         mod = self.registry.get_config(target)
-                        if target in self.model.categorical_names:
-                            logits = decoded_heads[target][s:e][0]
-                            predictions[obj.object_id][target] = _summarize_categorical_scalar(logits)
-                            if grad:
-                                tensors_out.setdefault(obj.object_id, {})[target] = {
-                                    "logits": logits.float(),
-                                    "probs": torch.softmax(logits.float(), dim=-1),
-                                }
-                        elif target in self.model.scalar_names:
-                            lpi, mu, lsig = (t[s:e][0] for t in decoded_heads[target])
-                            predictions[obj.object_id][target] = _summarize_gmm_scalar(
+                        if target in self.model.scalar_names:
+                            head = (
+                                decoded_heads[target][s:e][0]
+                                if target in self.model.categorical_names
+                                else tuple(t[s:e][0] for t in decoded_heads[target])
+                            )
+                            summary, grad_tensors = self._readout_scalar_head(
                                 target,
-                                lpi,
-                                mu,
-                                lsig,
+                                head,
                                 n_mc=n_mc,
                                 seed=seed + idx * 1009 + target_names.index(target),
+                                grad=grad,
                             )
-                            if grad:
-                                pi = torch.softmax(lpi.float(), dim=-1)
-                                tensors_out.setdefault(obj.object_id, {})[target] = {
-                                    "logits_pi": lpi.float(),
-                                    "mu": mu.float(),
-                                    "log_sigma": lsig.float(),
-                                    "mean_norm": (pi.unsqueeze(-1) * mu.float()).sum(dim=-2),
-                                }
+                            predictions[obj.object_id][target] = summary
+                            if grad_tensors is not None:
+                                tensors_out.setdefault(obj.object_id, {})[target] = grad_tensors
                         else:
                             lpi, mu, _ = (t[s:e] for t in decoded_heads[target])
                             pi = torch.softmax(lpi, dim=-1)

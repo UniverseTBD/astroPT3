@@ -212,6 +212,11 @@ def normalize_wavelength(lam: torch.Tensor) -> torch.Tensor:
     return (lam - 3000.0) / 7000.0
 
 
+def denormalize_wavelength(pos: torch.Tensor) -> torch.Tensor:
+    """Inverse of :func:`normalize_wavelength` (normalized -> Angstroms)."""
+    return pos * 7000.0 + 3000.0
+
+
 def spiral_index(n: int) -> np.ndarray:
     """Spiral index array of side length n (astroPT local_datasets._spiral)."""
     a = np.arange(n * n)
