@@ -9,6 +9,7 @@ configurations reconstruct identical permutations in HF and Nanotron.
 """
 
 import math
+from itertools import pairwise
 
 import torch
 import torch.nn.functional as F
@@ -121,6 +122,7 @@ class JetFormerFlow(nn.Module):
         self, dim: int, steps: int = 16, hidden_dim: int = 512,
         depth: int = 4, num_heads: int = 8, pos_type: str = "index",
         max_positions: int = 144, pos_input_size: int = 1,
+        *, checkpoint_couplings: bool = True,
     ):
         super().__init__()
         for name, value in {
@@ -137,6 +139,7 @@ class JetFormerFlow(nn.Module):
         self.dim = dim
         self.pos_type = pos_type
         self.pos_input_size = pos_input_size
+        self.checkpoint_couplings = bool(checkpoint_couplings)
         self.blocks = nn.ModuleList(
             FlowCoupling(
                 dim, hidden_dim, depth, num_heads, pos_type, max_positions,
@@ -162,15 +165,15 @@ class JetFormerFlow(nn.Module):
         )
         if positions.shape != expected_position_shape:
             raise ValueError(f"expected positions shaped {expected_position_shape}")
-        if object_ids.numel() > 1 and (object_ids[1:] < object_ids[:-1]).any():
-            raise ValueError("flow object ids must follow packed row-major order")
         if not len(values):
             # Empty modalities must still participate in the distributed graph.
-            zero = sum(parameter.reshape(-1)[0] * 0 for parameter in self.parameters())
+            zero = torch.stack([parameter.reshape(-1)[0] for parameter in self.parameters()]).sum() * 0
             return values + zero, values.new_zeros((0,)) + zero
 
-        _, counts = torch.unique_consecutive(object_ids, return_counts=True)
-        lengths = counts.tolist()
+        unique_ids, counts = torch.unique_consecutive(object_ids, return_counts=True)
+        ids, lengths = torch.stack((unique_ids, counts)).tolist()
+        if any(b <= a for a, b in pairwise(ids)):
+            raise ValueError("flow object ids must follow packed row-major order")
         work = values.float() if values.dtype in {torch.float16, torch.bfloat16} else values
         if min(lengths) == max(lengths):
             z = work.reshape(len(lengths), lengths[0], self.dim)
@@ -184,8 +187,9 @@ class JetFormerFlow(nn.Module):
             allowed_keys = valid[:, None, None, :]
         logdet = z.new_zeros(z.shape[:-1])
         blocks = reversed(self.blocks) if reverse else self.blocks
+        use_checkpoint = self.checkpoint_couplings and self.training and torch.is_grad_enabled()
         for block in blocks:
-            if self.training and torch.is_grad_enabled():
+            if use_checkpoint:
                 z, ld = checkpoint(
                     block, z, pos, allowed_keys, reverse,
                     use_reentrant=False, preserve_rng_state=False,

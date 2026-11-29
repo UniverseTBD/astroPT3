@@ -1,6 +1,5 @@
 """Whole-span flow correctness, packing isolation and HF integration."""
 
-from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -101,19 +100,47 @@ def test_cross_patch_context_but_no_cross_object_context_or_padding_effect():
     torch.testing.assert_close(ld[:2], separate_ld, atol=1e-12, rtol=1e-12)
 
 
-def test_checkpointed_backward_matches_eager():
+def test_checkpointed_backward_matches_eager(monkeypatch):
+    import astropt3.flows as flows_mod
+
     torch.manual_seed(5)
     checkpointed = activate(small_flow()).train()
-    eager = deepcopy(checkpointed).eval()
+    eager = small_flow(checkpoint_couplings=False).train()
+    eager.load_state_dict(checkpointed.state_dict())
     x = torch.randn(5, 4)
     pos = torch.randn(5, 1)
     ids = torch.tensor([0, 0, 1, 1, 1])
-    for flow in (checkpointed, eager):
-        z, ld = flow(x, pos, ids)
-        (z.square().mean() - ld.mean()).backward()
+
+    calls = 0
+    orig_checkpoint = flows_mod.checkpoint
+
+    def counting_checkpoint(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(flows_mod, "checkpoint", counting_checkpoint)
+    z_c, ld_c = checkpointed(x, pos, ids)
+    (z_c.square().mean() - ld_c.mean()).backward()
+    assert calls == len(checkpointed.blocks)
+
+    calls = 0
+    z_e, ld_e = eager(x, pos, ids)
+    (z_e.square().mean() - ld_e.mean()).backward()
+    assert calls == 0
+
+    assert torch.equal(z_c, z_e)
+    assert torch.equal(ld_c, ld_e)
     for left, right in zip(checkpointed.parameters(), eager.parameters(), strict=True):
         assert left.grad is not None and right.grad is not None
         torch.testing.assert_close(left.grad, right.grad, atol=2e-6, rtol=2e-5)
+
+
+@pytest.mark.parametrize("bad_ids", [[0, 1, 0, 1], [1, 1, 0, 0]])
+def test_rejects_non_monotonic_object_ids(bad_ids):
+    flow = small_flow().eval()
+    with pytest.raises(ValueError, match="packed row-major order"):
+        flow(torch.randn(4, 4), torch.randn(4, 1), torch.tensor(bad_ids))
 
 
 def test_empty_modality_connects_all_parameters():
