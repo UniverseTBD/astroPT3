@@ -370,20 +370,15 @@ def save_records_parquet(records: Sequence[Mapping[str, Any]], path: str | Path)
     """Write MMU-schema record dicts to a Parquet file readable by :func:`load_records`."""
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    py_rows = [_to_pyarrow_friendly(rec) for rec in records]
-    table = pa.Table.from_pylist(py_rows)
+    columns = dict.fromkeys(key for row in records for key in row)
+    table = pa.table({key: [_to_pyarrow_friendly(row.get(key)) for row in records] for key in columns})
     pq.write_table(table, out)
     return out
 
 
 def save_table_parquet(rows: Sequence[Mapping[str, Any]], path: str | Path) -> Path:
     """Write tabular inference outputs (keyed by ``object_id``) to Parquet."""
-    out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    py_rows = [_to_pyarrow_friendly(row) for row in rows]
-    table = pa.Table.from_pylist(py_rows)
-    pq.write_table(table, out)
-    return out
+    return save_records_parquet(rows, path)
 
 
 # ---------------------------------------------------------------------------
