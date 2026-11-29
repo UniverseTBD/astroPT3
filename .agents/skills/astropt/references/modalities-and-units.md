@@ -77,6 +77,10 @@ Use `per_token_manifest.json`, `reconstructed_manifest.json`, or the `objects`
 map in the generation `manifest.json` to look up array keys by `object_id` and
 modality. The CLI's `outputs.plots` gives the PNG paths by `object_id/modality`.
 
+For `nll` and `predict`, a directory `--out run/` puts the table and sidecars
+in `run/`. An explicit `--out run.parquet` writes the table there and puts any
+NPZ, JSON manifest, and PNG sidecars in `run.parquet.artifacts/` (likewise for `.pq`).
+
 * **`nll` Parquet (`nll.parquet`):** `object_id`, `nll_total` (exact sum $-\log p(x_T \mid x_G)$),
   `n_target_tokens`, plus per target `m`: `nll_{m}` (mean/token), `nll_sum_{m}`,
   `nll_per_dim_{m}` (patch modalities), `n_tokens_{m}`. With `--per-token`:

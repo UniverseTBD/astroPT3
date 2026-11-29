@@ -74,10 +74,14 @@ def test_cli_nll_and_per_token(capsys, tmp_path, cli_env):
     )
     assert payload["command"] == "nll"
     assert payload["n_objects"] == 2
-    table = pq.read_table(payload["outputs"]["parquet"]).to_pylist()
-    manifest = json.loads(Path(payload["outputs"]["per_token_manifest"]).read_text())
+    outputs = payload["outputs"]
+    assert Path(outputs["parquet"]) == out_dir / "nll.parquet"
+    assert Path(outputs["per_token_npz"]) == out_dir / "per_token.npz"
+    assert Path(outputs["per_token_manifest"]) == out_dir / "per_token_manifest.json"
+    table = pq.read_table(outputs["parquet"]).to_pylist()
+    manifest = json.loads(Path(outputs["per_token_manifest"]).read_text())
     assert set(manifest) == set(COLLIDING_IDS)
-    with np.load(payload["outputs"]["per_token_npz"]) as arrs:
+    with np.load(outputs["per_token_npz"]) as arrs:
         keys = [manifest[row["object_id"]]["spectra"]["token_nll"] for row in table]
         assert len(set(keys)) == 2
         for row, key in zip(table, keys, strict=True):
@@ -121,12 +125,37 @@ def test_cli_predict_zero_shot_and_teacher_forced(capsys, tmp_path, cli_env):
     )
     assert recon_payload["teacher_forced"] is True
     outputs = recon_payload["outputs"]
+    assert Path(outputs["parquet"]) == recon_dir / "predictions.parquet"
+    assert Path(outputs["reconstructed_npz"]) == recon_dir / "reconstructed.npz"
+    assert Path(outputs["reconstructed_manifest"]) == recon_dir / "reconstructed_manifest.json"
     manifest = json.loads(Path(outputs["reconstructed_manifest"]).read_text())
     with np.load(outputs["reconstructed_npz"]) as arrays:
         observed = [arrays[manifest[oid]["legacy_north_g"]["observed_key"]] for oid in COLLIDING_IDS]
         assert not np.array_equal(*observed)
     paths = [Path(outputs["plots"][f"{oid}/legacy_north_g"]) for oid in COLLIDING_IDS]
-    assert len(set(paths)) == 2 and all(p.is_file() for p in paths)
+    assert len(set(paths)) == 2 and all(p.parent == recon_dir and p.is_file() for p in paths)
+
+
+@pytest.mark.parametrize("command, flags", [
+    ("nll", ["--per-token"]),
+    ("predict", ["--teacher-forced", "--plot"]),
+])
+def test_cli_parquet_sidecars_are_isolated(capsys, tmp_path, cli_env, command, flags):
+    first_run: set[Path] = set()
+    for filename in ("baseline.parquet", "conditioned.pq"):
+        out = tmp_path / filename
+        payload = _run_cli(capsys, [
+            command, "--checkpoint", str(cli_env["ckpt"]), "--input", str(cli_env["full_pq"]),
+            "--target", "legacy_north_g", "--given", "", *flags, "--out", str(out), "--device", "cpu",
+        ])
+        outputs = payload["outputs"]
+        assert Path(outputs["parquet"]) == out and out.is_file()
+        sidecars = {Path(p) for key, p in outputs.items() if key not in ("parquet", "plots")}
+        sidecars.update(Path(p) for p in outputs.get("plots", {}).values())
+        assert len(sidecars) == (2 if command == "nll" else 2 + len(COLLIDING_IDS))
+        assert sidecars.isdisjoint(first_run)
+        assert all(path.is_file() for path in sidecars | first_run)
+        first_run = sidecars
 
 
 def test_cli_generate_cross_modal_and_counterfactual_without_input(capsys, tmp_path, cli_env):

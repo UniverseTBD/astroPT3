@@ -137,10 +137,18 @@ def _emit(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _table_output_paths(out: Path, default_name: str) -> tuple[Path, Path]:
+    """Return the table path and the directory for its optional sidecars."""
+    if out.suffix.lower() in (".parquet", ".pq"):
+        return out, out.with_name(f"{out.name}.artifacts")
+    return out / default_name, out
+
+
 def _save_per_token_npz(
     per_token: dict[str, dict[str, dict[str, Any]]],
     out_dir: Path,
 ) -> dict[str, str]:
+    out_dir.mkdir(parents=True, exist_ok=True)
     arrays: dict[str, np.ndarray] = {}
     manifest: dict[str, Any] = {}
     for i, (oid, mod_map) in enumerate(per_token.items()):
@@ -249,15 +257,8 @@ def _cmd_nll(args: argparse.Namespace) -> None:
     rows = res["rows"]
     outputs: dict[str, Any] = {}
     if args.out is not None:
-        out_path = Path(args.out)
-        if out_path.suffix.lower() in (".parquet", ".pq"):
-            pq_path = save_table_parquet(rows, out_path)
-            aux_dir = out_path.parent
-        else:
-            out_path.mkdir(parents=True, exist_ok=True)
-            pq_path = save_table_parquet(rows, out_path / "nll.parquet")
-            aux_dir = out_path
-        outputs["parquet"] = str(pq_path)
+        pq_path, aux_dir = _table_output_paths(Path(args.out), "nll.parquet")
+        outputs["parquet"] = str(save_table_parquet(rows, pq_path))
         if args.per_token:
             outputs.update(_save_per_token_npz(res["per_token"], aux_dir))
     elif args.per_token:
@@ -307,15 +308,8 @@ def _cmd_predict(args: argparse.Namespace) -> None:
     rows = res["rows"]
     outputs: dict[str, Any] = {}
     if args.out is not None:
-        out_path = Path(args.out)
-        if out_path.suffix.lower() in (".parquet", ".pq"):
-            pq_path = save_table_parquet(rows, out_path)
-            aux_dir = out_path.parent
-        else:
-            out_path.mkdir(parents=True, exist_ok=True)
-            pq_path = save_table_parquet(rows, out_path / "predictions.parquet")
-            aux_dir = out_path
-        outputs["parquet"] = str(pq_path)
+        pq_path, aux_dir = _table_output_paths(Path(args.out), "predictions.parquet")
+        outputs["parquet"] = str(save_table_parquet(rows, pq_path))
         if "reconstructed" in res:
             outputs.update(
                 _save_reconstructed_outputs(res["reconstructed"], aux_dir, plot=args.plot)
