@@ -138,7 +138,7 @@ def _save_per_token_npz(
     out_dir: Path,
 ) -> dict[str, str]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    arrays: dict[str, np.ndarray] = {}
+    arrays: dict[str, Any] = {}
     manifest: dict[str, Any] = {}
     for i, (oid, mod_map) in enumerate(per_token.items()):
         manifest[oid] = {}
@@ -163,7 +163,7 @@ def _save_reconstructed_outputs(
     plot: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    arrays: dict[str, np.ndarray] = {}
+    arrays: dict[str, Any] = {}
     manifest: dict[str, Any] = {}
     plots: dict[str, str] = {}
 

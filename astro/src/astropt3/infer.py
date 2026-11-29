@@ -20,7 +20,7 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -299,13 +299,16 @@ def _load_npz_records(path: Path) -> list[dict[str, Any]]:
 
 
 def load_records(
-    source: str | Path | Mapping[str, Any] | Iterable[Mapping[str, Any]] | pa.Table | Any,
+    source: Any,
     *,
     config: AstroPT3Config | None = None,
     column_map: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Load MMU records; pass the checkpoint config for source-specific survey decoding."""
-    raw_rows: list[Mapping[str, Any]]
+    """Load a local file, mapping, sequence of records, Arrow table, or DataFrame.
+
+    Pass the checkpoint config for source-specific survey decoding.
+    """
+    raw_rows: Iterable[Mapping[str, Any]]
     if isinstance(source, (str, Path)):
         path = Path(source)
         suffix = path.suffix.lower()
@@ -726,7 +729,7 @@ class AstroPTPipeline:
 
     def __init__(self, model: AstroPT3Model):
         self.model = model.eval()
-        self.config: AstroPT3Config = model.config
+        self.config = cast(AstroPT3Config, model.config)
         self.registry = self.config.modality_registry()
         self.sequencer = ObjectSequencer(self.config)
 
@@ -1938,7 +1941,7 @@ def save_generation_outputs(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    arrays: dict[str, np.ndarray] = {}
+    arrays: dict[str, Any] = {}
     manifest: dict[str, Any] = {
         "given": list(result["given"]),
         "targets": list(result["targets"]),
