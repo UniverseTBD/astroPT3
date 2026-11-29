@@ -140,6 +140,48 @@ class ObjectSeq:
         return len(self.input_ids)
 
 
+def assemble_object_seq(
+    registry,
+    order: list[str],
+    parts: dict[str, tuple[torch.Tensor, torch.Tensor]],
+    *,
+    object_id: str = "",
+    image_shapes: dict[str, tuple[int, int]] | None = None,
+) -> ObjectSeq:
+    """Pack ordered ``{modality: (values, positions)}`` spans into one :class:`ObjectSeq`."""
+    ids = [BOS_ID]
+    spans = {}
+    for name in order:
+        vals, _ = parts[name]
+        token_ids = registry.get_config(name).token_ids
+        if token_ids is None:  # guarded by ModalityConfig; keeps type checkers honest
+            raise ValueError(f"modality {name!r} has no token ids")
+        begin_id, placeholder_id, end_id = token_ids
+        ids.append(begin_id)
+        spans[name] = (len(ids), len(ids) + len(vals))
+        ids.extend([placeholder_id] * len(vals))
+        ids.append(end_id)
+
+    input_ids = torch.tensor(ids, dtype=torch.long)
+    masks, values, positions = {}, {}, {}
+    for name in order:
+        vals, pos = parts[name]
+        start, stop = spans[name]
+        m = torch.zeros(len(ids), dtype=torch.bool)
+        m[start:stop] = True
+        masks[name] = m
+        values[name] = vals
+        positions[name] = pos
+    return ObjectSeq(
+        input_ids=input_ids,
+        masks=masks,
+        values=values,
+        positions=positions,
+        object_id=object_id,
+        image_shapes=dict(image_shapes) if image_shapes else {},
+    )
+
+
 class ObjectSequencer:
     """Turn an MMU-schema record into an :class:`ObjectSeq`.
 
@@ -350,35 +392,10 @@ class ObjectSequencer:
             # superseded ADR 0005 parity rule's 50/50 flip in distribution
             order = span_order(parts, record.get("object_id", ""), epoch)
 
-        ids = [BOS_ID]
-        spans = {}
-        for name in order:
-            values, _ = parts[name]
-            token_ids = self.registry.get_config(name).token_ids
-            if (
-                token_ids is None
-            ):  # guarded by ModalityConfig; keeps type checkers honest
-                raise ValueError(f"modality {name!r} has no token ids")
-            begin_id, placeholder_id, end_id = token_ids
-            ids.append(begin_id)
-            spans[name] = (len(ids), len(ids) + len(values))
-            ids.extend([placeholder_id] * len(values))
-            ids.append(end_id)
-
-        input_ids = torch.tensor(ids, dtype=torch.long)
-        masks, values, positions = {}, {}, {}
-        for name, (vals, pos) in parts.items():
-            start, stop = spans[name]
-            m = torch.zeros(len(ids), dtype=torch.bool)
-            m[start:stop] = True
-            masks[name] = m
-            values[name] = vals
-            positions[name] = pos
-        return ObjectSeq(
-            input_ids=input_ids,
-            masks=masks,
-            values=values,
-            positions=positions,
+        return assemble_object_seq(
+            self.registry,
+            order,
+            parts,
             object_id=str(record.get("object_id", "")),
             image_shapes=image_shapes,
         )

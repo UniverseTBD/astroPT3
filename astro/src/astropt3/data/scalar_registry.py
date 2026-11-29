@@ -179,6 +179,15 @@ def _one_hot(classes: int):
     )
 
 
+def quality_flag_passes(record, flag: str, limit: float) -> bool:
+    """Whether a single scalar quality-gate field is present and passes its threshold."""
+    raw = record.get(flag)
+    if raw is None:
+        return False
+    value = float(raw.detach() if isinstance(raw, torch.Tensor) else raw)
+    return value == limit if flag in _ZERO_WARNING_FLAGS else value <= limit
+
+
 def scalar_valid(name: str, values, record: dict, *, categories: int | None = None) -> bool:
     """Whether a scalar's raw values pass its range and quality predicates."""
     try:
@@ -192,13 +201,7 @@ def scalar_valid(name: str, values, record: dict, *, categories: int | None = No
         categories = CATEGORICAL.get(name, 0)
     if categories and not all(x.is_integer() and 0 <= x < categories for x in numbers):
         return False
-    for flag, limit in QUALITY_GATES.get(name, {}).items():
-        if record.get(flag) is None:
-            return False
-        value = float(record[flag])
-        if not (value == limit if flag in _ZERO_WARNING_FLAGS else value <= limit):
-            return False
-    return True
+    return all(quality_flag_passes(record, flag, limit) for flag, limit in QUALITY_GATES.get(name, {}).items())
 
 
 def _transforms(name: str):

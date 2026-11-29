@@ -37,19 +37,15 @@ from .data.nanotron_loader import (
     trim_sdss_padding,
     validate_hsc_calibration,
 )
-from .data.packing import ObjectSeq, ObjectSequencer, PackedCollator, has_modality
+from .data.packing import ObjectSeq, ObjectSequencer, PackedCollator, assemble_object_seq, has_modality
 from .data.scalar_registry import (
-    _ZERO_WARNING_FLAGS,
     QUALITY_GATES,
     VALID_RANGES,
     constrain_scalar_sample,
+    quality_flag_passes,
     scalar_inverse,
 )
-from .data.spectral import (
-    DESI_LAMBDA_GRID,
-    _check_grid,
-    spectral_inverse,
-)
+from .data.spectral import DESI_LAMBDA_GRID, _check_grid, spectral_inverse
 from .eval.samples import save_image_png, save_spectra_png
 from .flows import flow_object_ids
 from .generation import generate, sample_gmm
@@ -67,14 +63,32 @@ from .tokenization import (
 
 # Default SDSS log10 wavelength grid (3800-9200 A, 1e-4 dex step) used only when
 # generating an SDSS spectrum without a template wavelength grid on the record.
-_SDSS_DEFAULT_LOG_MIN = 3.58
-_SDSS_DEFAULT_LOG_STEP = 1e-4
-_SDSS_DEFAULT_BINS = 3840
 _SDSS_DEFAULT_LAMBDA_GRID = torch.pow(
-    10.0,
-    _SDSS_DEFAULT_LOG_MIN
-    + _SDSS_DEFAULT_LOG_STEP * torch.arange(_SDSS_DEFAULT_BINS, dtype=torch.float64),
+    10.0, 3.58 + 1e-4 * torch.arange(3840, dtype=torch.float64)
 ).to(torch.float32)
+
+_DTYPE_MAP = {
+    "float32": torch.float32,
+    "fp32": torch.float32,
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+}
+
+_CONTINUOUS_SUMMARY_KEYS = (
+    "mean",
+    "std",
+    "q16",
+    "median",
+    "q84",
+    "highest_weight_component_center",
+    "entropy",
+    "n_modes",
+    "multimodal",
+    "weights",
+    "component_centers_phys",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -115,21 +129,19 @@ def inspect_checkpoint(checkpoint_or_config: str | Path | AstroPT3Config) -> dic
             "token_ids": list(mod.token_ids or ()),
         }
         if mod.family == "image":
-            entry["image_format"] = mod.image_format
-            entry["band"] = mod.band
-            entry["image_crop"] = mod.image_crop
-            entry["image_resize"] = mod.image_resize
+            entry.update(
+                image_format=mod.image_format,
+                band=mod.band,
+                image_crop=mod.image_crop,
+                image_resize=mod.image_resize,
+            )
         elif mod.family == "scalar":
-            is_cat = bool(mod.categories)
-            entry["kind"] = "categorical" if is_cat else "continuous"
-            if is_cat:
+            entry["kind"] = "categorical" if mod.categories else "continuous"
+            if mod.categories:
                 entry["categories"] = mod.categories
             if name in VALID_RANGES:
-                low, high = VALID_RANGES[name]
-                entry["valid_range"] = [
-                    None if math.isinf(low) else low,
-                    None if math.isinf(high) else high,
-                ]
+                lo, hi = VALID_RANGES[name]
+                entry["valid_range"] = [None if math.isinf(lo) else lo, None if math.isinf(hi) else hi]
             if name in QUALITY_GATES:
                 entry["quality_gates"] = dict(QUALITY_GATES[name])
         modalities_info.append(entry)
@@ -157,11 +169,12 @@ def inspect_checkpoint(checkpoint_or_config: str | Path | AstroPT3Config) -> dic
 
 
 def _is_missing(value: Any) -> bool:
-    if value is None or value is pd.NA or value is pd.NaT:
-        return True
-    if isinstance(value, (float, np.floating)):
-        return bool(np.isnan(value))
-    return False
+    return (
+        value is None
+        or value is pd.NA
+        or value is pd.NaT
+        or (isinstance(value, (float, np.floating)) and bool(np.isnan(value)))
+    )
 
 
 def _normalize_payload(value: Any, source: str | None, object_id: str) -> Any:
@@ -172,7 +185,6 @@ def _normalize_payload(value: Any, source: str | None, object_id: str) -> Any:
         value = value.as_py()
         if _is_missing(value):
             return None
-    # nested-pandas / DataFrame nested cell -> columnar dict
     if hasattr(value, "to_dict") and not isinstance(value, Mapping):
         if getattr(value, "empty", False):
             return None
@@ -180,15 +192,8 @@ def _normalize_payload(value: Any, source: str | None, object_id: str) -> Any:
             value = value.to_dict(orient="list")
         except TypeError:
             value = value.to_dict()
-    # list or 1-D object array of uniform dicts (nested-pandas Parquet serialization) -> columnar dict
-    if isinstance(value, np.ndarray) and value.ndim == 1:
-        if value.size == 0:
-            return None
-        if value.dtype == object and isinstance(value[0], Mapping):
-            keys = value[0].keys()
-            value = {k: [item.get(k) for item in value] for k in keys}
-    elif isinstance(value, list):
-        if not value:
+    if isinstance(value, list) or (isinstance(value, np.ndarray) and value.ndim == 1):
+        if len(value) == 0:
             return None
         if isinstance(value[0], Mapping):
             keys = value[0].keys()
@@ -206,20 +211,14 @@ def _normalize_payload(value: Any, source: str | None, object_id: str) -> Any:
         return decode_rgb_bytes(raw_bytes, object_id, seed=0)
 
     out = dict(value)
-    if "flux" in out and out["flux"] is not None:
-        flux = out["flux"]
-        if not isinstance(flux, torch.Tensor):
-            out["flux"] = _stack_nested(flux).astype(np.float32, copy=False)
-    if "band" in out and out["band"] is not None:
-        out["band"] = [str(b) for b in out["band"]]
-    if "lambda" in out and out["lambda"] is not None:
-        lam = out["lambda"]
-        if not isinstance(lam, torch.Tensor):
-            out["lambda"] = np.asarray(lam, dtype=np.float32)
-    if "mask" in out and out["mask"] is not None:
-        mask = out["mask"]
-        if not isinstance(mask, torch.Tensor):
-            out["mask"] = np.asarray(mask, dtype=bool)
+    if (flux := out.get("flux")) is not None and not isinstance(flux, torch.Tensor):
+        out["flux"] = _stack_nested(flux).astype(np.float32, copy=False)
+    if (band := out.get("band")) is not None:
+        out["band"] = [str(b) for b in band]
+    if (lam := out.get("lambda")) is not None and not isinstance(lam, torch.Tensor):
+        out["lambda"] = np.asarray(lam, dtype=np.float32)
+    if (mask := out.get("mask")) is not None and not isinstance(mask, torch.Tensor):
+        out["mask"] = np.asarray(mask, dtype=bool)
     if "fill_mask" in out:
         fm = out["fill_mask"]
         if _is_missing(fm):
@@ -238,8 +237,7 @@ def _normalize_payload(value: Any, source: str | None, object_id: str) -> Any:
 def _needed_record_keys(registry, modalities: Iterable[str]) -> set[str]:
     keys = {"object_id"}
     for name in modalities:
-        mod = registry.get_config(name)
-        keys.update(mod.record_keys)
+        keys.update(registry.get_config(name).record_keys)
         keys.update(QUALITY_GATES.get(name, ()))
     return keys
 
@@ -265,9 +263,7 @@ def _validate_and_project_columns(
     read_cols: list[str] = []
     seen_cols: set[str] = set()
     for key in needed:
-        src = projected_map[key] if projected_map and key in projected_map else (
-            None if key in removed else key
-        )
+        src = projected_map[key] if projected_map and key in projected_map else (None if key in removed else key)
         if src is not None and src in avail_set and src not in seen_cols:
             seen_cols.add(src)
             read_cols.append(src)
@@ -294,21 +290,20 @@ def _normalize_record(
                     f"column_map requested source column {source_col!r} for {target_key!r}, "
                     f"but record {index} only has {sorted(raw.keys())}"
                 )
+    removed = (set(column_map.values()) - set(column_map.keys())) if column_map else set()
     if needed_keys is None:
         record = dict(raw)
         if column_map:
             for target_key, source_col in column_map.items():
                 record[target_key] = raw[source_col]
-            for source_col in set(column_map.values()) - column_map.keys():
+            for source_col in removed:
                 del record[source_col]
     else:
-        removed = (set(column_map.values()) - set(column_map.keys())) if column_map else set()
-        record = {}
-        for key in needed_keys:
-            if column_map and key in column_map:
-                record[key] = raw[column_map[key]]
-            elif key not in removed and key in raw:
-                record[key] = raw[key]
+        record = {
+            key: raw[column_map[key]] if column_map and key in column_map else raw[key]
+            for key in needed_keys
+            if (column_map and key in column_map) or (key not in removed and key in raw)
+        }
     oid = record.get("object_id")
     object_id = f"obj_{index}" if _is_missing(oid) or str(oid) == "" else str(oid)
     record["object_id"] = object_id
@@ -317,34 +312,26 @@ def _normalize_record(
             continue
         if _is_missing(val):
             record[key] = None
-        elif (
-            isinstance(val, (Mapping, list, np.ndarray))
-            or hasattr(val, "as_py")
-            or hasattr(val, "to_dict")
-        ):
+        elif isinstance(val, (Mapping, list, np.ndarray)) or hasattr(val, "as_py") or hasattr(val, "to_dict"):
             record[key] = _normalize_payload(val, sources_by_key.get(key), object_id)
     return record
 
 
-def _load_npz_records(path: Path, *, id_column: str) -> list[dict[str, Any]]:
-    """Load one or more MMU records from flat dotted or double-underscore ``.npz`` keys.
+def _unwrap_npz_scalar(val: Any) -> Any:
+    if isinstance(val, np.generic) or (isinstance(val, np.ndarray) and val.ndim == 0):
+        return val.item()
+    return val
 
-    Keys such as ``image.flux`` / ``image__flux``, ``image.band``, or
-    ``spectrum.flux`` group into nested dicts. When the ID column is 1-D,
-    nested arrays with ``ndim >= 2`` (and 1-D ``bytes`` payloads) with leading
-    axis ``len(object_id)`` are sliced per object, while shared 1-D metadata
-    (bands, wavelengths) stay whole.
-    """
+
+def _load_npz_records(path: Path, *, id_column: str) -> list[dict[str, Any]]:
+    """Load one or more MMU records from flat dotted or double-underscore ``.npz`` keys."""
     with np.load(path, allow_pickle=False) as archive:
-        # Flat / grouped keys: support single object or batched when the IDs are 1-D.
         grouped: dict[str, Any] = {}
         for key in archive.files:
             arr = archive[key].copy()
-            if "__" in key:
-                parent, child = key.split("__", 1)
-                grouped.setdefault(parent, {})[child] = arr
-            elif "." in key:
-                parent, child = key.split(".", 1)
+            sep = "__" if "__" in key else ("." if "." in key else None)
+            if sep is not None:
+                parent, child = key.split(sep, 1)
                 grouped.setdefault(parent, {})[child] = arr
             else:
                 grouped[key] = arr
@@ -352,43 +339,40 @@ def _load_npz_records(path: Path, *, id_column: str) -> list[dict[str, Any]]:
         oid = grouped.get(id_column)
         if isinstance(oid, np.ndarray) and oid.ndim == 1:
             n = len(oid)
-            records = []
-            for i in range(n):
-                rec = {}
-                for k, v in grouped.items():
-                    if isinstance(v, dict):
-                        sub = {}
-                        for sk, sv in v.items():
-                            if (sv.ndim >= 2 or (sv.ndim == 1 and sk == "bytes")) and len(sv) == n:
-                                val = sv[i]
-                                sub[sk] = val.item() if isinstance(val, np.generic) else val
-                            elif sv.ndim == 0:
-                                sub[sk] = sv.item()
-                            else:
-                                sub[sk] = sv
-                        rec[k] = sub
-                    elif isinstance(v, np.ndarray) and v.ndim >= 1 and len(v) == n:
-                        val = v[i]
-                        rec[k] = val.item() if isinstance(val, np.generic) else val
-                    elif isinstance(v, np.ndarray) and v.ndim == 0:
-                        rec[k] = v.item()
-                    else:
-                        rec[k] = v
-                records.append(rec)
-            return records
-
-        rec = {}
-        for k, v in grouped.items():
-            if isinstance(v, dict):
-                rec[k] = {
-                    sk: sv.item() if isinstance(sv, np.ndarray) and sv.ndim == 0 else sv
-                    for sk, sv in v.items()
+            return [
+                {
+                    k: (
+                        {
+                            sk: _unwrap_npz_scalar(
+                                sv[i] if (sv.ndim >= 2 or (sv.ndim == 1 and sk == "bytes")) and len(sv) == n else sv
+                            )
+                            for sk, sv in v.items()
+                        }
+                        if isinstance(v, dict)
+                        else _unwrap_npz_scalar(v[i] if isinstance(v, np.ndarray) and v.ndim >= 1 and len(v) == n else v)
+                    )
+                    for k, v in grouped.items()
                 }
-            elif isinstance(v, np.ndarray) and v.ndim == 0:
-                rec[k] = v.item()
-            else:
-                rec[k] = v
-        return [rec]
+                for i in range(n)
+            ]
+
+        return [
+            {
+                k: {sk: _unwrap_npz_scalar(sv) for sk, sv in v.items()} if isinstance(v, dict) else _unwrap_npz_scalar(v)
+                for k, v in grouped.items()
+            }
+        ]
+
+
+def _chunked(rows: Iterable[Mapping[str, Any]], chunk_size: int) -> Iterator[list[Mapping[str, Any]]]:
+    buf: list[Mapping[str, Any]] = []
+    for row in rows:
+        buf.append(row)
+        if len(buf) >= chunk_size:
+            yield buf
+            buf = []
+    if buf:
+        yield buf
 
 
 def _iter_raw_chunks(
@@ -403,45 +387,31 @@ def _iter_raw_chunks(
         suffix = path.suffix.lower()
         if suffix in (".parquet", ".pq"):
             pf = pq.ParquetFile(path)
-            read_cols, projected_map = _validate_and_project_columns(
-                pf.schema_arrow.names, column_map, needed_keys
-            )
+            read_cols, projected_map = _validate_and_project_columns(pf.schema_arrow.names, column_map, needed_keys)
             for rb in pf.iter_batches(batch_size=chunk_size, columns=read_cols):
                 yield _record_batch_to_rows(rb), projected_map
             return
         if suffix == ".npz":
-            id_column = (column_map or {}).get("object_id", "object_id")
-            raw_rows: Sequence[Mapping[str, Any]] = _load_npz_records(path, id_column=id_column)
-            for start in range(0, len(raw_rows), chunk_size):
-                yield list(raw_rows[start : start + chunk_size]), column_map
-            return
-        if suffix == ".jsonl":
-            buf: list[Mapping[str, Any]] = []
+            rows: Iterable[Mapping[str, Any]] = _load_npz_records(
+                path, id_column=(column_map or {}).get("object_id", "object_id")
+            )
+        elif suffix == ".jsonl":
             with path.open() as handle:
-                for line in handle:
-                    if not line.strip():
-                        continue
-                    buf.append(json.loads(line))
-                    if len(buf) >= chunk_size:
-                        yield buf, column_map
-                        buf = []
-            if buf:
-                yield buf, column_map
+                for chunk in _chunked((json.loads(line) for line in handle if line.strip()), chunk_size):
+                    yield chunk, column_map
             return
-        if suffix == ".json":
+        elif suffix == ".json":
             loaded = json.loads(path.read_text())
-            raw_rows = [loaded] if isinstance(loaded, Mapping) else list(loaded)
-            for start in range(0, len(raw_rows), chunk_size):
-                yield list(raw_rows[start : start + chunk_size]), column_map
-            return
-        raise ValueError(
-            f"unsupported record file format {path.suffix!r} "
-            "(expected .parquet, .npz, .jsonl, or .json)"
-        )
+            rows = [loaded] if isinstance(loaded, Mapping) else list(loaded)
+        else:
+            raise ValueError(
+                f"unsupported record file format {path.suffix!r} (expected .parquet, .npz, .jsonl, or .json)"
+            )
+        for chunk in _chunked(rows, chunk_size):
+            yield chunk, column_map
+        return
     if isinstance(source, pa.Table):
-        read_cols, projected_map = _validate_and_project_columns(
-            source.column_names, column_map, needed_keys
-        )
+        read_cols, projected_map = _validate_and_project_columns(source.column_names, column_map, needed_keys)
         for rb in source.select(read_cols).to_batches(max_chunksize=chunk_size):
             yield _record_batch_to_rows(rb), projected_map
         return
@@ -449,27 +419,18 @@ def _iter_raw_chunks(
         yield [source], column_map
         return
     if hasattr(source, "to_dict") and hasattr(source, "columns"):
-        # pandas.DataFrame or nested_pandas.NestedFrame
-        read_cols, projected_map = _validate_and_project_columns(
-            list(source.columns), column_map, needed_keys
-        )
-        total = len(source)
-        for start in range(0, total, chunk_size):
-            end = min(total, start + chunk_size)
-            if read_cols:
-                chunk = source[read_cols].iloc[start:end].to_dict(orient="records")
-            else:
-                chunk = [{} for _ in range(end - start)]
+        read_cols, projected_map = _validate_and_project_columns(list(source.columns), column_map, needed_keys)
+        for start in range(0, len(source), chunk_size):
+            end = min(len(source), start + chunk_size)
+            chunk = (
+                source[read_cols].iloc[start:end].to_dict(orient="records")
+                if read_cols
+                else [{} for _ in range(end - start)]
+            )
             yield chunk, projected_map
         return
-    buf = []
-    for row in source:
-        buf.append(row)
-        if len(buf) >= chunk_size:
-            yield buf, column_map
-            buf = []
-    if buf:
-        yield buf, column_map
+    for chunk in _chunked(source, chunk_size):
+        yield chunk, column_map
 
 
 def _iter_record_chunks(
@@ -481,7 +442,8 @@ def _iter_record_chunks(
     chunk_size: int = 64,
 ) -> Iterator[list[dict[str, Any]]]:
     sources_by_key = {
-        m["record_keys"][0]: m["source"] for m in (config.modalities if config else ())
+        m["record_keys"][0]: m["source"]
+        for m in (config.modalities if config else ())
         if m["family"] in ("spectrum", "image")
     }
     seen: dict[str, int] = {}
@@ -496,9 +458,7 @@ def _iter_record_chunks(
             )
             oid = record["object_id"]
             if oid in seen:
-                raise ValueError(
-                    f"duplicate object_id {oid!r} after normalization (rows {seen[oid]} and {index})"
-                )
+                raise ValueError(f"duplicate object_id {oid!r} after normalization (rows {seen[oid]} and {index})")
             seen[oid] = index
             index += 1
             records.append(record)
@@ -512,15 +472,10 @@ def load_records(
     config: AstroPT3Config | None = None,
     column_map: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Load a local file, mapping, sequence of records, Arrow table, or DataFrame.
-
-    Pass the checkpoint config for source-specific survey decoding.
-    """
+    """Load a local file, mapping, sequence of records, Arrow table, or DataFrame."""
     return [
         record
-        for chunk in _iter_record_chunks(
-            source, config=config, column_map=column_map, needed_keys=None
-        )
+        for chunk in _iter_record_chunks(source, config=config, column_map=column_map, needed_keys=None)
         for record in chunk
     ]
 
@@ -540,7 +495,7 @@ def _to_pyarrow_friendly(value: Any) -> Any:
 
 
 def save_records_parquet(records: Sequence[Mapping[str, Any]], path: str | Path) -> Path:
-    """Write MMU-schema record dicts to a Parquet file readable by :func:`load_records`."""
+    """Write MMU-schema or tabular record dicts to a Parquet file readable by :func:`load_records`."""
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     columns = dict.fromkeys(key for row in records for key in row)
@@ -549,9 +504,18 @@ def save_records_parquet(records: Sequence[Mapping[str, Any]], path: str | Path)
     return out
 
 
-def save_table_parquet(rows: Sequence[Mapping[str, Any]], path: str | Path) -> Path:
-    """Write tabular inference outputs (keyed by ``object_id``) to Parquet."""
-    return save_records_parquet(rows, path)
+save_table_parquet = save_records_parquet
+
+
+def _write_npz_manifest(
+    npz_path: Path,
+    manifest_path: Path,
+    arrays: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+) -> None:
+    npz_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(npz_path, **arrays)
+    manifest_path.write_text(json.dumps(manifest, indent=2))
 
 
 # ---------------------------------------------------------------------------
@@ -565,14 +529,6 @@ def _move_batch(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
         k: {m: tensor.to(device) for m, tensor in v.items()} if isinstance(v, dict) else v.to(device)
         for k, v in batch.items()
     }
-
-
-def _flag_passes(record: Mapping[str, Any], flag: str, limit: float) -> bool:
-    raw = record.get(flag)
-    if raw is None:
-        return False
-    val = float(raw.detach() if isinstance(raw, torch.Tensor) else raw)
-    return val == limit if flag in _ZERO_WARNING_FLAGS else val <= limit
 
 
 def _apply_overrides(
@@ -590,39 +546,30 @@ def _apply_overrides(
             raise ValueError(f"override modality {name!r} is not in checkpoint config")
         mod = registry.get_config(name)
         if mod.family != "scalar":
-            raise ValueError(
-                f"overrides only support scalar modalities; {name!r} has family {mod.family!r}"
-            )
+            raise ValueError(f"overrides only support scalar modalities; {name!r} has family {mod.family!r}")
         overridden_keys.update(mod.record_keys)
         if len(mod.record_keys) == 1:
             rec[mod.record_keys[0]] = raw_val
         else:
-            is_vector = (
-                isinstance(raw_val, Sequence) and not isinstance(raw_val, (str, bytes))
-            ) or (
+            is_vector = (isinstance(raw_val, Sequence) and not isinstance(raw_val, (str, bytes))) or (
                 isinstance(raw_val, (torch.Tensor, np.ndarray)) and raw_val.ndim == 1
             )
             if not is_vector or len(raw_val) != len(mod.record_keys):
-                raise ValueError(
-                    f"override for {name!r} needs {len(mod.record_keys)} values "
-                    f"for keys {list(mod.record_keys)}"
-                )
+                raise ValueError(f"override for {name!r} needs {len(mod.record_keys)} values for keys {list(mod.record_keys)}")
             for key, val in zip(mod.record_keys, raw_val, strict=True):
                 rec[key] = val
         for flag, limit in QUALITY_GATES.get(name, {}).items():
-            rec[flag] = 0.0 if flag in _ZERO_WARNING_FLAGS else float(limit)
+            rec[flag] = float(limit)
             touched_flags.add(flag)
         if not has_modality(mod, rec):
-            raise ValueError(
-                f"override {name}={raw_val!r} failed valid range or category constraints"
-            )
+            raise ValueError(f"override {name}={raw_val!r} failed valid range or category constraints")
     if touched_flags:
         # Resetting a shared quality flag for an override must not un-gate sibling scalars.
         for other_name, other_mod in registry.modalities.items():
             if other_name in overrides:
                 continue
             gates = QUALITY_GATES.get(other_name, {})
-            if any(flag in touched_flags and not _flag_passes(record, flag, limit) for flag, limit in gates.items()):
+            if any(flag in touched_flags and not quality_flag_passes(record, flag, limit) for flag, limit in gates.items()):
                 for key in other_mod.record_keys:
                     if key not in overridden_keys:
                         rec[key] = None
@@ -645,13 +592,10 @@ def _validate_positive_int(value: int, name: str) -> None:
 
 
 def _validate_modalities(names: Sequence[str], registry) -> list[str]:
-    result = []
-    seen = set()
+    result, seen = [], set()
     for name in names:
         if name not in registry.modalities:
-            raise ValueError(
-                f"unknown modality {name!r}; checkpoint supports {registry.names()}"
-            )
+            raise ValueError(f"unknown modality {name!r}; checkpoint supports {registry.names()}")
         if name in seen:
             raise ValueError(f"duplicate modality {name!r}")
         seen.add(name)
@@ -669,12 +613,10 @@ def _append_begin_token(seq: ObjectSeq | None, begin_id: int, object_id: str) ->
             positions={},
             object_id=object_id,
         )
-    new_ids = torch.cat([seq.input_ids, torch.tensor([begin_id], dtype=torch.long)])
     false_one = torch.zeros(1, dtype=torch.bool)
-    new_masks = {m: torch.cat([mask, false_one]) for m, mask in seq.masks.items()}
     return ObjectSeq(
-        input_ids=new_ids,
-        masks=new_masks,
+        input_ids=torch.cat([seq.input_ids, torch.tensor([begin_id], dtype=torch.long)]),
+        masks={m: torch.cat([mask, false_one]) for m, mask in seq.masks.items()},
         values=dict(seq.values),
         positions=dict(seq.positions),
         object_id=seq.object_id,
@@ -693,8 +635,7 @@ def _default_image_side(mod: ModalityConfig) -> int:
     n_side = math.isqrt(mod.max_positions)
     if n_side * n_side != mod.max_positions:
         raise ValueError(
-            f"cannot infer default square side for image modality {mod.name!r} "
-            f"(max_positions={mod.max_positions})"
+            f"cannot infer default square side for image modality {mod.name!r} (max_positions={mod.max_positions})"
         )
     return n_side * mod.patch_size
 
@@ -705,8 +646,7 @@ def _default_spectrum_grid(mod: ModalityConfig) -> torch.Tensor:
     if mod.source == "sdss":
         return _SDSS_DEFAULT_LAMBDA_GRID.clone()
     raise NotImplementedError(
-        f"no default wavelength grid for spectrum source {mod.source!r}; "
-        "pass wavelength_grids={modality: array}"
+        f"no default wavelength grid for spectrum source {mod.source!r}; pass wavelength_grids={{modality: array}}"
     )
 
 
@@ -727,19 +667,13 @@ def _unpatchify_to_physical_image(
         n_side = math.isqrt(n_patches)
         if n_side * n_side != n_patches:
             raise ValueError(f"{mod.name!r} needs image_shape metadata for {n_patches} patches")
-        side = n_side * mod.patch_size
-        image_shape = (side, side)
+        image_shape = (n_side * mod.patch_size, n_side * mod.patch_size)
     if spiral and image_shape[0] != image_shape[1]:
         raise ValueError(f"spiral ordering requires a square image, got {image_shape}")
-    channels = len(bands)
-    pixels = torch.stack(
-        [
-            unpatchify_image(
-                antispiralise(t) if spiral else t, mod.patch_size, channels, image_shape
-            )
-            for t in batch_tokens
-        ]
-    )
+    pixels = torch.stack([
+        unpatchify_image(antispiralise(t) if spiral else t, mod.patch_size, len(bands), image_shape)
+        for t in batch_tokens
+    ])
     phys = physical_inverse(pixels, bands, divisor=image_norm_divisor)
     return (phys[0] if single else phys), bands
 
@@ -755,9 +689,7 @@ def _unpatchify_to_physical_spectrum(
     single = tokens.ndim == 2
     batch_tokens = tokens.unsqueeze(0) if single else tokens
     unpatched = torch.stack([unpatchify_spectrum(t, len(lam)) for t in batch_tokens])
-    phys = spectral_inverse(
-        unpatched, lam.to(unpatched.dtype), divisor=spectra_norm_divisor, source=mod.source or ""
-    )
+    phys = spectral_inverse(unpatched, lam.to(unpatched.dtype), divisor=spectra_norm_divisor, source=mod.source or "")
     return phys[0] if single else phys
 
 
@@ -770,19 +702,14 @@ def _count_separated_components(
     sep_sigma: float = 2.0,
 ) -> int:
     """Estimate modality from component weights and separation, not density peaks."""
-    order = np.argsort(pi)[::-1]
     kept: list[int] = []
-    for idx in order:
+    for idx in np.argsort(pi)[::-1]:
         if pi[idx] < weight_thresh:
             continue
-        is_distinct = True
-        for prev in kept:
-            scale = np.minimum(sigma[idx], sigma[prev]).clip(min=1e-6)
-            dist = float(np.linalg.norm((mu[idx] - mu[prev]) / scale))
-            if dist <= sep_sigma:
-                is_distinct = False
-                break
-        if is_distinct:
+        if all(
+            float(np.linalg.norm((mu[idx] - mu[prev]) / np.minimum(sigma[idx], sigma[prev]).clip(min=1e-6))) > sep_sigma
+            for prev in kept
+        ):
             kept.append(int(idx))
     return max(1, len(kept))
 
@@ -798,38 +725,23 @@ def _summarize_gmm_scalar(
     seed: int,
 ) -> dict[str, Any]:
     """Summarize one scalar GMM posterior in normalized and physical units."""
-    logits_f = logits_pi.detach().float().cpu()  # [K]
-    mu_f = mu.detach().float().cpu()  # [K, D]
-    log_s_f = log_sigma.detach().float().cpu()  # [K, D]
-    pi_f = torch.softmax(logits_f, dim=-1)
-    sigma_f = log_s_f.exp()
+    logits_f = logits_pi.detach().float().cpu()
+    mu_f = mu.detach().float().cpu()
+    log_s_f = log_sigma.detach().float().cpu()
+    pi_f, sigma_f = torch.softmax(logits_f, dim=-1), log_s_f.exp()
     dim = mu_f.shape[-1]
 
     gen = torch.Generator().manual_seed(seed)
-    draws_norm = sample_gmm(
-        logits_f.unsqueeze(0).expand(n_mc, -1),
-        mu_f.unsqueeze(0).expand(n_mc, -1, -1),
-        log_s_f.unsqueeze(0).expand(n_mc, -1, -1),
-        temperature=1.0,
-        argmax=False,
-        generator=gen,
-    )  # [n_mc, D]
-    entropy = float(
-        gmm_nll(
-            draws_norm,
-            logits_f.unsqueeze(0).expand(n_mc, -1),
-            mu_f.unsqueeze(0).expand(n_mc, -1, -1),
-            log_s_f.unsqueeze(0).expand(n_mc, -1, -1),
-        ).mean().item()
-    )
+    exp_lpi = logits_f.unsqueeze(0).expand(n_mc, -1)
+    exp_mu = mu_f.unsqueeze(0).expand(n_mc, -1, -1)
+    exp_ls = log_s_f.unsqueeze(0).expand(n_mc, -1, -1)
+    draws_norm = sample_gmm(exp_lpi, exp_mu, exp_ls, temperature=1.0, argmax=False, generator=gen)
+    entropy = float(gmm_nll(draws_norm, exp_lpi, exp_mu, exp_ls).mean().item())
 
-    constrained_draws = constrain_scalar_sample(name, draws_norm)
-    draws_phys = scalar_inverse(name, constrained_draws).numpy()  # [n_mc, D]
-    centers_phys = scalar_inverse(name, constrain_scalar_sample(name, mu_f)).numpy()  # [K, D]
+    draws_phys = scalar_inverse(name, constrain_scalar_sample(name, draws_norm)).numpy()
+    centers_phys = scalar_inverse(name, constrain_scalar_sample(name, mu_f)).numpy()
     top = int(pi_f.argmax().item())
     n_modes = _count_separated_components(pi_f.numpy(), mu_f.numpy(), sigma_f.numpy())
-    mean_phys = draws_phys.mean(axis=0)
-    std_phys = draws_phys.std(axis=0)
     q16, q50, q84 = np.percentile(draws_phys, [16.0, 50.0, 84.0], axis=0)
 
     def _collapse(arr: np.ndarray) -> float | list[float]:
@@ -838,8 +750,8 @@ def _summarize_gmm_scalar(
     return {
         "kind": "continuous",
         "dim": dim,
-        "mean": _collapse(mean_phys),
-        "std": _collapse(std_phys),
+        "mean": _collapse(draws_phys.mean(axis=0)),
+        "std": _collapse(draws_phys.std(axis=0)),
         "q16": _collapse(q16),
         "median": _collapse(q50),
         "q84": _collapse(q84),
@@ -849,12 +761,8 @@ def _summarize_gmm_scalar(
         "multimodal": n_modes >= 2,
         "weights": [float(x) for x in pi_f.numpy()],
         "component_centers_phys": [_collapse(row) for row in centers_phys],
-        "means_norm": [
-            float(row[0]) if dim == 1 else [float(x) for x in row] for row in mu_f.numpy()
-        ],
-        "stds_norm": [
-            float(row[0]) if dim == 1 else [float(x) for x in row] for row in sigma_f.numpy()
-        ],
+        "means_norm": [_collapse(row) for row in mu_f.numpy()],
+        "stds_norm": [_collapse(row) for row in sigma_f.numpy()],
     }
 
 
@@ -862,14 +770,12 @@ def _summarize_gmm_scalar(
 def _summarize_categorical_scalar(logits: torch.Tensor) -> dict[str, Any]:
     logits_f = logits.detach().float().cpu()
     probs = torch.softmax(logits_f, dim=-1)
-    log_probs = F.log_softmax(logits_f, dim=-1)
-    entropy = float(-(probs * log_probs).sum().item())
     pred_class = int(probs.argmax().item())
     return {
         "kind": "categorical",
         "pred_class": pred_class,
         "confidence": float(probs[pred_class].item()),
-        "entropy": entropy,
+        "entropy": float(-(probs * F.log_softmax(logits_f, dim=-1)).sum().item()),
         "probs": [float(x) for x in probs.numpy()],
     }
 
@@ -880,12 +786,21 @@ def _select_layer_index(layer: str | int, num_hidden_layers: int) -> int:
     if layer == "last":
         return num_hidden_layers
     if isinstance(layer, int) and not isinstance(layer, bool):
-        total = num_hidden_layers + 1  # embeddings at 0 .. final block at num_hidden_layers
+        total = num_hidden_layers + 1
         idx = layer if layer >= 0 else total + layer
-        if not 0 <= idx < total:
-            raise ValueError(f"layer {layer} out of range for {num_hidden_layers} layers")
-        return idx
+        if 0 <= idx < total:
+            return idx
+        raise ValueError(f"layer {layer} out of range for {num_hidden_layers} layers")
     raise ValueError(f"unsupported layer specifier {layer!r} (use 'middle', 'last', or int)")
+
+
+def _slice_object_spans(obj: ObjectSeq, offsets: dict[str, int]) -> dict[str, tuple[int, int]]:
+    spans: dict[str, tuple[int, int]] = {}
+    for m, vals in obj.values.items():
+        cnt = len(vals)
+        spans[m] = (offsets[m], offsets[m] + cnt)
+        offsets[m] += cnt
+    return spans
 
 
 # ---------------------------------------------------------------------------
@@ -914,28 +829,16 @@ class AstroPTPipeline:
 
         import astropt3  # noqa: F401  -- registers Auto classes
 
-        if device is None:
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        device_str = str(device)
+        device = ("cuda" if torch.cuda.is_available() else "cpu") if device is None else device
         if dtype is None:
-            resolved_dtype = torch.bfloat16 if device_str.startswith("cuda") else torch.float32
+            resolved_dtype = torch.bfloat16 if str(device).startswith("cuda") else torch.float32
         elif isinstance(dtype, str):
-            dtype_map = {
-                "float32": torch.float32,
-                "fp32": torch.float32,
-                "bfloat16": torch.bfloat16,
-                "bf16": torch.bfloat16,
-                "float16": torch.float16,
-                "fp16": torch.float16,
-            }
-            if dtype not in dtype_map:
+            if dtype not in _DTYPE_MAP:
                 raise ValueError(f"unsupported dtype {dtype!r}")
-            resolved_dtype = dtype_map[dtype]
+            resolved_dtype = _DTYPE_MAP[dtype]
         else:
             resolved_dtype = dtype
-
-        model = AutoModel.from_pretrained(checkpoint).to(device=device, dtype=resolved_dtype).eval()
-        return cls(model)
+        return cls(AutoModel.from_pretrained(checkpoint).to(device=device, dtype=resolved_dtype).eval())
 
     @property
     def device(self) -> torch.device:
@@ -945,14 +848,37 @@ class AstroPTPipeline:
     def dtype(self) -> torch.dtype:
         return next(self.model.parameters()).dtype
 
-    def _collate_chunk(
-        self, chunk: list[ObjectSeq], seq_len: int
-    ) -> tuple[list[list[ObjectSeq]], dict[str, Any]]:
+    def _collate_chunk(self, chunk: list[ObjectSeq], seq_len: int) -> tuple[list[list[ObjectSeq]], dict[str, Any]]:
         collator = PackedCollator(self.config, seq_len=max(seq_len, max(len(o) for o in chunk)))
         packed_rows = collator.pack_rows(chunk)
         row_len = max(sum(len(obj) for obj in row) for row in packed_rows)
         trimmed = PackedCollator(self.config, seq_len=row_len) if row_len < collator.seq_len else collator
         return packed_rows, _move_batch(trimmed.collate_rows(packed_rows), self.device)
+
+    def _build_seq(self, rec: dict[str, Any], order: list[str], *, missing_label: str = "required") -> ObjectSeq:
+        missing = [m for m in order if not _observed(self.registry.get_config(m), rec)]
+        if missing:
+            raise ValueError(f"record {rec['object_id']!r} is missing {missing_label} modalities {missing}")
+        return self.sequencer.build(
+            rec,
+            modality_order=order,
+            include_scalars=any(self.registry.get_config(m).scalar for m in order),
+            only_modalities=order,
+        )
+
+    def _to_physical_image(self, toks: torch.Tensor, mod: ModalityConfig, image_shape: tuple[int, int] | None):
+        return _unpatchify_to_physical_image(
+            toks,
+            mod,
+            spiral=self.config.spiral,
+            image_norm_divisor=self.config.image_norm_divisor,
+            image_shape=image_shape,
+        )
+
+    def _to_physical_spectrum(self, toks: torch.Tensor, mod: ModalityConfig, lam: torch.Tensor) -> torch.Tensor:
+        return _unpatchify_to_physical_spectrum(
+            toks, mod, lam, spectra_norm_divisor=self.config.spectra_norm_divisor
+        )
 
     # ------------------------------------------------------------------
     # 0. inspect
@@ -986,18 +912,14 @@ class AstroPTPipeline:
         a density on raw physical flux: there is no preprocessing Jacobian or
         marginalization over missing measurements. Continuous scalars are also
         scored in normalized units; categorical scalars use cross-entropy.
-        Use ``grad=True`` for attribution, or compare ``nll_total`` across
-        contexts for identical target tokens.
         """
         _validate_positive_int(batch_size, "batch_size")
         self.model.eval()
         explicit_targets = _validate_modalities(targets, self.registry) if targets is not None else None
         explicit_given = _validate_modalities(given, self.registry) if given is not None else None
         override_names = _validate_modalities(list(overrides.keys()), self.registry) if overrides else []
-
         if explicit_targets is not None and explicit_given is not None:
-            overlap = set(explicit_targets) & set(explicit_given)
-            if overlap:
+            if overlap := set(explicit_targets) & set(explicit_given):
                 raise ValueError(f"modalities cannot be in both given and targets: {sorted(overlap)}")
 
         active = (
@@ -1013,11 +935,7 @@ class AstroPTPipeline:
 
         with torch.set_grad_enabled(grad):
             for rec_chunk in _iter_record_chunks(
-                records,
-                config=self.config,
-                column_map=column_map,
-                needed_keys=needed_keys,
-                chunk_size=batch_size,
+                records, config=self.config, column_map=column_map, needed_keys=needed_keys, chunk_size=batch_size
             ):
                 chunk_objs: list[ObjectSeq] = []
                 chunk_targets: list[list[str]] = []
@@ -1030,47 +948,31 @@ class AstroPTPipeline:
                     if explicit_targets is not None:
                         obj_targets = list(explicit_targets)
                     else:
-                        obj_given_set = set(obj_given)
+                        given_set = set(obj_given)
                         obj_targets = [
                             name
                             for name in self.registry.names()
-                            if name not in obj_given_set and _observed(self.registry.get_config(name), rec)
+                            if name not in given_set and _observed(self.registry.get_config(name), rec)
                         ]
                     if not obj_targets:
                         raise ValueError(f"record {rec['object_id']!r} has no target modalities to score")
-                    order = [*obj_given, *obj_targets]
-                    missing = [m for m in order if not _observed(self.registry.get_config(m), rec)]
-                    if missing:
-                        raise ValueError(
-                            f"record {rec['object_id']!r} is missing required modalities {missing}"
-                        )
-                    seq = self.sequencer.build(
-                        rec,
-                        modality_order=order,
-                        include_scalars=any(self.registry.get_config(m).scalar for m in order),
-                        only_modalities=order,
-                    )
-                    chunk_objs.append(seq)
+                    chunk_objs.append(self._build_seq(rec, [*obj_given, *obj_targets]))
                     chunk_targets.append(obj_targets)
 
                 _, batch = self._collate_chunk(chunk_objs, seq_len)
 
-                # Flow patch modalities once to recover exact z and logdet without
-                # duplicating flow compute inside model.forward().
+                # Flow patch modalities once to recover exact z and logdet without duplicating flow compute.
                 latents = dict(batch["modality_values"])
                 logdets: dict[str, torch.Tensor] = {}
                 for name, flow in self.model.flows.items():
-                    if name not in latents:
-                        continue
-                    z, ld = flow(
-                        latents[name],
-                        batch["modality_positions"][name],
-                        flow_object_ids(batch["position_ids"], batch["modality_masks"][name]),
-                    )
-                    latents[name] = z
-                    logdets[name] = ld
+                    if name in latents:
+                        latents[name], logdets[name] = flow(
+                            latents[name],
+                            batch["modality_positions"][name],
+                            flow_object_ids(batch["position_ids"], batch["modality_masks"][name]),
+                        )
 
-                out = self.model(
+                hidden = self.model(
                     input_ids=batch["input_ids"],
                     position_ids=batch["position_ids"],
                     modality_masks=batch["modality_masks"],
@@ -1078,52 +980,37 @@ class AstroPTPipeline:
                     modality_positions=batch["modality_positions"],
                     compute_loss=False,
                     values_are_latents=True,
-                )
-                hidden = out.last_hidden_state
+                ).last_hidden_state
 
-                # Compute flat per-token NLL for every modality present in this batch.
                 needed = {m for tlist in chunk_targets for m in tlist}
                 token_nlls: dict[str, torch.Tensor] = {}
                 for name in sorted(needed):
-                    mask = batch["modality_masks"][name]
-                    h_pred = hidden[left_shift_mask(mask)]
+                    h_pred = hidden[left_shift_mask(batch["modality_masks"][name])]
                     if name in self.model.categorical_names:
                         logits = self.model.decoders[name](h_pred).float()
-                        target_idx = latents[name].argmax(dim=-1)
-                        token_nlls[name] = F.cross_entropy(logits, target_idx, reduction="none")
+                        token_nlls[name] = F.cross_entropy(logits, latents[name].argmax(dim=-1), reduction="none")
                     else:
                         logits_pi, mu, log_sigma = self.model.decoders[name](h_pred)
                         nll = gmm_nll(latents[name], logits_pi, mu, log_sigma)
-                        if name in logdets:
-                            nll = nll - logdets[name].to(nll.dtype)
-                        token_nlls[name] = nll
+                        token_nlls[name] = nll - logdets[name].to(nll.dtype) if name in logdets else nll
 
-                # Slice flat modality token NLLs back to individual objects (row-major order).
                 offsets = dict.fromkeys(batch["modality_masks"], 0)
                 for obj, obj_targets in zip(chunk_objs, chunk_targets, strict=True):
-                    obj_slices: dict[str, torch.Tensor] = {}
-                    for m in obj.values:
-                        count = len(obj.values[m])
-                        if m in token_nlls:
-                            obj_slices[m] = token_nlls[m][offsets[m] : offsets[m] + count]
-                        offsets[m] += count
-
+                    spans = _slice_object_spans(obj, offsets)
                     row: dict[str, Any] = {"object_id": obj.object_id}
                     obj_total = hidden.new_zeros((), dtype=torch.float32)
                     n_tok_total = 0
                     for m in obj_targets:
-                        tok_loss = obj_slices[m]
+                        s, e = spans[m]
+                        tok_loss = token_nlls[m][s:e]
                         mod = self.registry.get_config(m)
-                        m_sum = tok_loss.sum()
-                        m_mean = tok_loss.mean()
+                        m_sum, m_mean = tok_loss.sum(), tok_loss.mean()
                         obj_total = obj_total + m_sum
                         n_tok_total += int(tok_loss.numel())
                         row[f"nll_{m}"] = float(m_mean.detach().item())
                         row[f"nll_sum_{m}"] = float(m_sum.detach().item())
                         if mod.family != "scalar":
-                            row[f"nll_per_dim_{m}"] = float(
-                                (m_mean / mod.input_size).detach().item()
-                            )
+                            row[f"nll_per_dim_{m}"] = float((m_mean / mod.input_size).detach().item())
                         row[f"n_tokens_{m}"] = int(tok_loss.numel())
 
                         if per_token:
@@ -1131,11 +1018,7 @@ class AstroPTPipeline:
                             detail: dict[str, Any] = {"token_nll": arr}
                             if mod.family == "image":
                                 height, width = obj.image_shapes[m]
-                                unsp = (
-                                    antispiralise(torch.from_numpy(arr)).numpy()
-                                    if self.config.spiral
-                                    else arr
-                                )
+                                unsp = antispiralise(torch.from_numpy(arr)).numpy() if self.config.spiral else arr
                                 detail["map_2d"] = unsp.reshape(height // mod.patch_size, width // mod.patch_size)
                             elif mod.family == "spectrum":
                                 detail["lambda_patch"] = (
@@ -1175,11 +1058,7 @@ class AstroPTPipeline:
         override_names: Sequence[str],
     ) -> list[str]:
         if explicit_given is not None:
-            cond = list(explicit_given)
-            for name in override_names:
-                if name not in cond and name not in target_names:
-                    cond.append(name)
-            return cond
+            return [*explicit_given, *(n for n in override_names if n not in explicit_given and n not in target_names)]
         return [
             name
             for name in self.registry.names()
@@ -1199,12 +1078,7 @@ class AstroPTPipeline:
     ) -> tuple[dict[str, Any], dict[str, torch.Tensor] | None]:
         if target in self.model.categorical_names:
             summary = _summarize_categorical_scalar(head)
-            tensors = (
-                {"logits": head.float(), "probs": torch.softmax(head.float(), dim=-1)}
-                if grad
-                else None
-            )
-            return summary, tensors
+            return summary, ({"logits": head.float(), "probs": torch.softmax(head.float(), dim=-1)} if grad else None)
         logits_pi, mu, log_sigma = head
         summary = _summarize_gmm_scalar(target, logits_pi, mu, log_sigma, n_mc=n_mc, seed=seed)
         if not grad:
@@ -1232,16 +1106,7 @@ class AstroPTPipeline:
         seq_len: int = 4096,
         batch_size: int = 8,
     ) -> dict[str, Any]:
-        """Predictive head readout: zero-shot scalar posteriors or teacher-forced recon.
-
-        - ``teacher_forced=False`` (default): zero-shot marginal posterior at
-          ``<|begin_t|>`` for each scalar target (continuous GMM quantiles,
-          component centers, entropy and a weight/separation heuristic for
-          multimodality; or categorical probabilities).
-        - ``teacher_forced=True``: read out the next latent token given observed
-          latents. Patch predictions are inverted over the whole span: physical
-          residuals are reconstructions, not causal next-patch forecast errors.
-        """
+        """Predictive head readout: zero-shot scalar posteriors or teacher-forced recon."""
         _validate_positive_int(batch_size, "batch_size")
         _validate_positive_int(n_mc, "n_mc")
         self.model.eval()
@@ -1256,20 +1121,13 @@ class AstroPTPipeline:
                 f"cannot predict overridden targets {sorted(overridden_targets)}; "
                 "use them as conditioning modalities instead"
             )
-
-        if explicit_given is not None:
-            overlap = set(target_names) & set(explicit_given)
-            if overlap:
-                raise ValueError(f"modalities cannot be in both given and targets: {sorted(overlap)}")
+        if explicit_given is not None and (overlap := set(target_names) & set(explicit_given)):
+            raise ValueError(f"modalities cannot be in both given and targets: {sorted(overlap)}")
 
         active = (
             [*target_names, *explicit_given, *override_names]
             if explicit_given is not None
-            else [
-                *(m for m in self.registry.names() if not self.registry.get_config(m).scalar),
-                *target_names,
-                *override_names,
-            ]
+            else [*(m for m in self.registry.names() if not self.registry.get_config(m).scalar), *target_names, *override_names]
         )
         needed_keys = _needed_record_keys(self.registry, active)
 
@@ -1289,8 +1147,7 @@ class AstroPTPipeline:
                 batch_size=batch_size,
             )
 
-        non_scalar = [t for t in target_names if not self.registry.get_config(t).scalar]
-        if non_scalar:
+        if non_scalar := [t for t in target_names if not self.registry.get_config(t).scalar]:
             raise ValueError(
                 f"zero-shot predict only supports scalar targets, got {non_scalar}; "
                 "pass teacher_forced=True for full-span reconstruction or use generate() for rollout"
@@ -1303,35 +1160,17 @@ class AstroPTPipeline:
 
         with torch.set_grad_enabled(grad):
             for rec_chunk in _iter_record_chunks(
-                records,
-                config=self.config,
-                column_map=column_map,
-                needed_keys=needed_keys,
-                chunk_size=batch_size,
+                records, config=self.config, column_map=column_map, needed_keys=needed_keys, chunk_size=batch_size
             ):
-                # Build independent marginal query sequences ending in <|begin_{target}|>.
                 query_seqs: list[ObjectSeq] = []
-                query_meta: list[tuple[int, str, str]] = []  # (record_idx, object_id, target)
+                query_meta: list[tuple[int, str, str]] = []
                 for raw_rec in rec_chunk:
                     rec = _apply_overrides(raw_rec, overrides, self.registry)
                     oid = rec["object_id"]
                     object_ids.append(oid)
                     predictions[oid] = {}
                     cond = self._predict_conditioning(rec, target_names, explicit_given, override_names)
-                    if explicit_given is not None:
-                        missing = [m for m in cond if not _observed(self.registry.get_config(m), rec)]
-                        if missing:
-                            raise ValueError(
-                                f"record {oid!r} is missing conditioning modalities {missing}"
-                            )
-                    base_seq: ObjectSeq | None = None
-                    if cond:
-                        base_seq = self.sequencer.build(
-                            rec,
-                            modality_order=cond,
-                            include_scalars=any(self.registry.get_config(m).scalar for m in cond),
-                            only_modalities=cond,
-                        )
+                    base_seq = self._build_seq(rec, cond, missing_label="conditioning") if cond else None
                     for target in target_names:
                         token_ids = self.registry.get_config(target).token_ids
                         assert token_ids is not None
@@ -1340,13 +1179,10 @@ class AstroPTPipeline:
                     record_idx += 1
 
                 for start in range(0, len(query_seqs), batch_size):
-                    chunk_seqs = query_seqs[start : start + batch_size]
                     chunk_meta = query_meta[start : start + batch_size]
-                    packed_rows, batch = self._collate_chunk(chunk_seqs, seq_len)
-                    out = self.model(**batch, compute_loss=False)
-                    hidden = out.last_hidden_state
+                    packed_rows, batch = self._collate_chunk(query_seqs[start : start + batch_size], seq_len)
+                    hidden = self.model(**batch, compute_loss=False).last_hidden_state
 
-                    # Extract hidden state at the final <|begin_t|> token of each packed object.
                     cursor = 0
                     for b, row_objs in enumerate(packed_rows):
                         pos = 0
@@ -1399,11 +1235,7 @@ class AstroPTPipeline:
 
         with torch.set_grad_enabled(grad):
             for rec_chunk in _iter_record_chunks(
-                records,
-                config=self.config,
-                column_map=column_map,
-                needed_keys=needed_keys,
-                chunk_size=batch_size,
+                records, config=self.config, column_map=column_map, needed_keys=needed_keys, chunk_size=batch_size
             ):
                 chunk_objs: list[ObjectSeq] = []
                 chunk_recs: list[dict[str, Any]] = []
@@ -1414,42 +1246,20 @@ class AstroPTPipeline:
                     predictions[oid] = {}
                     chunk_recs.append(rec)
                     cond = self._predict_conditioning(rec, target_names, explicit_given, override_names)
-                    order = [*cond, *target_names]
-                    missing = [m for m in order if not _observed(self.registry.get_config(m), rec)]
-                    if missing:
-                        raise ValueError(
-                            f"record {oid!r} is missing required modalities {missing}"
-                        )
-                    chunk_objs.append(
-                        self.sequencer.build(
-                            rec,
-                            modality_order=order,
-                            include_scalars=any(self.registry.get_config(m).scalar for m in order),
-                            only_modalities=order,
-                        )
-                    )
+                    chunk_objs.append(self._build_seq(rec, [*cond, *target_names]))
 
                 _, batch = self._collate_chunk(chunk_objs, seq_len)
-                out = self.model(**batch, compute_loss=False)
-                hidden = out.last_hidden_state
-
-                # Decode all requested targets across this batch.
-                decoded_heads: dict[str, Any] = {}
-                for target in target_names:
-                    mask = batch["modality_masks"][target]
-                    decoded_heads[target] = self.model.decoders[target](
-                        hidden[left_shift_mask(mask)]
-                    )
+                hidden = self.model(**batch, compute_loss=False).last_hidden_state
+                decoded_heads = {
+                    t: self.model.decoders[t](hidden[left_shift_mask(batch["modality_masks"][t])])
+                    for t in target_names
+                }
 
                 offsets = dict.fromkeys(batch["modality_masks"], 0)
                 for obj, rec in zip(chunk_objs, chunk_recs, strict=True):
                     idx = record_idx
                     record_idx += 1
-                    obj_spans = {}
-                    for m in obj.values:
-                        cnt = len(obj.values[m])
-                        obj_spans[m] = (offsets[m], offsets[m] + cnt)
-                        offsets[m] += cnt
+                    obj_spans = _slice_object_spans(obj, offsets)
 
                     for target in target_names:
                         s, e = obj_spans[target]
@@ -1472,64 +1282,31 @@ class AstroPTPipeline:
                                 tensors_out.setdefault(obj.object_id, {})[target] = grad_tensors
                         else:
                             lpi, mu, _ = (t[s:e] for t in decoded_heads[target])
-                            pi = torch.softmax(lpi, dim=-1)
-                            z_pred = (pi.unsqueeze(-1) * mu).sum(dim=-2)
-                            pos = obj.positions[target].to(self.device)
-                            flow = self.model.flows[target]
-                            tok_pred, _ = flow(
-                                z_pred.to(next(flow.parameters()).dtype),
-                                pos,
+                            z_pred = (torch.softmax(lpi, dim=-1).unsqueeze(-1) * mu).sum(dim=-2)
+                            tok_pred, _ = self.model.flows[target](
+                                z_pred,
+                                obj.positions[target].to(self.device),
                                 torch.zeros(len(z_pred), device=self.device, dtype=torch.long),
                                 reverse=True,
                             )
                             tok_pred_f = tok_pred.float()
                             tok_obs_f = obj.values[target].to(self.device).float()
                             if mod.family == "image":
-                                pred_phys, bands = _unpatchify_to_physical_image(
-                                    tok_pred_f,
-                                    mod,
-                                    spiral=self.config.spiral,
-                                    image_norm_divisor=self.config.image_norm_divisor,
-                                    image_shape=obj.image_shapes[target],
-                                )
-                                obs_phys, _ = _unpatchify_to_physical_image(
-                                    tok_obs_f,
-                                    mod,
-                                    spiral=self.config.spiral,
-                                    image_norm_divisor=self.config.image_norm_divisor,
-                                    image_shape=obj.image_shapes[target],
-                                )
-                                entry = {
-                                    "predicted": pred_phys.detach().cpu().numpy(),
-                                    "observed": obs_phys.detach().cpu().numpy(),
-                                    "residual": (obs_phys - pred_phys).detach().cpu().numpy(),
-                                    "bands": bands,
-                                }
+                                shape = obj.image_shapes[target]
+                                pred_phys, bands = self._to_physical_image(tok_pred_f, mod, shape)
+                                obs_phys, _ = self._to_physical_image(tok_obs_f, mod, shape)
+                                extra: dict[str, Any] = {"bands": bands}
                             else:
-                                lam = torch.as_tensor(
-                                    rec[mod.record_keys[0]]["lambda"],
-                                    dtype=torch.float32,
-                                    device=self.device,
-                                )
-                                pred_phys = _unpatchify_to_physical_spectrum(
-                                    tok_pred_f,
-                                    mod,
-                                    lam,
-                                    spectra_norm_divisor=self.config.spectra_norm_divisor,
-                                )
-                                obs_phys = _unpatchify_to_physical_spectrum(
-                                    tok_obs_f,
-                                    mod,
-                                    lam,
-                                    spectra_norm_divisor=self.config.spectra_norm_divisor,
-                                )
-                                entry = {
-                                    "predicted": pred_phys.detach().cpu().numpy(),
-                                    "observed": obs_phys.detach().cpu().numpy(),
-                                    "residual": (obs_phys - pred_phys).detach().cpu().numpy(),
-                                    "lambda": lam.detach().cpu().numpy(),
-                                }
-                            reconstructed.setdefault(obj.object_id, {})[target] = entry
+                                lam = torch.as_tensor(rec[mod.record_keys[0]]["lambda"], dtype=torch.float32, device=self.device)
+                                pred_phys = self._to_physical_spectrum(tok_pred_f, mod, lam)
+                                obs_phys = self._to_physical_spectrum(tok_obs_f, mod, lam)
+                                extra = {"lambda": lam.detach().cpu().numpy()}
+                            reconstructed.setdefault(obj.object_id, {})[target] = {
+                                "predicted": pred_phys.detach().cpu().numpy(),
+                                "observed": obs_phys.detach().cpu().numpy(),
+                                "residual": (obs_phys - pred_phys).detach().cpu().numpy(),
+                                **extra,
+                            }
                             if grad:
                                 tensors_out.setdefault(obj.object_id, {})[target] = {
                                     "predicted": pred_phys,
@@ -1565,26 +1342,9 @@ class AstroPTPipeline:
             row: dict[str, Any] = {"object_id": oid}
             for t in target_names:
                 summary = predictions[oid][t]
-                if summary["kind"] == "categorical":
-                    row[f"{t}_pred_class"] = summary["pred_class"]
-                    row[f"{t}_confidence"] = summary["confidence"]
-                    row[f"{t}_entropy"] = summary["entropy"]
-                    row[f"{t}_probs"] = summary["probs"]
-                else:
-                    for key in (
-                        "mean",
-                        "std",
-                        "q16",
-                        "median",
-                        "q84",
-                        "highest_weight_component_center",
-                        "entropy",
-                        "n_modes",
-                        "multimodal",
-                        "weights",
-                        "component_centers_phys",
-                    ):
-                        row[f"{t}_{key}"] = summary[key]
+                keys = ("pred_class", "confidence", "entropy", "probs") if summary["kind"] == "categorical" else _CONTINUOUS_SUMMARY_KEYS
+                for key in keys:
+                    row[f"{t}_{key}"] = summary[key]
             rows.append(row)
         return rows
 
@@ -1605,17 +1365,7 @@ class AstroPTPipeline:
         meta: dict[str, dict[str, Any]] = {}
 
         if given:
-            missing = [m for m in given if not _observed(self.registry.get_config(m), record)]
-            if missing:
-                raise ValueError(
-                    f"record {record['object_id']!r} is missing conditioning modalities {missing}"
-                )
-            cond_seq = self.sequencer.build(
-                record,
-                modality_order=list(given),
-                include_scalars=any(self.registry.get_config(m).scalar for m in given),
-                only_modalities=list(given),
-            )
+            cond_seq = self._build_seq(record, list(given), missing_label="conditioning")
             for name in given:
                 parts[name] = (cond_seq.values[name], cond_seq.positions[name])
 
@@ -1625,12 +1375,7 @@ class AstroPTPipeline:
             has_rec = False if has_custom_grid else _observed(mod, record)
 
             if has_rec:
-                tgt_seq = self.sequencer.build(
-                    record,
-                    modality_order=[name],
-                    include_scalars=mod.scalar,
-                    only_modalities=[name],
-                )
+                tgt_seq = self.sequencer.build(record, modality_order=[name], include_scalars=mod.scalar, only_modalities=[name])
                 vals, pos = tgt_seq.values[name], tgt_seq.positions[name]
                 if mod.family == "spectrum":
                     lam = torch.as_tensor(record[mod.record_keys[0]]["lambda"], dtype=torch.float32, device="cpu")
@@ -1640,8 +1385,7 @@ class AstroPTPipeline:
                 else:
                     meta[name] = {"has_truth": True}
             elif mod.family == "scalar":
-                vals = torch.zeros((1, mod.input_size), dtype=torch.float32)
-                pos = torch.zeros(1, dtype=torch.long)
+                vals, pos = torch.zeros((1, mod.input_size), dtype=torch.float32), torch.zeros(1, dtype=torch.long)
                 meta[name] = {"has_truth": False}
             elif mod.family == "image":
                 side = _default_image_side(mod)
@@ -1656,10 +1400,7 @@ class AstroPTPipeline:
                     _check_grid(mod.source or "", lam)
                 else:
                     lam = _default_spectrum_grid(mod)
-                dummy_patches, lam_mean = patchify_spectrum(
-                    torch.zeros_like(lam), lam, mod.patch_size
-                )
-                vals = dummy_patches
+                vals, lam_mean = patchify_spectrum(torch.zeros_like(lam), lam, mod.patch_size)
                 pos = normalize_wavelength(lam_mean).unsqueeze(-1)
                 meta[name] = {"lambda": lam, "has_truth": False}
 
@@ -1667,39 +1408,7 @@ class AstroPTPipeline:
                 raise ValueError(f"target {name!r} has an empty span")
             parts[name] = (vals, pos)
 
-        order = [*given, *targets]
-        ids = [BOS_ID]
-        spans: dict[str, tuple[int, int]] = {}
-        for name in order:
-            vals, _ = parts[name]
-            token_ids = self.registry.get_config(name).token_ids
-            assert token_ids is not None
-            begin_id, placeholder_id, end_id = token_ids
-            ids.append(begin_id)
-            spans[name] = (len(ids), len(ids) + len(vals))
-            ids.extend([placeholder_id] * len(vals))
-            ids.append(end_id)
-
-        input_ids = torch.tensor(ids, dtype=torch.long)
-        masks, values, positions = {}, {}, {}
-        for name in order:
-            vals, pos = parts[name]
-            start, stop = spans[name]
-            m = torch.zeros(len(ids), dtype=torch.bool)
-            m[start:stop] = True
-            masks[name] = m
-            values[name] = vals
-            positions[name] = pos
-        return (
-            ObjectSeq(
-                input_ids=input_ids,
-                masks=masks,
-                values=values,
-                positions=positions,
-                object_id=record["object_id"],
-            ),
-            meta,
-        )
+        return assemble_object_seq(self.registry, [*given, *targets], parts, object_id=record["object_id"]), meta
 
     @torch.no_grad()
     def generate(
@@ -1726,146 +1435,79 @@ class AstroPTPipeline:
         cond_names = _validate_modalities(given, self.registry) if given is not None else []
         override_names = _validate_modalities(list(overrides.keys()), self.registry) if overrides else []
         if overridden_targets := set(override_names) & set(target_names):
-            raise ValueError(f"cannot generate overridden targets {sorted(overridden_targets)}; "
-                             "use them as conditioning modalities instead")
-        for name in override_names:
-            if name not in cond_names:
-                cond_names.append(name)
-
-        overlap = set(cond_names) & set(target_names)
-        if overlap:
+            raise ValueError(
+                f"cannot generate overridden targets {sorted(overridden_targets)}; "
+                "use them as conditioning modalities instead"
+            )
+        cond_names.extend(name for name in override_names if name not in cond_names)
+        if overlap := set(cond_names) & set(target_names):
             raise ValueError(f"modalities cannot be in both given and targets: {sorted(overlap)}")
         if wavelength_grids:
             for name in _validate_modalities(list(wavelength_grids.keys()), self.registry):
                 if self.registry.get_config(name).family != "spectrum":
-                    raise ValueError(
-                        f"wavelength_grids only supports spectrum modalities; {name!r} is not a spectrum"
-                    )
+                    raise ValueError(f"wavelength_grids only supports spectrum modalities; {name!r} is not a spectrum")
                 if name not in target_names:
                     raise ValueError(f"wavelength_grids key {name!r} is not in targets {target_names}")
 
         active = [
             *cond_names,
-            *(
-                t
-                for t in target_names
-                if not (wavelength_grids and t in wavelength_grids and self.registry.get_config(t).family == "spectrum")
-            ),
+            *(t for t in target_names if not (wavelength_grids and t in wavelength_grids and self.registry.get_config(t).family == "spectrum")),
         ]
         needed_keys = _needed_record_keys(self.registry, active)
+        scalar_targets = [t for t in target_names if self.registry.get_config(t).scalar]
 
         samples_out: dict[str, dict[str, dict[str, Any]]] = {}
         scalar_rows: list[dict[str, Any]] = []
         idx = 0
 
         for rec_chunk in _iter_record_chunks(
-            records,
-            config=self.config,
-            column_map=column_map,
-            needed_keys=needed_keys,
-            chunk_size=16,
+            records, config=self.config, column_map=column_map, needed_keys=needed_keys, chunk_size=16
         ):
             for raw_rec in rec_chunk:
                 rec = _apply_overrides(raw_rec, overrides, self.registry)
                 oid = rec["object_id"]
-                template, meta = self._build_generation_template(
-                    rec,
-                    cond_names,
-                    target_names,
-                    wavelength_grids=wavelength_grids,
-                )
+                template, meta = self._build_generation_template(rec, cond_names, target_names, wavelength_grids=wavelength_grids)
                 gen = torch.Generator(device=self.device).manual_seed(seed + idx)
                 idx += 1
                 raw_samples = generate(
-                    self.model,
-                    template,
-                    target_names,
-                    n=n,
-                    temperature=temperature,
-                    argmax=argmax,
-                    generator=gen,
+                    self.model, template, target_names, n=n, temperature=temperature, argmax=argmax, generator=gen
                 )
 
                 obj_out: dict[str, dict[str, Any]] = {}
                 for name in target_names:
                     mod = self.registry.get_config(name)
-                    toks = raw_samples[name].detach().cpu().float()  # [n, T, D]
+                    toks = raw_samples[name].detach().cpu().float()
                     if mod.family == "image":
-                        phys, bands = _unpatchify_to_physical_image(
-                            toks,
-                            mod,
-                            spiral=self.config.spiral,
-                            image_norm_divisor=self.config.image_norm_divisor,
-                            image_shape=meta[name]["image_shape"],
-                        )
-                        entry: dict[str, Any] = {
-                            "family": "image",
-                            "values": phys.numpy(),  # [n, C, H, W]
-                            "bands": bands,
-                        }
+                        shape = meta[name]["image_shape"]
+                        phys, bands = self._to_physical_image(toks, mod, shape)
+                        entry: dict[str, Any] = {"family": "image", "values": phys.numpy(), "bands": bands}
                         if meta[name]["has_truth"]:
-                            truth, _ = _unpatchify_to_physical_image(
-                                template.values[name].float(),
-                                mod,
-                                spiral=self.config.spiral,
-                                image_norm_divisor=self.config.image_norm_divisor,
-                                image_shape=meta[name]["image_shape"],
-                            )
-                            entry["truth"] = truth.numpy()
-                        obj_out[name] = entry
+                            entry["truth"] = self._to_physical_image(template.values[name].float(), mod, shape)[0].numpy()
                     elif mod.family == "spectrum":
                         lam = meta[name]["lambda"]
-                        phys = _unpatchify_to_physical_spectrum(
-                            toks,
-                            mod,
-                            lam,
-                            spectra_norm_divisor=self.config.spectra_norm_divisor,
-                        )
-                        entry = {
-                            "family": "spectrum",
-                            "values": phys.numpy(),  # [n, W]
-                            "lambda": lam.numpy(),
-                        }
+                        entry = {"family": "spectrum", "values": self._to_physical_spectrum(toks, mod, lam).numpy(), "lambda": lam.numpy()}
                         if meta[name]["has_truth"]:
-                            truth = _unpatchify_to_physical_spectrum(
-                                template.values[name].float(),
-                                mod,
-                                lam,
-                                spectra_norm_divisor=self.config.spectra_norm_divisor,
-                            )
-                            entry["truth"] = truth.numpy()
-                        obj_out[name] = entry
+                            entry["truth"] = self._to_physical_spectrum(template.values[name].float(), mod, lam).numpy()
                     elif name in self.model.categorical_names:
-                        classes = toks[:, 0, :].argmax(dim=-1).numpy().astype(np.int64)
-                        obj_out[name] = {"family": "scalar", "kind": "categorical", "values": classes}
+                        entry = {"family": "scalar", "kind": "categorical", "values": toks[:, 0, :].argmax(dim=-1).numpy().astype(np.int64)}
                     else:
-                        phys = scalar_inverse(name, toks[:, 0, :]).numpy()  # [n, D]
-                        vals = phys[:, 0] if mod.input_size == 1 else phys
-                        obj_out[name] = {"family": "scalar", "kind": "continuous", "values": vals}
+                        phys = scalar_inverse(name, toks[:, 0, :]).numpy()
+                        entry = {"family": "scalar", "kind": "continuous", "values": phys[:, 0] if mod.input_size == 1 else phys}
+                    obj_out[name] = entry
 
                 samples_out[oid] = obj_out
-                scalar_targets = [t for t in target_names if self.registry.get_config(t).scalar]
                 if scalar_targets:
                     for sample_i in range(n):
                         row: dict[str, Any] = {"object_id": oid, "sample_idx": sample_i}
                         for name in scalar_targets:
                             val = obj_out[name]["values"][sample_i]
-                            row[name] = (
-                                val.tolist()
-                                if isinstance(val, np.ndarray)
-                                else (int(val) if isinstance(val, np.integer) else float(val))
-                            )
+                            row[name] = val.tolist() if isinstance(val, np.ndarray) else (int(val) if isinstance(val, np.integer) else float(val))
                         scalar_rows.append(row)
 
         if not samples_out:
             raise ValueError("no records provided")
 
-        result: dict[str, Any] = {
-            "samples": samples_out,
-            "given": cond_names,
-            "targets": target_names,
-            "n": n,
-        }
+        result: dict[str, Any] = {"samples": samples_out, "given": cond_names, "targets": target_names, "n": n}
         if scalar_rows:
             result["scalar_rows"] = scalar_rows
         return result
@@ -1911,15 +1553,10 @@ class AstroPTPipeline:
             raise ValueError(f"unsupported pool {pool!r} (expected 'mean', 'last', or None)")
 
         layer_idx = _select_layer_index(layer, self.config.num_hidden_layers)
-
         active = (
             [*explicit_given, *override_names]
             if explicit_given is not None
-            else [
-                m
-                for m in self.registry.names()
-                if m != query_modality and (include_scalars or not self.registry.get_config(m).scalar)
-            ]
+            else [m for m in self.registry.names() if m != query_modality and (include_scalars or not self.registry.get_config(m).scalar)]
         )
         needed_keys = _needed_record_keys(self.registry, active)
 
@@ -1927,25 +1564,13 @@ class AstroPTPipeline:
         object_ids: list[str] = []
 
         for rec_chunk in _iter_record_chunks(
-            records,
-            config=self.config,
-            column_map=column_map,
-            needed_keys=needed_keys,
-            chunk_size=batch_size,
+            records, config=self.config, column_map=column_map, needed_keys=needed_keys, chunk_size=batch_size
         ):
             chunk: list[ObjectSeq] = []
             for raw_rec in rec_chunk:
                 rec = _apply_overrides(raw_rec, overrides, self.registry)
                 if explicit_given is not None:
-                    cond = list(explicit_given)
-                    for name in override_names:
-                        if name not in cond:
-                            cond.append(name)
-                    missing = [m for m in cond if not _observed(self.registry.get_config(m), rec)]
-                    if missing:
-                        raise ValueError(
-                            f"record {rec['object_id']!r} is missing requested modalities {missing}"
-                        )
+                    cond = [*explicit_given, *(n for n in override_names if n not in explicit_given)]
                 else:
                     cond = [
                         name
@@ -1957,19 +1582,8 @@ class AstroPTPipeline:
                 if not cond and query_modality is None:
                     raise ValueError(f"record {rec['object_id']!r} has no modalities to embed")
                 if modality is not None and modality not in cond:
-                    raise ValueError(
-                        f"record {rec['object_id']!r} has no {modality!r} span to pool"
-                    )
-                base_seq = (
-                    self.sequencer.build(
-                        rec,
-                        modality_order=cond,
-                        include_scalars=any(self.registry.get_config(m).scalar for m in cond),
-                        only_modalities=cond,
-                    )
-                    if cond
-                    else None
-                )
+                    raise ValueError(f"record {rec['object_id']!r} has no {modality!r} span to pool")
+                base_seq = self._build_seq(rec, cond, missing_label="requested") if cond else None
                 if query_modality is not None:
                     token_ids = self.registry.get_config(query_modality).token_ids
                     assert token_ids is not None
@@ -1980,8 +1594,7 @@ class AstroPTPipeline:
                 chunk.append(seq)
 
             packed_rows, batch = self._collate_chunk(chunk, seq_len)
-            out = self.model(**batch, compute_loss=False, output_hidden_states=True)
-            hidden = out.hidden_states[layer_idx]  # [B, T, H]
+            hidden = self.model(**batch, compute_loss=False, output_hidden_states=True).hidden_states[layer_idx]
 
             for b, row_objs in enumerate(packed_rows):
                 pos = 0
@@ -1992,10 +1605,8 @@ class AstroPTPipeline:
                     object_ids.append(obj.object_id)
 
                     if query_modality is not None:
-                        vec = h_obj[-1]
-                        features.append(vec.cpu().numpy())
+                        features.append(h_obj[-1].cpu().numpy())
                         continue
-
                     if modality is not None:
                         sel = obj.masks[modality].to(h_obj.device)
                     else:
@@ -2003,20 +1614,14 @@ class AstroPTPipeline:
                         for m_mask in obj.masks.values():
                             sel |= m_mask.to(h_obj.device)
                     toks = h_obj[sel]
-                    if pool == "mean":
-                        features.append(toks.mean(dim=0).cpu().numpy())
-                    elif pool == "last":
-                        features.append(toks[-1].cpu().numpy())
-                    else:
-                        features.append(toks.cpu().numpy())
+                    vec = toks.mean(dim=0) if pool == "mean" else (toks[-1] if pool == "last" else toks)
+                    features.append(vec.cpu().numpy())
 
         if not object_ids:
             raise ValueError("no records provided")
 
         is_pooled = query_modality is not None or pool in ("mean", "last")
-        embeddings: np.ndarray | list[np.ndarray] = (
-            np.asarray(features, dtype=np.float32) if is_pooled else features
-        )
+        embeddings: np.ndarray | list[np.ndarray] = np.asarray(features, dtype=np.float32) if is_pooled else features
         result: dict[str, Any] = {
             "object_ids": object_ids,
             "embeddings": embeddings,
@@ -2025,10 +1630,7 @@ class AstroPTPipeline:
         }
         if is_pooled:
             assert isinstance(embeddings, np.ndarray)
-            result["rows"] = [
-                {"object_id": oid, "embedding": vec.tolist()}
-                for oid, vec in zip(object_ids, embeddings, strict=True)
-            ]
+            result["rows"] = [{"object_id": oid, "embedding": vec.tolist()} for oid, vec in zip(object_ids, embeddings, strict=True)]
         return result
 
     # ------------------------------------------------------------------
@@ -2047,9 +1649,7 @@ class AstroPTPipeline:
         self.model.eval()
         _validate_modalities([modality], self.registry)
         if modality not in self.model.flows:
-            raise ValueError(
-                f"modality {modality!r} has no JetFormerFlow (scalar modalities bypass the flow)"
-            )
+            raise ValueError(f"modality {modality!r} has no JetFormerFlow (scalar modalities bypass the flow)")
 
         mod = self.registry.get_config(modality)
         flow = self.model.flows[modality]
@@ -2058,43 +1658,20 @@ class AstroPTPipeline:
 
         with torch.set_grad_enabled(grad):
             for rec_chunk in _iter_record_chunks(
-                records,
-                config=self.config,
-                column_map=column_map,
-                needed_keys=needed_keys,
-                chunk_size=16,
+                records, config=self.config, column_map=column_map, needed_keys=needed_keys, chunk_size=16
             ):
                 for rec in rec_chunk:
                     if not _observed(mod, rec):
                         raise ValueError(f"record {rec['object_id']!r} is missing {modality!r}")
-                    seq = self.sequencer.build(
-                        rec,
-                        modality_order=[modality],
-                        include_scalars=False,
-                        only_modalities=[modality],
+                    seq = self.sequencer.build(rec, modality_order=[modality], include_scalars=False, only_modalities=[modality])
+                    vals, pos = seq.values[modality].to(self.device), seq.positions[modality].to(self.device)
+                    z, logdet = flow(vals, pos, torch.zeros(len(vals), device=self.device, dtype=torch.long), reverse=False)
+                    meta: dict[str, Any] = (
+                        {"bands": _image_bands(mod), "image_shape": seq.image_shapes[modality]}
+                        if mod.family == "image"
+                        else {"lambda": torch.as_tensor(rec[mod.record_keys[0]]["lambda"], dtype=torch.float32)}
                     )
-                    vals = seq.values[modality].to(self.device)
-                    pos = seq.positions[modality].to(self.device)
-                    obj_ids = torch.zeros(len(vals), device=self.device, dtype=torch.long)
-                    z, logdet = flow(vals, pos, obj_ids, reverse=False)
-                    meta: dict[str, Any]
-                    if mod.family == "image":
-                        meta = {"bands": _image_bands(mod), "image_shape": seq.image_shapes[modality]}
-                    else:
-                        meta = {
-                            "lambda": torch.as_tensor(
-                                rec[mod.record_keys[0]]["lambda"], dtype=torch.float32
-                            )
-                        }
-                    out_list.append(
-                        {
-                            "object_id": rec["object_id"],
-                            "z": z,
-                            "logdet": logdet,
-                            "positions": pos,
-                            "meta": meta,
-                        }
-                    )
+                    out_list.append({"object_id": rec["object_id"], "z": z, "logdet": logdet, "positions": pos, "meta": meta})
         if not out_list:
             raise ValueError("no records provided")
         return out_list
@@ -2108,18 +1685,11 @@ class AstroPTPipeline:
         meta: Mapping[str, Any] | None = None,
         grad: bool = False,
     ) -> torch.Tensor:
-        """Decode ``[T, D]`` or ``[B, T, D]`` latents to preprocessed flux in physical units.
-
-        For SDSS, pass the original wavelength grid in ``meta['lambda']``.
-        For rectangular images, pass ``meta['image_shape']`` from :meth:`encode`.
-        Cropped, clamped or noise-filled measurements cannot be recovered.
-        """
+        """Decode ``[T, D]`` or ``[B, T, D]`` latents to preprocessed flux in physical units."""
         self.model.eval()
         _validate_modalities([modality], self.registry)
         if modality not in self.model.flows:
-            raise ValueError(
-                f"modality {modality!r} has no JetFormerFlow (scalar modalities bypass the flow)"
-            )
+            raise ValueError(f"modality {modality!r} has no JetFormerFlow (scalar modalities bypass the flow)")
         mod = self.registry.get_config(modality)
         flow = self.model.flows[modality]
 
@@ -2127,10 +1697,7 @@ class AstroPTPipeline:
         with torch.set_grad_enabled(grad):
             z_batch = z.unsqueeze(0) if single else z
             if z_batch.ndim != 3 or z_batch.shape[-1] != mod.input_size:
-                raise ValueError(
-                    f"expected z shaped [T, {mod.input_size}] or [B, T, {mod.input_size}], "
-                    f"got {tuple(z.shape)}"
-                )
+                raise ValueError(f"expected z shaped [T, {mod.input_size}] or [B, T, {mod.input_size}], got {tuple(z.shape)}")
             batch_n, length, _ = z_batch.shape
 
             lam = None
@@ -2151,10 +1718,7 @@ class AstroPTPipeline:
                 elif pos.shape == expected_batched:
                     pos_flat = pos.reshape(batch_n * length, *expected_single[1:])
                 else:
-                    raise ValueError(
-                        f"expected positions shaped {expected_single} or {expected_batched}, "
-                        f"got {tuple(pos.shape)}"
-                    )
+                    raise ValueError(f"expected positions shaped {expected_single} or {expected_batched}, got {tuple(pos.shape)}")
             elif lam is not None:
                 _, lam_mean = patchify_spectrum(torch.zeros_like(lam), lam, mod.patch_size)
                 pos_flat = normalize_wavelength(lam_mean).unsqueeze(-1).repeat(batch_n, 1)
@@ -2169,21 +1733,10 @@ class AstroPTPipeline:
             )
             toks = toks.reshape(batch_n, length, -1).float()
             if mod.family == "image":
-                phys, _ = _unpatchify_to_physical_image(
-                    toks,
-                    mod,
-                    spiral=self.config.spiral,
-                    image_norm_divisor=self.config.image_norm_divisor,
-                    image_shape=meta.get("image_shape") if meta else None,
-                )
+                phys, _ = self._to_physical_image(toks, mod, meta.get("image_shape") if meta else None)
             else:
                 assert lam is not None
-                phys = _unpatchify_to_physical_spectrum(
-                    toks,
-                    mod,
-                    lam,
-                    spectra_norm_divisor=self.config.spectra_norm_divisor,
-                )
+                phys = self._to_physical_spectrum(toks, mod, lam)
             return phys[0] if single else phys
 
 
@@ -2219,49 +1772,28 @@ def save_generation_outputs(
             item_meta: dict[str, Any] = {"family": entry["family"], "npz_key": key}
             if "bands" in entry:
                 item_meta["bands"] = list(entry["bands"])
-            if "lambda" in entry:
-                lam_key = f"{key}__lambda"
-                arrays[lam_key] = np.asarray(entry["lambda"])
-                item_meta["lambda_key"] = lam_key
-            if "truth" in entry:
-                truth_key = f"{key}__truth"
-                arrays[truth_key] = np.asarray(entry["truth"])
-                item_meta["truth_key"] = truth_key
+            for field in ("lambda", "truth"):
+                if field in entry:
+                    sub_key = f"{key}__{field}"
+                    arrays[sub_key] = np.asarray(entry[field])
+                    item_meta[f"{field}_key"] = sub_key
             obj_meta[name] = item_meta
 
-            if plot and entry["family"] == "image":
+            if plot and entry["family"] in ("image", "spectrum"):
                 png = out / f"{key}.png"
-                save_image_png(
-                    entry["values"],
-                    png,
-                    f"{name} ({oid})",
-                    truth=entry.get("truth"),
-                )
-                plots[f"{oid}/{name}"] = str(png)
-            elif plot and entry["family"] == "spectrum":
-                png = out / f"{key}.png"
-                save_spectra_png(
-                    entry["values"],
-                    entry["lambda"],
-                    png,
-                    f"{name} ({oid})",
-                    truth=entry.get("truth"),
-                )
+                if entry["family"] == "image":
+                    save_image_png(entry["values"], png, f"{name} ({oid})", truth=entry.get("truth"))
+                else:
+                    save_spectra_png(entry["values"], entry["lambda"], png, f"{name} ({oid})", truth=entry.get("truth"))
                 plots[f"{oid}/{name}"] = str(png)
         manifest["objects"][oid] = obj_meta
 
-    npz_path = out / "samples.npz"
-    np.savez(npz_path, **arrays)
-    manifest_path = out / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2))
+    npz_path, manifest_path = out / "samples.npz", out / "manifest.json"
+    _write_npz_manifest(npz_path, manifest_path, arrays, manifest)
 
-    written: dict[str, Any] = {
-        "npz": str(npz_path),
-        "manifest": str(manifest_path),
-    }
+    written: dict[str, Any] = {"npz": str(npz_path), "manifest": str(manifest_path)}
     if "scalar_rows" in result:
-        pq_path = save_table_parquet(result["scalar_rows"], out / "scalars.parquet")
-        written["scalars_parquet"] = str(pq_path)
+        written["scalars_parquet"] = str(save_records_parquet(result["scalar_rows"], out / "scalars.parquet"))
     if plots:
         written["plots"] = plots
     return written
