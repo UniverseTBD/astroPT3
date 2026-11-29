@@ -20,6 +20,15 @@ def test_parquet_keeps_sparse_columns(tmp_path, writer, reverse):
     ]
 
 
+def test_column_map_is_a_simultaneous_rename():
+    raw = {"image": {"band": ["rgb-r", "rgb-g", "rgb-b"]}, "x": 1, "y": 2}
+    mapped, = load_records(raw, column_map={"galaxy_image": "image", "x": "y", "y": "x"})
+    assert mapped == {"galaxy_image": raw["image"], "x": 2, "y": 1, "object_id": "obj_0"}
+    assert "image" in raw and "galaxy_image" not in raw
+    with pytest.raises(KeyError, match="missing"):
+        load_records(raw, column_map={"missing": "x", "z": "missing"})
+
+
 @pytest.mark.parametrize("shared", [True, False])
 def test_npz_three_objects_with_three_bands(tmp_path, shared):
     bands = ["des-g", "des-r", "des-z"]

@@ -217,12 +217,14 @@ def _normalize_record(
     record = dict(raw)
     if column_map:
         for target_key, source_col in column_map.items():
-            if source_col not in record:
+            if source_col not in raw:
                 raise KeyError(
                     f"column_map requested source column {source_col!r} for {target_key!r}, "
                     f"but record {index} only has {sorted(record.keys())}"
                 )
-            record[target_key] = record[source_col]
+            record[target_key] = raw[source_col]
+        for source_col in set(column_map.values()) - column_map.keys():
+            del record[source_col]
     for key, val in list(record.items()):
         if isinstance(val, (Mapping, list)) or hasattr(val, "as_py") or hasattr(val, "to_dict"):
             if key not in ("object_id",):
