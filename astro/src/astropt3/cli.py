@@ -231,6 +231,8 @@ def _cmd_nll(args: argparse.Namespace) -> None:
     overrides = _parse_overrides(args.override) or None
     targets = _parse_csv_list(args.target)
     given = _parse_csv_list(args.given)
+    if args.per_token and args.out is None:
+        raise ValueError("--per-token requires --out to write per_token.npz")
 
     pipe = AstroPTPipeline.from_pretrained(args.checkpoint, device=args.device, dtype=args.dtype)
     res = pipe.nll(
@@ -250,8 +252,6 @@ def _cmd_nll(args: argparse.Namespace) -> None:
         outputs["parquet"] = str(save_table_parquet(rows, pq_path))
         if args.per_token:
             outputs.update(_save_per_token_npz(res["per_token"], aux_dir))
-    elif args.per_token:
-        raise ValueError("--per-token requires --out to write per_token.npz")
 
     totals = np.array([row["nll_total"] for row in rows], dtype=np.float64)
     ranked = sorted(rows, key=lambda r: r["nll_total"], reverse=True)
@@ -280,6 +280,13 @@ def _cmd_predict(args: argparse.Namespace) -> None:
     if not targets:
         raise ValueError("--target is required")
     given = _parse_csv_list(args.given)
+    if args.teacher_forced and args.out is None:
+        manifest = inspect_checkpoint(args.checkpoint)
+        families = {m["name"]: m["family"] for m in manifest["modalities"]}
+        if any(families.get(t) in ("image", "spectrum") for t in targets):
+            raise ValueError(
+                "--teacher-forced on patch targets requires --out to write reconstructed.npz"
+            )
 
     pipe = AstroPTPipeline.from_pretrained(args.checkpoint, device=args.device, dtype=args.dtype)
     res = pipe.predict(
@@ -303,8 +310,6 @@ def _cmd_predict(args: argparse.Namespace) -> None:
             outputs.update(
                 _save_reconstructed_outputs(res["reconstructed"], aux_dir, plot=args.plot)
             )
-    elif "reconstructed" in res:
-        raise ValueError("--teacher-forced on patch targets requires --out to write reconstructed.npz")
 
     target_summary: dict[str, Any] = {}
     if "predictions" in res:
@@ -383,6 +388,12 @@ def _cmd_embed(args: argparse.Namespace) -> None:
     given = _parse_csv_list(args.given)
     layer = _parse_layer(args.layer)
     pool = None if args.pool == "none" else args.pool
+    out_path = Path(args.out)
+    if pool is None and not args.query_modality and out_path.suffix.lower() in (".parquet", ".pq"):
+        raise ValueError(
+            "--pool none writes per-token arrays to NPZ, not Parquet; "
+            "pass an .npz path or output directory"
+        )
 
     pipe = AstroPTPipeline.from_pretrained(args.checkpoint, device=args.device, dtype=args.dtype)
     res = pipe.embed(
@@ -399,7 +410,6 @@ def _cmd_embed(args: argparse.Namespace) -> None:
         batch_size=args.batch_size,
     )
 
-    out_path = Path(args.out)
     outputs: dict[str, Any] = {}
     if "rows" in res:
         if out_path.suffix.lower() in (".parquet", ".pq"):

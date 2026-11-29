@@ -265,3 +265,41 @@ def test_cli_exits_2_with_stderr_on_invalid_modality(capsys, cli_env):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "nonexistent_modality" in captured.err
+
+
+def test_cli_validates_output_paths_before_loading_weights(capsys, monkeypatch, tmp_path, cli_env):
+    def _must_not_load(*args, **kwargs):
+        raise AssertionError("checkpoint weights should not load before output validation")
+
+    monkeypatch.setattr(cli.AstroPTPipeline, "from_pretrained", staticmethod(_must_not_load))
+    bad_pq = tmp_path / "unpooled.parquet"
+    cases = [
+        (
+            [
+                "nll", "--checkpoint", str(cli_env["ckpt"]), "--input", str(cli_env["full_pq"]),
+                "--target", "legacy_north_g", "--per-token",
+            ],
+            "--per-token requires --out",
+        ),
+        (
+            [
+                "predict", "--checkpoint", str(cli_env["ckpt"]), "--input", str(cli_env["full_pq"]),
+                "--target", "legacy_north_g", "--teacher-forced",
+            ],
+            "reconstructed.npz",
+        ),
+        (
+            [
+                "embed", "--checkpoint", str(cli_env["ckpt"]), "--input", str(cli_env["img_pq"]),
+                "--given", "legacy_north_g", "--pool", "none", "--out", str(bad_pq),
+            ],
+            "--pool none",
+        ),
+    ]
+    for argv, expected in cases:
+        with pytest.raises(SystemExit) as err:
+            cli.main(argv)
+        assert err.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and expected in captured.err
+    assert not bad_pq.exists()
