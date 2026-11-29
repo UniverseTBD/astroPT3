@@ -211,9 +211,11 @@ def _normalize_payload(value: Any, source: str | None, object_id: str) -> Any:
         mask = out["mask"]
         if not isinstance(mask, torch.Tensor):
             out["mask"] = np.asarray(mask, dtype=bool)
-    if "fill_mask" in out and out["fill_mask"] is not None:
+    if "fill_mask" in out:
         fm = out["fill_mask"]
-        if not isinstance(fm, torch.Tensor):
+        if _is_missing(fm):
+            del out["fill_mask"]
+        elif not isinstance(fm, torch.Tensor):
             out["fill_mask"] = _stack_nested(fm).astype(bool, copy=False)
     if source == "legacy_south" and out.get("flux") is not None:
         out["flux"] = legacy_south_flux(out["flux"])

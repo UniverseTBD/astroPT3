@@ -145,6 +145,18 @@ def test_sparse_dataframe_and_empty_or_null_structs_treat_modalities_as_absent(
         assert "nll_legacy_north_g" in row and "nll_spectra" not in row
 
 
+def test_parquet_null_fill_mask_matches_omitted_mask(tmp_path, tiny_model):
+    image = {"band": ["des-g"], "flux": np.zeros((1, 8, 8), np.float32)}
+    rows = [
+        {"object_id": "masked", "image": {**image, "fill_mask": image["flux"] != 0}},
+        {"object_id": "unmasked", "image": image},
+    ]
+    path = save_records_parquet(rows, tmp_path / "images.parquet")
+    assert pq.read_table(path).to_pylist()[1]["image"]["fill_mask"] is None
+    pipe = AstroPTPipeline(tiny_model)
+    assert pipe.nll(path)["rows"] == pipe.nll(rows)["rows"]
+
+
 def test_predict_rejects_overridden_targets_and_invalid_sample_counts(tiny_model, image_only_record):
     pipe = AstroPTPipeline(tiny_model)
     for teacher_forced in (False, True):
