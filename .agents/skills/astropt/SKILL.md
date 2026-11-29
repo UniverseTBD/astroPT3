@@ -104,10 +104,11 @@ res["loss"].backward()
    the DESI or SDSS grid. Do **not** per-patch standardize, crop, or spiralise
    manually; `ObjectSequencer` handles cropping, physical `arcsinh` scaling,
    spiral ordering, and noise-filling. See [modalities-and-units.md](./references/modalities-and-units.md).
-2. **Never blindly report a GMM mean**: Always inspect `{t}_multimodal`,
-   `{t}_n_modes`, `{t}_weights`, and `{t}_q16`/`{t}_median`/`{t}_q84`. When two
-   modes hold significant mass (e.g., Balmer/Lyman-break photo-$z$ degeneracy),
-   report both modes instead of the mixture mean.
+2. **Distinguish component centers from posterior peaks**: Inspect
+   `{t}_component_centers_phys`, `{t}_weights`, and the posterior quantiles.
+   `{t}_highest_weight_component_center` is not a MAP estimate. `{t}_n_modes`
+   and `{t}_multimodal` flag separated, appreciably weighted components; use
+   them to investigate ambiguity, not to infer the number of density peaks.
 3. **NLL scores normalized tokens, not raw physical flux**: Continuous NLL
    can be negative. It includes the learned flow Jacobian for patches, not a
    Jacobian for survey preprocessing. Filled pixels/bins and padded spectral

@@ -14,7 +14,7 @@ from astropt3 import AstroPT3Config, AstroPT3Model, AstroPTPipeline, inspect_che
 from astropt3.data.packing import ObjectSequencer, PackedCollator
 from astropt3.data.spectral import DESI_LAMBDA_BINS
 from astropt3.eval.linear_probe import embed_objects
-from astropt3.infer import load_records, save_records_parquet
+from astropt3.infer import _summarize_gmm_scalar, load_records, save_records_parquet
 
 
 @pytest.fixture(scope="module")
@@ -317,6 +317,17 @@ def test_nll_grad_flows_to_image_and_spectrum_inputs(pipeline, full_record):
 # ---------------------------------------------------------------------------
 # 2. predict
 # ---------------------------------------------------------------------------
+
+
+def test_predict_reports_highest_weight_center_not_density_peak():
+    # Narrow component at 0 has a higher peak; the broad component carries more mass.
+    summary = _summarize_gmm_scalar(
+        "Z", torch.tensor([0.2, 0.8]).log(), torch.tensor([[0.0], [0.5]]),
+        torch.tensor([[0.01], [1.0]]).log(), n_mc=128, seed=0,
+    )
+    np.testing.assert_allclose(summary["component_centers_phys"], [0, np.expm1(0.5)])
+    assert summary["highest_weight_component_center"] == summary["component_centers_phys"][1]
+    assert summary["n_modes"] == 2 and summary["multimodal"]
 
 
 def test_predict_zero_shot_scalars_marginal_independence_and_unconditional(

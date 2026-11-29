@@ -15,7 +15,6 @@ from legacy_fixture import make_record
 from astropt3 import cli
 from astropt3.infer import save_records_parquet
 
-
 COLLIDING_IDS = ("survey/A", "survey_A")
 
 
@@ -107,6 +106,10 @@ def test_cli_predict_zero_shot_and_teacher_forced(capsys, tmp_path, cli_env):
     assert payload["summary"]["Z"]["kind"] == "continuous"
     rows = pq.read_table(pred_pq).to_pylist()
     assert len(rows) == 2 and "Z_median" in rows[0] and "photometry_median" in rows[0]
+    for t in ("Z", "photometry"):
+        top = np.argmax(rows[0][f"{t}_weights"])
+        assert rows[0][f"{t}_highest_weight_component_center"] == rows[0][f"{t}_component_centers_phys"][top]
+        assert f"{t}_map_mode" not in rows[0] and f"{t}_modes_phys" not in rows[0]
 
     recon_dir = tmp_path / "recon"
     recon_payload = _run_cli(

@@ -576,7 +576,7 @@ def _unpatchify_to_physical_spectrum(
     return phys[0] if single else phys
 
 
-def _count_significant_modes(
+def _count_separated_components(
     pi: np.ndarray,
     mu: np.ndarray,
     sigma: np.ndarray,
@@ -584,7 +584,7 @@ def _count_significant_modes(
     weight_thresh: float = 0.1,
     sep_sigma: float = 2.0,
 ) -> int:
-    """Count distinct GMM modes with weight >= threshold separated by > sep_sigma."""
+    """Estimate modality from component weights and separation, not density peaks."""
     order = np.argsort(pi)[::-1]
     kept: list[int] = []
     for idx in order:
@@ -639,14 +639,12 @@ def _summarize_gmm_scalar(
 
     constrained_draws = constrain_scalar_sample(name, draws_norm)
     draws_phys = scalar_inverse(name, constrained_draws).numpy()  # [n_mc, D]
-    modes_phys = scalar_inverse(name, constrain_scalar_sample(name, mu_f)).numpy()  # [K, D]
-
+    centers_phys = scalar_inverse(name, constrain_scalar_sample(name, mu_f)).numpy()  # [K, D]
     top = int(pi_f.argmax().item())
-    n_modes = _count_significant_modes(pi_f.numpy(), mu_f.numpy(), sigma_f.numpy())
+    n_modes = _count_separated_components(pi_f.numpy(), mu_f.numpy(), sigma_f.numpy())
     mean_phys = draws_phys.mean(axis=0)
     std_phys = draws_phys.std(axis=0)
     q16, q50, q84 = np.percentile(draws_phys, [16.0, 50.0, 84.0], axis=0)
-    map_mode = modes_phys[top]
 
     def _collapse(arr: np.ndarray) -> float | list[float]:
         return float(arr[0]) if dim == 1 else [float(x) for x in arr]
@@ -659,14 +657,12 @@ def _summarize_gmm_scalar(
         "q16": _collapse(q16),
         "median": _collapse(q50),
         "q84": _collapse(q84),
-        "map_mode": _collapse(map_mode),
+        "highest_weight_component_center": _collapse(centers_phys[top]),
         "entropy": entropy,
         "n_modes": n_modes,
         "multimodal": n_modes >= 2,
         "weights": [float(x) for x in pi_f.numpy()],
-        "modes_phys": [
-            float(row[0]) if dim == 1 else [float(x) for x in row] for row in modes_phys
-        ],
+        "component_centers_phys": [_collapse(row) for row in centers_phys],
         "means_norm": [
             float(row[0]) if dim == 1 else [float(x) for x in row] for row in mu_f.numpy()
         ],
@@ -992,7 +988,8 @@ class AstroPTPipeline:
 
         - ``teacher_forced=False`` (default): zero-shot marginal posterior at
           ``<|begin_t|>`` for each scalar target (continuous GMM quantiles,
-          modes, entropy, multimodality flag; or categorical probabilities).
+          component centers, entropy and a weight/separation heuristic for
+          multimodality; or categorical probabilities).
         - ``teacher_forced=True``: 1-step teacher-forced readout for scalars
           and/or patch modalities (inverted to physical flux + residuals).
         """
@@ -1353,12 +1350,12 @@ class AstroPTPipeline:
                         "q16",
                         "median",
                         "q84",
-                        "map_mode",
+                        "highest_weight_component_center",
                         "entropy",
                         "n_modes",
                         "multimodal",
                         "weights",
-                        "modes_phys",
+                        "component_centers_phys",
                     ):
                         row[f"{t}_{key}"] = summary[key]
             rows.append(row)

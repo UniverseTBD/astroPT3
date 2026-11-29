@@ -91,8 +91,15 @@ NPZ, JSON manifest, and PNG sidecars in `run.parquet.artifacts/` (likewise for `
   it is not a physical-flux density or a missing-data likelihood.
 * **`predict` Parquet (`predictions.parquet`):** `object_id`, plus per scalar `t`:
   * Continuous: `{t}_mean`, `{t}_std`, `{t}_q16`, `{t}_median`, `{t}_q84`,
-    `{t}_map_mode`, `{t}_entropy`, `{t}_n_modes`, `{t}_multimodal`,
-    `{t}_weights`, `{t}_modes_phys`.
+    `{t}_highest_weight_component_center`, `{t}_entropy`, `{t}_n_modes`,
+    `{t}_multimodal`, `{t}_weights`, `{t}_component_centers_phys`. Each center
+    is the normalized component mean mapped through the sampling constraint and
+    inverse scalar transform. Centers follow weight-array order; the highest-weight
+    center is not a MAP estimate. `n_modes` is a heuristic, not a peak count:
+    starting with the largest weight, it keeps components of weight ≥ 0.1 whose
+    normalized centers are more than 2 scaled Euclidean units from all retained
+    centers (each dimension scaled by the smaller component standard deviation).
+    The count is at least one; `multimodal` means `n_modes >= 2`.
   * Categorical: `{t}_pred_class`, `{t}_confidence`, `{t}_entropy`, `{t}_probs`.
   * With `--teacher-forced` on patch targets: `reconstructed.npz` with `predicted`,
     `observed`, and `residual` (`observed - predicted`) in physical units.
