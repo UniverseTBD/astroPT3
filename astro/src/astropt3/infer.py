@@ -194,8 +194,8 @@ def _normalize_payload(value: Any, source: str | None, object_id: str) -> Any:
         return None
 
     # HF / galaxies-with-hats PNG bytes struct
-    if "bytes" in value and isinstance(value["bytes"], (bytes, bytearray)) and "flux" not in value:
-        return decode_rgb_bytes(value["bytes"], object_id, seed=0)
+    if isinstance(raw_bytes := value.get("bytes"), (bytes, bytearray)) and _is_missing(value.get("flux")):
+        return decode_rgb_bytes(raw_bytes, object_id, seed=0)
 
     out = dict(value)
     if "flux" in out and out["flux"] is not None:

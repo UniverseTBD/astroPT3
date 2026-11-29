@@ -134,6 +134,13 @@ def test_load_records_handles_nested_pandas_parquet_and_rgb_bytes(tmp_path, full
     offsets = rec_rgb["galaxy_image"]["flux"] * 255.0 - 128.0
     assert offsets.min() >= 0 and offsets.max() <= 1 and offsets.std() > 0.25
 
+    mixed = save_records_parquet([
+        {"object_id": "rgb_0", "galaxy_image": {"bytes": buf.getvalue()}},
+        {"object_id": "decoded", "galaxy_image": rec_rgb["galaxy_image"]},
+    ], tmp_path / "mixed_rgb.parquet")
+    for row in load_records(mixed):
+        np.testing.assert_array_equal(row["galaxy_image"]["flux"], rec_rgb["galaxy_image"]["flux"])
+
 
 def test_local_hsc_checks_flux_and_supplied_pixel_scale(tiny_config):
     mod = {"name": "hsc_g", "source": "hsc", "family": "image", "record_keys": ["cutout"],
