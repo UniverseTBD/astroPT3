@@ -42,6 +42,7 @@ from .data.scalar_registry import (
 )
 from .data.spectral import (
     DESI_LAMBDA_GRID,
+    _check_grid,
     spectral_inverse,
 )
 from .eval.samples import save_image_png, save_spectra_png
@@ -1408,7 +1409,8 @@ class AstroPTPipeline:
 
         for name in targets:
             mod = self.registry.get_config(name)
-            has_rec = _observed(mod, record)
+            has_custom_grid = mod.family == "spectrum" and bool(wavelength_grids and name in wavelength_grids)
+            has_rec = False if has_custom_grid else _observed(mod, record)
 
             if has_rec:
                 tgt_seq = self.sequencer.build(
@@ -1436,8 +1438,10 @@ class AstroPTPipeline:
                 pos = torch.arange(n_patches, dtype=torch.long)
                 meta[name] = {"bands": _image_bands(mod), "has_truth": False}
             else:
-                if wavelength_grids and name in wavelength_grids:
+                if has_custom_grid:
+                    assert wavelength_grids is not None
                     lam = torch.as_tensor(wavelength_grids[name], dtype=torch.float32)
+                    _check_grid(mod.source or "", lam)
                 else:
                     lam = _default_spectrum_grid(mod)
                 dummy_patches, lam_mean = patchify_spectrum(
@@ -1522,6 +1526,14 @@ class AstroPTPipeline:
         overlap = set(cond_names) & set(target_names)
         if overlap:
             raise ValueError(f"modalities cannot be in both given and targets: {sorted(overlap)}")
+        if wavelength_grids:
+            for name in _validate_modalities(list(wavelength_grids.keys()), self.registry):
+                if self.registry.get_config(name).family != "spectrum":
+                    raise ValueError(
+                        f"wavelength_grids only supports spectrum modalities; {name!r} is not a spectrum"
+                    )
+                if name not in target_names:
+                    raise ValueError(f"wavelength_grids key {name!r} is not in targets {target_names}")
 
         samples_out: dict[str, dict[str, dict[str, Any]]] = {}
         scalar_rows: list[dict[str, Any]] = []

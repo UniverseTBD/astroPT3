@@ -168,3 +168,55 @@ def test_explicit_nll_ignores_bad_unrelated_columns(tiny_model, image_only_recor
     messy = {**image_only_record, "ebv": "N/A"}
     row = pipe.nll([messy], targets=["legacy_north_g"], given=[])["rows"][0]
     assert np.isfinite(row["nll_legacy_north_g"])
+
+
+def test_generate_honors_wavelength_grids_and_default_sdss_grid(tiny_config, image_only_record):
+    sdss_mod = {
+        **next(m for m in tiny_config.modalities if m["name"] == "spectra"),
+        "source": "sdss",
+        "record_keys": ["spectrum_sdss"],
+    }
+    cfg = AstroPT3Config(
+        **{**tiny_config.to_dict(), "modalities": [*tiny_config.modalities[:3], sdss_mod]}
+    )
+    pipe = AstroPTPipeline(AstroPT3Model(cfg).eval())
+
+    # Default SDSS grid when target spectrum is absent
+    default_out = pipe.generate(
+        [image_only_record], targets=["spectra"], given=["legacy_north_g"], n=1, argmax=True
+    )
+    default_spec = default_out["samples"][image_only_record["object_id"]]["spectra"]
+    assert default_spec["values"].shape == (1, 3840) and default_spec["lambda"].shape == (3840,)
+
+    # Explicit wavelength_grids overrides an existing spectrum's grid on the record
+    lam_existing = (4000.0 * 10 ** (np.arange(128) * 1e-4)).astype(np.float32)
+    lam_custom = (5000.0 * 10 ** (np.arange(64) * 1e-4)).astype(np.float32)
+    rec = {
+        **image_only_record,
+        "spectrum_sdss": {
+            "flux": np.ones(128, dtype=np.float32),
+            "lambda": lam_existing,
+            "mask": np.zeros(128, dtype=bool),
+        },
+    }
+    custom_out = pipe.generate(
+        [rec],
+        targets=["spectra"],
+        given=["legacy_north_g"],
+        wavelength_grids={"spectra": lam_custom},
+        n=1,
+        argmax=True,
+    )
+    custom_spec = custom_out["samples"][rec["object_id"]]["spectra"]
+    assert custom_spec["values"].shape == (1, 64)
+    np.testing.assert_allclose(custom_spec["lambda"], lam_custom)
+    assert "truth" not in custom_spec
+
+    with pytest.raises(ValueError, match="not a spectrum"):
+        pipe.generate(
+            [rec], targets=["spectra"], given=["legacy_north_g"], wavelength_grids={"legacy_north_g": lam_custom}
+        )
+    with pytest.raises(ValueError, match="not in targets"):
+        pipe.generate(
+            [rec], targets=["legacy_north_g"], wavelength_grids={"spectra": lam_custom}
+        )
