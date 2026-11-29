@@ -1,6 +1,7 @@
 """Regression checks for the public inference and interchange contracts."""
 
 import numpy as np
+import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
@@ -104,3 +105,31 @@ def test_override_does_not_unlock_bad_sibling_scalar_sharing_quality_flag(tiny_c
     good_rec = {**image_only_record, "sdss_Z": 0.5, "sdss_VDISP": 200.0, "sdss_ZWARNING": 0.0}
     row_good = pipe.nll([good_rec], overrides={"sdss_Z": 0.3})["rows"][0]
     assert "nll_sdss_vdisp" in row_good
+
+
+def test_sparse_dataframe_and_empty_or_null_structs_treat_modalities_as_absent(
+    tiny_model, full_record, image_only_record
+):
+    pipe = AstroPTPipeline(tiny_model)
+    df = pd.DataFrame([
+        {"object_id": "both", "image": full_record["image"], "spectrum": full_record["spectrum"]},
+        {"object_id": "img_only", "image": image_only_record["image"]},
+    ])
+    nll_rows = pipe.nll(df)["rows"]
+    assert "nll_spectra" in nll_rows[0] and "nll_spectra" not in nll_rows[1]
+    assert len(pipe.predict(df, targets=["Z"], n_mc=16)["rows"]) == 2
+    assert pipe.embed(df)["embeddings"].shape[0] == 2
+
+    for absent in (
+        [],
+        pd.NA,
+        float("nan"),
+        pd.DataFrame(columns=["flux", "lambda", "mask"]),
+        {"flux": None, "lambda": None, "mask": None},
+        {"bytes": None, "path": None},
+    ):
+        rec = {"object_id": "sparse", "image": image_only_record["image"], "spectrum": absent}
+        loaded, = load_records([rec])
+        assert loaded["spectrum"] is None
+        row = pipe.nll([rec])["rows"][0]
+        assert "nll_legacy_north_g" in row and "nll_spectra" not in row

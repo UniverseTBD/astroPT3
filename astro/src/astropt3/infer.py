@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
@@ -149,7 +150,7 @@ def inspect_checkpoint(checkpoint_or_config: str | Path | AstroPT3Config) -> dic
 
 
 def _is_missing(value: Any) -> bool:
-    if value is None:
+    if value is None or value is pd.NA or value is pd.NaT:
         return True
     if isinstance(value, (float, np.floating)):
         return bool(np.isnan(value))
@@ -158,22 +159,31 @@ def _is_missing(value: Any) -> bool:
 
 def _normalize_payload(value: Any, source: str | None, object_id: str) -> Any:
     """Normalize Arrow/nested-pandas/Parquet structs into ObjectSequencer payloads."""
-    if value is None:
+    if _is_missing(value):
         return None
     if hasattr(value, "as_py"):
         value = value.as_py()
+        if _is_missing(value):
+            return None
     # nested-pandas / DataFrame nested cell -> columnar dict
     if hasattr(value, "to_dict") and not isinstance(value, Mapping):
+        if getattr(value, "empty", False):
+            return None
         try:
             value = value.to_dict(orient="list")
         except TypeError:
             value = value.to_dict()
     # list of uniform dicts (nested-pandas Parquet serialization) -> columnar dict
-    if isinstance(value, list) and value and isinstance(value[0], Mapping):
-        keys = value[0].keys()
-        value = {k: [item.get(k) for item in value] for k in keys}
+    if isinstance(value, list):
+        if not value:
+            return None
+        if isinstance(value[0], Mapping):
+            keys = value[0].keys()
+            value = {k: [item.get(k) for item in value] for k in keys}
     if not isinstance(value, Mapping):
         return value
+    if not value or all(_is_missing(v) or (isinstance(v, list) and not v) for v in value.values()):
+        return None
 
     # HF / galaxies-with-hats PNG bytes struct
     if "bytes" in value and isinstance(value["bytes"], (bytes, bytearray)) and "flux" not in value:
@@ -226,9 +236,12 @@ def _normalize_record(
     object_id = f"obj_{index}" if _is_missing(oid) or str(oid) == "" else str(oid)
     record["object_id"] = object_id
     for key, val in list(record.items()):
-        if isinstance(val, (Mapping, list)) or hasattr(val, "as_py") or hasattr(val, "to_dict"):
-            if key != "object_id":
-                record[key] = _normalize_payload(val, sources_by_key.get(key), object_id)
+        if key == "object_id":
+            continue
+        if _is_missing(val):
+            record[key] = None
+        elif isinstance(val, (Mapping, list)) or hasattr(val, "as_py") or hasattr(val, "to_dict"):
+            record[key] = _normalize_payload(val, sources_by_key.get(key), object_id)
     return record
 
 
