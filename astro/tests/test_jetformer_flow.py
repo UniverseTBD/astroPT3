@@ -1,6 +1,5 @@
 """Whole-span flow correctness, packing isolation and HF integration."""
 
-from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -105,9 +104,9 @@ def test_checkpointed_backward_matches_eager(monkeypatch):
     import astropt3.flows as flows_mod
 
     torch.manual_seed(5)
-    checkpointed = activate(small_flow(checkpoint_couplings=True)).train()
-    eager = deepcopy(checkpointed)
-    eager.checkpoint_couplings = False
+    checkpointed = activate(small_flow()).train()
+    eager = small_flow(checkpoint_couplings=False).train()
+    eager.load_state_dict(checkpointed.state_dict())
     x = torch.randn(5, 4)
     pos = torch.randn(5, 1)
     ids = torch.tensor([0, 0, 1, 1, 1])
@@ -135,6 +134,13 @@ def test_checkpointed_backward_matches_eager(monkeypatch):
     for left, right in zip(checkpointed.parameters(), eager.parameters(), strict=True):
         assert left.grad is not None and right.grad is not None
         torch.testing.assert_close(left.grad, right.grad, atol=2e-6, rtol=2e-5)
+
+
+@pytest.mark.parametrize("bad_ids", [[0, 1, 0, 1], [1, 1, 0, 0]])
+def test_rejects_non_monotonic_object_ids(bad_ids):
+    flow = small_flow().eval()
+    with pytest.raises(ValueError, match="packed row-major order"):
+        flow(torch.randn(4, 4), torch.randn(4, 1), torch.tensor(bad_ids))
 
 
 def test_empty_modality_connects_all_parameters():
