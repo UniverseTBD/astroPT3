@@ -179,10 +179,10 @@ class ObjectSequencer:
         cube = torch.as_tensor(image["flux"])
         if cube.ndim != 3 or cube.shape[0] != len(bands):
             raise ValueError(f"image modality {name!r} has inconsistent flux shape and band labels")
-        flux = cube[selected].to(torch.float32)
+        flux = cube[selected].to(device="cpu", dtype=torch.float32)
         fill = None
         if "fill_mask" in image:
-            mask = torch.as_tensor(image["fill_mask"], dtype=torch.bool)
+            mask = torch.as_tensor(image["fill_mask"], dtype=torch.bool, device="cpu")
             if mask.shape != cube.shape:
                 raise ValueError(f"image modality {name!r} has inconsistent flux and fill_mask shapes")
             fill = mask[selected]
@@ -219,9 +219,9 @@ class ObjectSequencer:
     def _spectrum_tokens(self, name: str, record: dict, seed: int = 0):
         mod = self.registry.get_config(name)
         spec = record[mod.record_keys[0]]
-        flux = torch.as_tensor(spec["flux"], dtype=torch.float32)
-        lam = torch.as_tensor(spec["lambda"], dtype=torch.float32)
-        mask = torch.as_tensor(spec["mask"], dtype=torch.bool)
+        flux = torch.as_tensor(spec["flux"], dtype=torch.float32, device="cpu")
+        lam = torch.as_tensor(spec["lambda"], dtype=torch.float32, device="cpu")
+        mask = torch.as_tensor(spec["mask"], dtype=torch.bool, device="cpu")
         # Masked and exact-zero bins carry no measurement; zero before normalization
         # so masked garbage never reaches arcsinh, then fill along the local continuum.
         invalid = mask | (flux == 0)

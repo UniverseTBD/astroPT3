@@ -212,7 +212,9 @@ def trim_sdss_padding(spec: dict) -> dict:
         if isinstance(values, (list, tuple)):
             values = np.asarray(values)
         if getattr(values, "shape", None) == keep.shape:
-            if isinstance(keep, torch.Tensor) and not isinstance(values, torch.Tensor):
+            if isinstance(values, torch.Tensor):
+                out[key] = values[torch.as_tensor(keep, dtype=torch.bool, device=values.device)]
+            elif isinstance(keep, torch.Tensor):
                 out[key] = values[keep.cpu().numpy()]
             else:
                 out[key] = values[keep]

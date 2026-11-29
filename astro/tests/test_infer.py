@@ -459,6 +459,25 @@ def test_predict_teacher_forced_reconstruction_and_grad_attribution(pipeline, fu
     attr["tensors"][oid]["Z"]["mean_norm"].sum().backward()
     assert flux_t.grad is not None and flux_t.grad[0].abs().sum().item() > 0
 
+    # Gradient attribution through teacher-forced physical reconstructions
+    tf_img = torch.tensor(full_record["image"]["flux"], dtype=torch.float32, requires_grad=True)
+    tf_spec = torch.tensor(full_record["spectrum"]["flux"], dtype=torch.float32, requires_grad=True)
+    tf_rec = {
+        **full_record,
+        "image": {**full_record["image"], "flux": tf_img},
+        "spectrum": {**full_record["spectrum"], "flux": tf_spec},
+    }
+    tf_attr = pipeline.predict(
+        [tf_rec], targets=["legacy_north_g", "spectra"], given=[], teacher_forced=True, grad=True
+    )
+    loss = (
+        tf_attr["tensors"][oid]["legacy_north_g"]["residual"].square().mean()
+        + tf_attr["tensors"][oid]["spectra"]["residual"].square().mean()
+    )
+    loss.backward()
+    assert tf_img.grad is not None and torch.isfinite(tf_img.grad).all() and tf_img.grad[0].abs().sum() > 0
+    assert tf_spec.grad is not None and torch.isfinite(tf_spec.grad).all() and tf_spec.grad.abs().sum() > 0
+
 
 @pytest.mark.gpu
 def test_cuda_desi_teacher_forced_and_decode(saved_checkpoint, spectrum_only_record):
@@ -472,6 +491,26 @@ def test_cuda_desi_teacher_forced_and_decode(saved_checkpoint, spectrum_only_rec
     decoded = pipe.decode(encoded["z"], modality="spectra", meta=encoded["meta"])
     assert decoded.is_cuda
     np.testing.assert_allclose(decoded.cpu(), rec["spectrum"]["flux"], atol=1e-3)
+
+
+@pytest.mark.gpu
+def test_cuda_physical_input_gradients_with_filled_pixels_and_spectra(saved_checkpoint, full_record):
+    pipe = AstroPTPipeline.from_pretrained(saved_checkpoint, device="cuda", dtype=torch.float32)
+    img_flux = torch.tensor(full_record["image"]["flux"], dtype=torch.float32, device="cuda")
+    img_flux[0, 50, 50] = 0.0  # trigger image noise_fill
+    img_flux.requires_grad_(True)
+    spec_flux = torch.tensor(full_record["spectrum"]["flux"], dtype=torch.float32, device="cuda", requires_grad=True)
+    rec = {
+        **full_record,
+        "image": {**full_record["image"], "flux": img_flux},
+        "spectrum": {**full_record["spectrum"], "flux": spec_flux},
+    }
+    res = pipe.nll([rec], targets=["spectra"], given=["legacy_north_g"], grad=True, seq_len=300)
+    res["loss"].backward()
+    assert img_flux.grad is not None and img_flux.grad.is_cuda and torch.isfinite(img_flux.grad).all()
+    assert img_flux.grad[0].abs().sum().item() > 0
+    assert spec_flux.grad is not None and spec_flux.grad.is_cuda and torch.isfinite(spec_flux.grad).all()
+    assert spec_flux.grad.abs().sum().item() > 0
 
 
 # ---------------------------------------------------------------------------
