@@ -831,10 +831,6 @@ class AstroPTPipeline:
         """
         _validate_positive_int(batch_size, "batch_size")
         self.model.eval()
-        recs = load_records(records, column_map=column_map, config=self.config)
-        if not recs:
-            raise ValueError("no records provided")
-
         explicit_targets = _validate_modalities(targets, self.registry) if targets is not None else None
         explicit_given = _validate_modalities(given, self.registry) if given is not None else None
         override_names = _validate_modalities(list(overrides.keys()), self.registry) if overrides else []
@@ -846,45 +842,48 @@ class AstroPTPipeline:
 
         objects: list[ObjectSeq] = []
         per_obj_targets: list[list[str]] = []
-        for raw_rec in recs:
-            rec = _apply_overrides(raw_rec, overrides, self.registry)
-            obj_given = list(explicit_given) if explicit_given is not None else []
-            for name in override_names:
-                if name not in obj_given and (explicit_targets is None or name not in explicit_targets):
-                    obj_given.append(name)
-            if explicit_targets is not None:
-                obj_targets = list(explicit_targets)
-            else:
-                obj_given_set = set(obj_given)
-                obj_targets = [
-                    name
-                    for name in self.registry.names()
-                    if name not in obj_given_set and _observed(self.registry.get_config(name), rec)
-                ]
-            if not obj_targets:
-                raise ValueError(f"record {rec['object_id']!r} has no target modalities to score")
-            order = [*obj_given, *obj_targets]
-            missing = [m for m in order if not _observed(self.registry.get_config(m), rec)]
-            if missing:
-                raise ValueError(
-                    f"record {rec['object_id']!r} is missing required modalities {missing}"
+        with torch.set_grad_enabled(grad):
+            recs = load_records(records, column_map=column_map, config=self.config)
+            if not recs:
+                raise ValueError("no records provided")
+            for raw_rec in recs:
+                rec = _apply_overrides(raw_rec, overrides, self.registry)
+                obj_given = list(explicit_given) if explicit_given is not None else []
+                for name in override_names:
+                    if name not in obj_given and (explicit_targets is None or name not in explicit_targets):
+                        obj_given.append(name)
+                if explicit_targets is not None:
+                    obj_targets = list(explicit_targets)
+                else:
+                    obj_given_set = set(obj_given)
+                    obj_targets = [
+                        name
+                        for name in self.registry.names()
+                        if name not in obj_given_set and _observed(self.registry.get_config(name), rec)
+                    ]
+                if not obj_targets:
+                    raise ValueError(f"record {rec['object_id']!r} has no target modalities to score")
+                order = [*obj_given, *obj_targets]
+                missing = [m for m in order if not _observed(self.registry.get_config(m), rec)]
+                if missing:
+                    raise ValueError(
+                        f"record {rec['object_id']!r} is missing required modalities {missing}"
+                    )
+                seq = self.sequencer.build(
+                    rec,
+                    modality_order=order,
+                    include_scalars=any(self.registry.get_config(m).scalar for m in order),
+                    only_modalities=order,
                 )
-            seq = self.sequencer.build(
-                rec,
-                modality_order=order,
-                include_scalars=any(self.registry.get_config(m).scalar for m in order),
-                only_modalities=order,
-            )
-            objects.append(seq)
-            per_obj_targets.append(obj_targets)
+                objects.append(seq)
+                per_obj_targets.append(obj_targets)
 
         collator = PackedCollator(self.config, seq_len=max(seq_len, max(len(o) for o in objects)))
         rows: list[dict[str, Any]] = []
         per_token_out: dict[str, dict[str, dict[str, Any]]] = {}
         total_tensors: list[torch.Tensor] = []
 
-        ctx = nullcontext() if grad else torch.no_grad()
-        with ctx:
+        with torch.set_grad_enabled(grad):
             for start in range(0, len(objects), batch_size):
                 chunk_objs = objects[start : start + batch_size]
                 chunk_targets = per_obj_targets[start : start + batch_size]
@@ -991,7 +990,8 @@ class AstroPTPipeline:
             result["per_token"] = per_token_out
         if grad:
             result["nll_total_tensors"] = total_tensors
-            result["loss"] = torch.stack(total_tensors).mean()
+            with torch.enable_grad():
+                result["loss"] = torch.stack(total_tensors).mean()
         return result
 
     # ------------------------------------------------------------------

@@ -413,7 +413,8 @@ def test_nll_rejects_invalid_tensor_overrides(pipeline, name, value, message):
         pipeline.nll({}, targets=[name], overrides={name: value})
 
 
-def test_nll_grad_flows_to_image_and_spectrum_inputs(pipeline, full_record):
+@pytest.mark.parametrize("outer_grad_enabled", [True, False])
+def test_nll_grad_flows_to_image_and_spectrum_inputs(pipeline, full_record, outer_grad_enabled):
     img_flux = torch.tensor(full_record["image"]["flux"], dtype=torch.float32, requires_grad=True)
     spec_flux = torch.tensor(full_record["spectrum"]["flux"], dtype=torch.float32, requires_grad=True)
     rec = {
@@ -421,7 +422,9 @@ def test_nll_grad_flows_to_image_and_spectrum_inputs(pipeline, full_record):
         "image": {**full_record["image"], "flux": img_flux},
         "spectrum": {**full_record["spectrum"], "flux": spec_flux},
     }
-    res = pipeline.nll([rec], targets=["spectra"], given=["legacy_north_g"], grad=True)
+    with torch.set_grad_enabled(outer_grad_enabled):
+        res = pipeline.nll([rec], targets=["spectra"], given=["legacy_north_g"], grad=True)
+        assert torch.is_grad_enabled() == outer_grad_enabled
     res["loss"].backward()
 
     assert img_flux.grad is not None and torch.isfinite(img_flux.grad).all()
