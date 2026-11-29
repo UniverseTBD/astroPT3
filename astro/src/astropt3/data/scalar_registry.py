@@ -179,7 +179,7 @@ def _one_hot(classes: int):
     )
 
 
-def scalar_valid(name: str, values, record: dict) -> bool:
+def scalar_valid(name: str, values, record: dict, *, categories: int | None = None) -> bool:
     """Whether a scalar's raw values pass its range and quality predicates."""
     try:
         numbers = [float(v.detach() if isinstance(v, torch.Tensor) else v) for v in values]
@@ -188,7 +188,9 @@ def scalar_valid(name: str, values, record: dict) -> bool:
     low, high = VALID_RANGES.get(name, (-math.inf, math.inf))
     if not all(math.isfinite(x) and low < x < high for x in numbers):
         return False
-    if name in CATEGORICAL and not all(x.is_integer() and 0 <= x < CATEGORICAL[name] for x in numbers):
+    if categories is None:
+        categories = CATEGORICAL.get(name, 0)
+    if categories and not all(x.is_integer() and 0 <= x < categories for x in numbers):
         return False
     for flag, limit in QUALITY_GATES.get(name, {}).items():
         if record.get(flag) is None:

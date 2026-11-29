@@ -70,7 +70,9 @@ def has_modality(modality, record: dict) -> bool:
     values = [record.get(key) for key in modality.record_keys]
     if any(value is None for value in values):
         return False
-    return modality.family != "scalar" or scalar_valid(modality.name, values, record)
+    return modality.family != "scalar" or scalar_valid(
+        modality.name, values, record, categories=modality.categories
+    )
 
 
 def span_order(names, object_id: str, epoch: int = 0) -> list[str]:
@@ -286,7 +288,11 @@ class ObjectSequencer:
         # one token of input_size values; per-patch standardization never
         # applies (the mean/std of a single value are degenerate) — the
         # scalar_registry transform is the whole normalization
-        values = scalar_normalize(name, value.unsqueeze(0))
+        categories = self.registry.get_config(name).categories
+        values = (
+            F.one_hot(value.long(), categories).to(value.dtype)
+            if categories else scalar_normalize(name, value.unsqueeze(0))
+        )
         return values, torch.zeros(1, dtype=torch.long)
 
     def build(

@@ -104,6 +104,22 @@ def test_reject_invalid_batch_size_before_loading_records(tiny_model, size):
         pipe.predict("nonexistent.parquet", targets=["Z"], batch_size=size)
 
 
+def test_score_categories_declared_only_in_checkpoint(tiny_config):
+    label = {
+        "name": "review_class", "family": "scalar", "source": "legacy",
+        "record_keys": ["review_class"], "input_size": 4, "categories": 4,
+        "patch_size": 1, "pos_type": "index", "max_positions": 1,
+    }
+    config = AstroPT3Config(**{**tiny_config.to_dict(), "modalities": [label], "vocab_size": None})
+    pipe = AstroPTPipeline(AstroPT3Model(config))
+    probs = pipe.predict({}, targets=["review_class"])["predictions"]["obj_0"]["review_class"]["probs"]
+    row, = pipe.nll({"review_class": 2}, targets=["review_class"])["rows"]
+    assert row["nll_review_class"] == pytest.approx(-np.log(probs[2]))
+    for invalid in (-1, 4, 1.5):
+        with pytest.raises(ValueError, match="missing required modalities"):
+            pipe.nll({"review_class": invalid}, targets=["review_class"])
+
+
 def test_embed_excludes_labels_and_query_target(tiny_model, full_record):
     pipe = AstroPTPipeline(tiny_model)
     with pytest.raises(ValueError, match="include_scalars"):
