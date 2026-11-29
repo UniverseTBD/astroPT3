@@ -47,7 +47,7 @@ from .data.spectral import (
 )
 from .eval.samples import save_image_png, save_spectra_png
 from .flows import flow_object_ids
-from .generation import sample_gmm
+from .generation import generate, sample_gmm
 from .modalities import ModalityConfig, gmm_nll
 from .modeling_astropt3 import AstroPT3Model, left_shift_mask
 from .tokenization import (
@@ -1371,7 +1371,6 @@ class AstroPTPipeline:
         given: Sequence[str],
         targets: Sequence[str],
         *,
-        prefix_tokens: Mapping[str, int],
         wavelength_grids: Mapping[str, np.ndarray] | None,
     ) -> tuple[ObjectSeq, dict[str, dict[str, Any]]]:
         """Build a generation template without requiring absent target spans."""
@@ -1396,16 +1395,6 @@ class AstroPTPipeline:
         for name in targets:
             mod = self.registry.get_config(name)
             has_rec = _observed(mod, record)
-            k_prefix = prefix_tokens.get(name, 0)
-            if k_prefix < 0:
-                raise ValueError(f"prefix_tokens[{name!r}] must be nonnegative, got {k_prefix}")
-            if k_prefix > 0 and not has_rec:
-                raise ValueError(
-                    f"prefix_tokens[{name!r}]={k_prefix} requires {name!r} to be present on "
-                    f"record {record['object_id']!r}"
-                )
-            if k_prefix > 0 and mod.scalar:
-                raise ValueError(f"prefix_tokens is only supported for patch modalities, not {name!r}")
 
             if has_rec:
                 tgt_seq = self.sequencer.build(
@@ -1444,10 +1433,8 @@ class AstroPTPipeline:
                 pos = normalize_wavelength(lam_mean).unsqueeze(-1)
                 meta[name] = {"lambda": lam, "has_truth": False}
 
-            if k_prefix >= len(vals):
-                raise ValueError(
-                    f"prefix_tokens[{name!r}]={k_prefix} must be < span length {len(vals)}"
-                )
+            if len(vals) == 0:
+                raise ValueError(f"target {name!r} has an empty span")
             parts[name] = (vals, pos)
 
         order = [*given, *targets]
@@ -1485,122 +1472,6 @@ class AstroPTPipeline:
         )
 
     @torch.no_grad()
-    def _sample_template_with_prefix(
-        self,
-        template: ObjectSeq,
-        target_names: Sequence[str],
-        *,
-        n: int,
-        temperature: float,
-        argmax: bool,
-        generator: torch.Generator,
-        prefix_tokens: Mapping[str, int],
-    ) -> dict[str, torch.Tensor]:
-        """Autoregressive sampling supporting optional partial latent prefixes."""
-        generate_set = set(target_names)
-        device = self.device
-        dtype = self.dtype
-
-        ids = template.input_ids.to(device)
-        masks = {m: mask.to(device) for m, mask in template.masks.items()}
-        positions = {m: pos.to(device) for m, pos in template.positions.items()}
-
-        values: dict[str, torch.Tensor] = {}
-        for m in masks:
-            v = template.values[m].to(device=device, dtype=dtype if template.values[m].is_floating_point() else None)
-            if m in generate_set:
-                k = prefix_tokens.get(m, 0)
-                if k > 0:
-                    # Bidirectional JetFormerFlow maps the full observed span to latent z;
-                    # keeping z[:k] fixed and sampling z[k:] harmonizes the continuation.
-                    flow = self.model.flows[m]
-                    z_full, _ = flow(
-                        v.to(next(flow.parameters()).dtype),
-                        positions[m],
-                        torch.zeros(len(v), device=device, dtype=torch.long),
-                    )
-                    values[m] = z_full[:k].to(dtype).unsqueeze(0).expand(n, -1, -1).clone()
-                else:
-                    values[m] = v.new_empty((n, 0, v.shape[-1]), dtype=dtype)
-            else:
-                if m not in self.model.scalar_names:
-                    flow = self.model.flows[m]
-                    v, _ = flow(
-                        v.to(next(flow.parameters()).dtype),
-                        positions[m],
-                        torch.zeros(len(v), device=device, dtype=torch.long),
-                    )
-                values[m] = v.to(dtype).unsqueeze(0).expand(n, -1, -1)
-
-        def prefix_kwargs(t: int) -> dict[str, Any]:
-            kw: dict[str, Any] = {
-                "input_ids": ids[:t].unsqueeze(0).expand(n, -1),
-                "position_ids": torch.arange(t, device=device).unsqueeze(0).expand(n, -1),
-                "modality_masks": {},
-                "modality_values": {},
-                "modality_positions": {},
-            }
-            for m, mask in masks.items():
-                cnt = int(mask[:t].sum().item())
-                if cnt == 0:
-                    continue
-                kw["modality_masks"][m] = mask[:t].unsqueeze(0).expand(n, -1)
-                kw["modality_values"][m] = values[m][:, :cnt].reshape(n * cnt, -1)
-                pos = positions[m][:cnt]
-                kw["modality_positions"][m] = (
-                    pos.repeat(n) if pos.dim() == 1 else pos.repeat(n, 1)
-                )
-            return kw
-
-        seen_counts = {m: 0 for m in generate_set}
-        for t in range(1, len(ids)):
-            m_t = next((m for m in masks if masks[m][t]), None)
-            if m_t is None or m_t not in generate_set:
-                continue
-            tok_idx = seen_counts[m_t]
-            seen_counts[m_t] += 1
-            if tok_idx < prefix_tokens.get(m_t, 0):
-                continue
-
-            out = self.model(**prefix_kwargs(t), compute_loss=False, values_are_latents=True)
-            head = self.model.decoders[m_t](out.last_hidden_state[:, -1])
-            if m_t in self.model.categorical_names:
-                if argmax or temperature <= 0:
-                    cls = head.argmax(dim=-1)
-                else:
-                    probs = torch.softmax(head.float() / temperature, dim=-1)
-                    cls = torch.multinomial(probs, 1, generator=generator).squeeze(-1)
-                z = F.one_hot(cls, head.shape[-1]).to(dtype)
-            else:
-                logits_pi, mu, log_sigma = head
-                z = sample_gmm(
-                    logits_pi,
-                    mu,
-                    log_sigma,
-                    temperature=temperature,
-                    argmax=argmax,
-                    generator=generator,
-                ).to(dtype)
-                if m_t in self.model.scalar_names:
-                    z = constrain_scalar_sample(m_t, z).to(dtype)
-            values[m_t] = torch.cat([values[m_t], z.unsqueeze(1)], dim=1)
-
-        # Invert patch flows back to normalized data space.
-        for m in generate_set - self.model.scalar_names:
-            length = values[m].shape[1]
-            pos = positions[m]
-            flow = self.model.flows[m]
-            decoded, _ = flow(
-                values[m].reshape(n * length, -1).to(next(flow.parameters()).dtype),
-                pos.repeat(n) if pos.ndim == 1 else pos.repeat(n, 1),
-                torch.arange(n, device=device).repeat_interleave(length),
-                reverse=True,
-            )
-            values[m] = decoded.reshape(n, length, -1)
-
-        return {m: values[m] for m in target_names}
-
-    @torch.no_grad()
     def generate(
         self,
         records: Any,
@@ -1613,10 +1484,9 @@ class AstroPTPipeline:
         temperature: float = 1.0,
         argmax: bool = False,
         seed: int = 0,
-        prefix_tokens: Mapping[str, int] | None = None,
         wavelength_grids: Mapping[str, np.ndarray] | None = None,
     ) -> dict[str, Any]:
-        """Autoregressively sample ``targets`` conditioned on ``given``, in physical units."""
+        """Sample complete target spans in physical units, conditioned only on ``given`` and overrides."""
         self.model.eval()
         if n < 1:
             raise ValueError(f"n must be >= 1, got {n}")
@@ -1640,11 +1510,6 @@ class AstroPTPipeline:
         if overlap:
             raise ValueError(f"modalities cannot be in both given and targets: {sorted(overlap)}")
 
-        prefix_map = dict(prefix_tokens or {})
-        unknown_prefix = set(prefix_map) - set(target_names)
-        if unknown_prefix:
-            raise ValueError(f"prefix_tokens named non-target modalities: {sorted(unknown_prefix)}")
-
         samples_out: dict[str, dict[str, dict[str, Any]]] = {}
         scalar_rows: list[dict[str, Any]] = []
 
@@ -1655,18 +1520,17 @@ class AstroPTPipeline:
                 rec,
                 cond_names,
                 target_names,
-                prefix_tokens=prefix_map,
                 wavelength_grids=wavelength_grids,
             )
             gen = torch.Generator(device=self.device).manual_seed(seed + idx)
-            raw_samples = self._sample_template_with_prefix(
+            raw_samples = generate(
+                self.model,
                 template,
                 target_names,
                 n=n,
                 temperature=temperature,
                 argmax=argmax,
                 generator=gen,
-                prefix_tokens=prefix_map,
             )
 
             obj_out: dict[str, dict[str, Any]] = {}

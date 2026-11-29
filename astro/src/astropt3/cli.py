@@ -80,17 +80,6 @@ def _parse_overrides(values: list[str] | None) -> dict[str, float | list[float]]
     return result
 
 
-def _parse_prefix_tokens(values: list[str] | None) -> dict[str, int]:
-    raw = _parse_key_value_str(values, "--prefix")
-    out: dict[str, int] = {}
-    for key, val in raw.items():
-        try:
-            out[key] = int(val)
-        except ValueError as err:
-            raise ValueError(f"--prefix {key!r} expects an integer, got {val!r}") from err
-    return out
-
-
 def _parse_layer(raw: str) -> str | int:
     if raw in ("middle", "last"):
         return raw
@@ -361,7 +350,6 @@ def _cmd_generate(args: argparse.Namespace) -> None:
     if not targets:
         raise ValueError("--target is required")
     given = _parse_csv_list(args.given)
-    prefix_tokens = _parse_prefix_tokens(args.prefix) or None
 
     records: Any = args.input if args.input is not None else [{"object_id": "generated_0"}]
     pipe = AstroPTPipeline.from_pretrained(args.checkpoint, device=args.device, dtype=args.dtype)
@@ -375,7 +363,6 @@ def _cmd_generate(args: argparse.Namespace) -> None:
         temperature=args.temperature,
         argmax=args.argmax,
         seed=args.seed,
-        prefix_tokens=prefix_tokens,
     )
     written = save_generation_outputs(res, args.out, plot=args.plot)
     _emit(
@@ -497,7 +484,6 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_io_args(p_gen, input_required=False)
     p_gen.add_argument("--target", action="append", required=True, help="target modality name(s) to generate")
     p_gen.add_argument("--given", action="append", default=None, help="conditioning modality name(s)")
-    p_gen.add_argument("--prefix", action="append", default=None, help="prefix tokens to keep fixed: MODALITY=K")
     p_gen.add_argument("--n", type=int, default=1, help="samples per object")
     p_gen.add_argument("--temperature", type=float, default=1.0)
     p_gen.add_argument("--argmax", action="store_true", help="use mixture mean / mode instead of sampling")

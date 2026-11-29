@@ -40,7 +40,7 @@ to stdout and write bulk outputs to Parquet/NPZ/PNG on disk.
 | **Inspect** | `astropt inspect` | `pipe.inspect()` | Checkpoint modalities, `record_keys`, bands/grids, norm knees |
 | **Exact NLL** | `astropt nll` | `pipe.nll(..., per_token, grad)` | $-\log p(x_T \mid x_G)$ per object, per modality, optional per-token maps & gradients |
 | **Predict** | `astropt predict` | `pipe.predict(..., teacher_forced, grad)` | Zero-shot scalar GMM/categorical posteriors at `<\|begin_t\|>`, or 1-step teacher-forced reconstruction |
-| **Generate** | `astropt generate` | `pipe.generate(..., prefix_tokens)` | Autoregressive physical-unit sampling (cross-modal, unconditional, counterfactual, inpainting) |
+| **Generate** | `astropt generate` | `pipe.generate(...)` | Sample complete target spans in physical units (cross-modal, unconditional, counterfactual) |
 | **Embed** | `astropt embed` | `pipe.embed(..., query_modality)` | Middle-layer (or chosen layer) representations, scalar-free by default |
 | **Biject** | *(Python only)* | `pipe.encode()` / `pipe.decode()` | Exact physical $\leftrightarrow$ `JetFormerFlow` latent $z$ mapping |
 

@@ -390,8 +390,8 @@ def test_predict_teacher_forced_reconstruction_and_grad_attribution(pipeline, fu
 # ---------------------------------------------------------------------------
 
 
-def test_generate_absent_spectrum_counterfactual_joint_scalars_and_prefix(
-    pipeline, image_only_record
+def test_generate_absent_spectrum_counterfactual_and_joint_scalars(
+    pipeline, image_only_record, full_record
 ):
     # 1. Image-only -> DESI spectrum (no spectrum key in input record!)
     gen_spec = pipeline.generate(
@@ -409,16 +409,18 @@ def test_generate_absent_spectrum_counterfactual_joint_scalars_and_prefix(
     assert "truth" not in sp
     assert np.isfinite(sp["values"]).all()
 
-    # Deterministic given same seed
-    gen_spec_repeat = pipeline.generate(
-        [image_only_record],
+    # Observed target values are returned for comparison, never used as conditioning.
+    with_truth = pipeline.generate(
+        [{**image_only_record, "spectrum": full_record["spectrum"]}],
         targets=["spectra"],
         given=["legacy_north_g"],
         n=2,
         temperature=0.8,
         seed=11,
     )
-    assert np.array_equal(sp["values"], gen_spec_repeat["samples"][oid]["spectra"]["values"])
+    observed = with_truth["samples"][oid]["spectra"]
+    assert observed["truth"].shape == (DESI_LAMBDA_BINS,)
+    np.testing.assert_array_equal(sp["values"], observed["values"])
 
     # 2. Pure counterfactual from scalar override (no image/spectrum input at all!)
     cf = pipeline.generate(
@@ -442,17 +444,6 @@ def test_generate_absent_spectrum_counterfactual_joint_scalars_and_prefix(
     assert len(joint["scalar_rows"]) == 3
     assert joint["samples"][oid]["Z"]["values"].shape == (3,)
     assert joint["samples"][oid]["photometry"]["values"].shape == (3, 3)
-
-    # 4. Spiral prefix continuation
-    inpaint = pipeline.generate(
-        [image_only_record],
-        targets=["legacy_north_g"],
-        prefix_tokens={"legacy_north_g": 12},
-        n=2,
-        seed=9,
-    )
-    assert inpaint["samples"][oid]["legacy_north_g"]["values"].shape == (2, 1, 96, 96)
-    assert "truth" in inpaint["samples"][oid]["legacy_north_g"]
 
 
 def test_generate_categorical_scalar(tiny_config, categorical_label, image_only_record):

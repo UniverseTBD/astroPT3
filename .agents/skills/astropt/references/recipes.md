@@ -93,21 +93,13 @@ for z_val in z_grid:
 
 ---
 
-## 5. Neural Residual Subtraction & Spiral Outskirts Inpainting
+## 5. Neural Residual Subtraction
 
 Model-free residual image/spectrum (neural Sérsic/GALFIT analogue):
 
 ```bash
 astropt predict --checkpoint <ckpt> --input targets.parquet \
   --given "" --target legacy_north_g --teacher-forced --plot --out recon/
-```
-
-Keep the central $k$ center-outward spiral patches fixed and sample plausible
-outskirts (to test whether outer structure is expected host or companion/arc):
-
-```bash
-astropt generate --checkpoint <ckpt> --input targets.parquet \
-  --target legacy_north_g --prefix legacy_north_g=36 --n 4 --plot --out outskirts/
 ```
 
 ---
