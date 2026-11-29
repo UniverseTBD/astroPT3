@@ -220,3 +220,20 @@ def test_generate_honors_wavelength_grids_and_default_sdss_grid(tiny_config, ima
         pipe.generate(
             [rec], targets=["legacy_north_g"], wavelength_grids={"spectra": lam_custom}
         )
+
+
+def test_inference_batches_trim_trailing_padding(monkeypatch, tiny_model, image_only_record):
+    pipe = AstroPTPipeline(tiny_model)
+    seen_widths: list[int] = []
+    orig_forward = tiny_model.forward
+
+    def spy_forward(*args, **kwargs):
+        seen_widths.append(kwargs["input_ids"].shape[1])
+        return orig_forward(*args, **kwargs)
+
+    monkeypatch.setattr(tiny_model, "forward", spy_forward)
+    pipe.nll([image_only_record], targets=["legacy_north_g"], seq_len=4096)
+    pipe.predict([image_only_record], targets=["Z"], given=["legacy_north_g"], seq_len=4096, n_mc=16)
+    pipe.embed([image_only_record], given=["legacy_north_g"], seq_len=4096)
+    # Single legacy_north_g span is 1 + 146 = 147 tokens (+1 for <|begin_Z|> in predict).
+    assert seen_widths == [147, 148, 147]

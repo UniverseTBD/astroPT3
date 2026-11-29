@@ -772,6 +772,14 @@ class AstroPTPipeline:
     def dtype(self) -> torch.dtype:
         return next(self.model.parameters()).dtype
 
+    def _collate_chunk(
+        self, collator: PackedCollator, chunk: list[ObjectSeq]
+    ) -> tuple[list[list[ObjectSeq]], dict[str, Any]]:
+        packed_rows = collator.pack_rows(chunk)
+        row_len = max(sum(len(obj) for obj in row) for row in packed_rows)
+        trimmed = PackedCollator(self.config, seq_len=row_len) if row_len < collator.seq_len else collator
+        return packed_rows, _move_batch(trimmed.collate_rows(packed_rows), self.device, self.dtype)
+
     # ------------------------------------------------------------------
     # 0. inspect
     # ------------------------------------------------------------------
@@ -869,7 +877,7 @@ class AstroPTPipeline:
                 chunk_objs = objects[start : start + batch_size]
                 chunk_targets = per_obj_targets[start : start + batch_size]
                 chunk_recs = prepared_recs[start : start + batch_size]
-                batch = _move_batch(collator(chunk_objs), self.device, self.dtype)
+                _, batch = self._collate_chunk(collator, chunk_objs)
 
                 # Flow patch modalities once to recover exact z and logdet without
                 # duplicating flow compute inside model.forward().
@@ -1101,8 +1109,7 @@ class AstroPTPipeline:
             for start in range(0, len(query_seqs), batch_size):
                 chunk_seqs = query_seqs[start : start + batch_size]
                 chunk_meta = query_meta[start : start + batch_size]
-                packed_rows = collator.pack_rows(chunk_seqs)
-                batch = _move_batch(collator.collate_rows(packed_rows), self.device, self.dtype)
+                packed_rows, batch = self._collate_chunk(collator, chunk_seqs)
                 out = self.model(**batch, compute_loss=False)
                 hidden = out.last_hidden_state
 
@@ -1212,7 +1219,7 @@ class AstroPTPipeline:
             for start in range(0, len(objects), batch_size):
                 chunk_objs = objects[start : start + batch_size]
                 chunk_recs = prepared_recs[start : start + batch_size]
-                batch = _move_batch(collator(chunk_objs), self.device, self.dtype)
+                _, batch = self._collate_chunk(collator, chunk_objs)
                 out = self.model(**batch, compute_loss=False)
                 hidden = out.last_hidden_state
 
@@ -1734,8 +1741,7 @@ class AstroPTPipeline:
 
         for start in range(0, len(objects), batch_size):
             chunk = objects[start : start + batch_size]
-            packed_rows = collator.pack_rows(chunk)
-            batch = _move_batch(collator.collate_rows(packed_rows), self.device, self.dtype)
+            packed_rows, batch = self._collate_chunk(collator, chunk)
             out = self.model(**batch, compute_loss=False, output_hidden_states=True)
             hidden = out.hidden_states[layer_idx]  # [B, T, H]
 
