@@ -21,11 +21,11 @@ import torch.distributed as dist
 from PIL import Image
 
 from ..configuration_astropt3 import AstroPT3Config
+from . import telemetry
 from .band_registry import RGB_CHANNELS
 from .echo import echo_draw, validate_echo_factor
 from .hf_listing import share_hats_metadata, share_hf_listing
 from .packing import ObjectSequencer, PackedCollator
-from . import telemetry
 from .telemetry import ANCHOR_METADATA, install_byte_probe, instrument, telemetry_dir
 
 # Independent dequantization draws in each training worker; evaluation uses a fixed seed.

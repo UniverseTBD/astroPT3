@@ -9,7 +9,7 @@ import re
 import time
 from contextlib import suppress
 from functools import lru_cache, partial
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -27,10 +27,6 @@ from lsdb.streams.catalog_streams import (
     _partition_delayeds,
     _restrict_to_footprint,
 )
-
-_LSDB_CROSSMATCH_STREAM = CrossMatchStream
-_MAX_ROWGROUP_FILTERS = 10
-_ORDER0_PIXEL_ARCSEC = 210_962.0  # sqrt(4*pi / 12) in arcseconds
 from mocpy import MOC
 
 from . import nanotron_loader as loader
@@ -39,6 +35,10 @@ from .hf_io import enable_hf_coalesced_parquet_reads, enable_hf_concurrent_range
 from .hf_listing import load_hats_metadata, seed_hf_listing
 from .packing import has_modality
 from .scalar_registry import CATEGORICAL, QUALITY_GATES, _transforms
+
+_LSDB_CROSSMATCH_STREAM = CrossMatchStream
+_MAX_ROWGROUP_FILTERS = 10
+_ORDER0_PIXEL_ARCSEC = 210_962.0  # sqrt(4*pi / 12) in arcseconds
 
 # Decoder names describe verified payload contracts, not arbitrary calibrations.
 _PROFILES = {
@@ -262,7 +262,7 @@ def _project_anchor_margin(anchor):
     coords = [col for col in (info.ra_column, info.dec_column) if col]
     if not coords or list(margin.columns) == coords:
         return anchor
-    import hats as hc
+    from hats.io.paths import pixel_catalog_file
     from lsdb.loaders.hats.hats_loading_config import HatsLoadingConfig
     from lsdb.loaders.hats.read_hats import _load_catalog
 
@@ -272,7 +272,7 @@ def _project_anchor_margin(anchor):
         columns=coords,
         margin_cache=None,
         error_empty_filter=False,
-        path_generator=old.path_generator if old and old.path_generator else hc.io.pixel_catalog_file,
+        path_generator=old.path_generator if old and old.path_generator else pixel_catalog_file,
         filters=old.filters if old else None,
         kwargs=dict(old.kwargs) if old and old.kwargs else {},
         show_statistics=old.show_statistics if old else False,
@@ -283,17 +283,18 @@ def _project_anchor_margin(anchor):
 
 def _open_from_hats_metadata(hc_catalog, margin_hc_catalog, *, columns, margin_columns=None):
     """Build an LSDB Catalog directly from broadcast HATS metadata without Hub reads."""
-    import hats as hc
-    from lsdb.catalog.margin_catalog import _validate_margin_catalog
+    from hats.catalog.catalog_collection import CatalogCollection
+    from lsdb.catalog.catalog import Catalog
+    from lsdb.catalog.margin_catalog import MarginCatalog, _validate_margin_catalog
     from lsdb.loaders.hats.read_hats import _read_dataset
 
-    if isinstance(hc_catalog, hc.catalog.CatalogCollection):
-        catalog = _read_dataset(hc_catalog.main_catalog, columns=columns)
-        catalog.hc_collection = hc_catalog
-    else:
-        catalog = _read_dataset(hc_catalog, columns=columns)
+    collection = hc_catalog if isinstance(hc_catalog, CatalogCollection) else None
+    main = collection.main_catalog if collection is not None else hc_catalog
+    catalog = cast(Catalog, _read_dataset(main, columns=columns))
+    if collection is not None:
+        catalog.hc_collection = collection
     if margin_hc_catalog is not None:
-        margin = _read_dataset(margin_hc_catalog, columns=margin_columns or columns)
+        margin = cast(MarginCatalog, _read_dataset(margin_hc_catalog, columns=margin_columns or columns))
         if margin_columns is None:
             _validate_margin_catalog(margin, catalog)
         catalog.margin = margin
