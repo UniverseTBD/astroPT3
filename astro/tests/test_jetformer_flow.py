@@ -10,7 +10,12 @@ from test_model import single_band_config as single_band_config
 
 from astropt3 import AstroPT3Config, AstroPT3Model
 from astropt3.data.packing import ObjectSequencer, PackedCollator
-from astropt3.flows import FlowTransformerBlock, JetFormerFlow, flow_object_ids
+from astropt3.flows import (
+    FlowTransformerBlock,
+    JetFormerFlow,
+    fixed_modality_span_length,
+    flow_object_ids,
+)
 from astropt3.generation import generate, reconstruct
 
 RECIPES = Path(__file__).resolve().parents[1] / "configs/nanotron"
@@ -101,19 +106,78 @@ def test_cross_patch_context_but_no_cross_object_context_or_padding_effect():
     torch.testing.assert_close(ld[:2], separate_ld, atol=1e-12, rtol=1e-12)
 
 
-def test_checkpointed_backward_matches_eager():
+def test_checkpointed_backward_matches_eager(monkeypatch):
+    import astropt3.flows as flows_mod
+
     torch.manual_seed(5)
-    checkpointed = activate(small_flow()).train()
-    eager = deepcopy(checkpointed).eval()
+    checkpointed = activate(small_flow(checkpoint_couplings=True)).train()
+    eager = deepcopy(checkpointed)
+    eager.checkpoint_couplings = False
     x = torch.randn(5, 4)
     pos = torch.randn(5, 1)
     ids = torch.tensor([0, 0, 1, 1, 1])
-    for flow in (checkpointed, eager):
-        z, ld = flow(x, pos, ids)
-        (z.square().mean() - ld.mean()).backward()
+
+    z_c, ld_c = checkpointed(x, pos, ids)
+    (z_c.square().mean() - ld_c.mean()).backward()
+
+    # Verify checkpoint_couplings=False truly bypasses torch.utils.checkpoint in train() mode.
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("checkpoint should not be invoked when checkpoint_couplings=False")
+
+    monkeypatch.setattr(flows_mod, "checkpoint", fail_if_called)
+    z_e, ld_e = eager(x, pos, ids)
+    (z_e.square().mean() - ld_e.mean()).backward()
+
+    assert torch.equal(z_c, z_e)
+    assert torch.equal(ld_c, ld_e)
     for left, right in zip(checkpointed.parameters(), eager.parameters(), strict=True):
         assert left.grad is not None and right.grad is not None
         torch.testing.assert_close(left.grad, right.grad, atol=2e-6, rtol=2e-5)
+
+
+def test_fixed_span_length_bit_exact_and_skips_object_ids():
+    torch.manual_seed(8)
+    fixed = activate(JetFormerFlow(4, 2, 8, 1, 2, "index", 8, fixed_span_length=4, checkpoint_couplings=False)).train()
+    ragged = deepcopy(fixed)
+    ragged.fixed_span_length = None
+
+    x = torch.randn(12, 4)
+    pos = torch.arange(4).repeat(3)
+    ids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2])
+
+    z_f, ld_f = fixed(x, pos, object_ids=None)
+    z_r, ld_r = ragged(x, pos, ids)
+    assert torch.equal(z_f, z_r)
+    assert torch.equal(ld_f, ld_r)
+
+    (z_f.square().mean() - ld_f.mean()).backward()
+    (z_r.square().mean() - ld_r.mean()).backward()
+    for p_f, p_r in zip(fixed.parameters(), ragged.parameters(), strict=True):
+        assert torch.equal(p_f.grad, p_r.grad)
+
+    with torch.no_grad():
+        rec_f, inv_ld_f = fixed(z_f.detach(), pos, object_ids=None, reverse=True)
+        rec_r, inv_ld_r = ragged(z_r.detach(), pos, ids, reverse=True)
+    assert torch.equal(rec_f, rec_r)
+    assert torch.equal(inv_ld_f, inv_ld_r)
+
+    with pytest.raises(ValueError, match="fixed_span_length=4"):
+        fixed(x[:5], pos[:5], object_ids=None)
+
+
+def test_fixed_modality_span_length_and_config_toggle(single_band_config):
+    assert fixed_modality_span_length({"family": "image", "patch_size": 8, "image_crop": 96}) == 144
+    assert fixed_modality_span_length({"family": "image", "patch_size": 4, "image_crop": 0, "image_resize": 96}) == 576
+    assert fixed_modality_span_length({"family": "image", "patch_size": 8, "image_crop": 0, "image_resize": 0}) is None
+    assert fixed_modality_span_length({"family": "spectrum", "patch_size": 64}) is None
+
+    cfg = AstroPT3Config(**{**single_band_config.to_dict(), "jetformer_flow_checkpoint": False})
+    model = AstroPT3Model(cfg)
+    assert model.flows["legacy_north_g"].fixed_span_length == 144
+    assert model.flows["spectra"].fixed_span_length is None
+    assert all(not flow.checkpoint_couplings for flow in model.flows.values())
+    with pytest.raises(ValueError, match="jetformer_flow_checkpoint"):
+        AstroPT3Config(**{**single_band_config.to_dict(), "jetformer_flow_checkpoint": 0})
 
 
 def test_empty_modality_connects_all_parameters():

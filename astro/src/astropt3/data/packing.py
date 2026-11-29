@@ -189,13 +189,18 @@ class ObjectSequencer:
             fill = mask[selected]
         h, w = flux.shape[-2:]
         crop = mod.image_crop  # 0 keeps the whole image
-        if crop and (h > crop or w > crop):
-            top = max(0, (h - crop) // 2)
-            left = max(0, (w - crop) // 2)
-            region = (..., slice(top, top + crop), slice(left, left + crop))
-            flux = flux[region]
-            if fill is not None:
-                fill = fill[region]
+        if crop:
+            if h < crop or w < crop:
+                raise ValueError(
+                    f"image modality {name!r} input size {(h, w)} is smaller than image_crop {crop}"
+                )
+            if h > crop or w > crop:
+                top = (h - crop) // 2
+                left = (w - crop) // 2
+                region = (..., slice(top, top + crop), slice(left, left + crop))
+                flux = flux[region]
+                if fill is not None:
+                    fill = fill[region]
         resize = mod.image_resize  # 0 keeps the native/cropped size
         if resize:
             h, w = flux.shape[-2:]

@@ -30,6 +30,26 @@ def flow_object_ids(position_ids: torch.Tensor | None, modality_mask: torch.Tens
     return starts.cumsum(0)[modality_mask.reshape(-1)]
 
 
+def fixed_modality_span_length(modality) -> int | None:
+    """Per-object patch count when image_resize or image_crop fixes the span length."""
+    if isinstance(modality, dict):
+        family = modality.get("family")
+        patch_size = modality.get("patch_size")
+        image_resize = modality.get("image_resize", 0)
+        image_crop = modality.get("image_crop", 96)
+    else:
+        family = modality.family
+        patch_size = modality.patch_size
+        image_resize = modality.image_resize
+        image_crop = modality.image_crop
+    if family != "image":
+        return None
+    side = image_resize or image_crop
+    if side and patch_size and side % patch_size == 0:
+        return (side // patch_size) ** 2
+    return None
+
+
 class FlowTransformerBlock(nn.Module):
     """TransformerEncoderLayer equations with ordinary, convertible Linear weights."""
 
@@ -121,6 +141,7 @@ class JetFormerFlow(nn.Module):
         self, dim: int, steps: int = 16, hidden_dim: int = 512,
         depth: int = 4, num_heads: int = 8, pos_type: str = "index",
         max_positions: int = 144, pos_input_size: int = 1,
+        *, fixed_span_length: int | None = None, checkpoint_couplings: bool = True,
     ):
         super().__init__()
         for name, value in {
@@ -130,6 +151,10 @@ class JetFormerFlow(nn.Module):
         }.items():
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        if fixed_span_length is not None and (type(fixed_span_length) is not int or fixed_span_length <= 0):
+            raise ValueError("fixed_span_length must be a positive integer or None")
+        if type(checkpoint_couplings) is not bool:
+            raise ValueError("checkpoint_couplings must be a bool")
         if dim % 2 or hidden_dim % num_heads:
             raise ValueError("JetFormer flows require even dim and hidden_dim divisible by num_heads")
         if pos_type not in {"index", "continuous"}:
@@ -137,6 +162,8 @@ class JetFormerFlow(nn.Module):
         self.dim = dim
         self.pos_type = pos_type
         self.pos_input_size = pos_input_size
+        self.fixed_span_length = fixed_span_length
+        self.checkpoint_couplings = checkpoint_couplings
         self.blocks = nn.ModuleList(
             FlowCoupling(
                 dim, hidden_dim, depth, num_heads, pos_type, max_positions,
@@ -151,41 +178,50 @@ class JetFormerFlow(nn.Module):
             nn.init.zeros_(block.out_proj.weight)
             nn.init.zeros_(block.out_proj.bias)
 
-    def forward(self, values, positions, object_ids, reverse=False):
+    def forward(self, values, positions, object_ids=None, reverse=False):
         if values.ndim != 2 or values.shape[-1] != self.dim:
             raise ValueError(f"expected flat [N, {self.dim}] flow values")
-        if object_ids.ndim != 1 or len(object_ids) != len(values):
-            raise ValueError("one object id is required per flow token")
         expected_position_shape = (
             (len(values),) if self.pos_type == "index"
             else (len(values), self.pos_input_size)
         )
         if positions.shape != expected_position_shape:
             raise ValueError(f"expected positions shaped {expected_position_shape}")
-        if object_ids.numel() > 1 and (object_ids[1:] < object_ids[:-1]).any():
-            raise ValueError("flow object ids must follow packed row-major order")
         if not len(values):
             # Empty modalities must still participate in the distributed graph.
-            zero = sum(parameter.reshape(-1)[0] * 0 for parameter in self.parameters())
+            zero = torch.stack([parameter.reshape(-1)[0] for parameter in self.parameters()]).sum() * 0
             return values + zero, values.new_zeros((0,)) + zero
 
-        _, counts = torch.unique_consecutive(object_ids, return_counts=True)
-        lengths = counts.tolist()
         work = values.float() if values.dtype in {torch.float16, torch.bfloat16} else values
-        if min(lengths) == max(lengths):
-            z = work.reshape(len(lengths), lengths[0], self.dim)
-            pos = positions.reshape(len(lengths), lengths[0], *positions.shape[1:])
+        if self.fixed_span_length is not None:
+            span = self.fixed_span_length
+            if len(values) % span != 0:
+                raise ValueError(f"expected token count divisible by fixed_span_length={span}, got {len(values)}")
+            n_objects = len(values) // span
+            z = work.reshape(n_objects, span, self.dim)
+            pos = positions.reshape(n_objects, span, *positions.shape[1:])
             valid = None
             allowed_keys = None
         else:
-            z = pad_sequence(work.split(lengths), batch_first=True)
-            pos = pad_sequence(positions.split(lengths), batch_first=True)
-            valid = torch.arange(z.shape[1], device=z.device)[None, :] < counts[:, None]
-            allowed_keys = valid[:, None, None, :]
+            if object_ids is None or object_ids.ndim != 1 or len(object_ids) != len(values):
+                raise ValueError("one object id is required per flow token")
+            _, counts = torch.unique_consecutive(object_ids, return_counts=True)
+            lengths = counts.tolist()
+            if min(lengths) == max(lengths):
+                z = work.reshape(len(lengths), lengths[0], self.dim)
+                pos = positions.reshape(len(lengths), lengths[0], *positions.shape[1:])
+                valid = None
+                allowed_keys = None
+            else:
+                z = pad_sequence(work.split(lengths), batch_first=True)
+                pos = pad_sequence(positions.split(lengths), batch_first=True)
+                valid = torch.arange(z.shape[1], device=z.device)[None, :] < counts[:, None]
+                allowed_keys = valid[:, None, None, :]
         logdet = z.new_zeros(z.shape[:-1])
         blocks = reversed(self.blocks) if reverse else self.blocks
+        use_checkpoint = self.checkpoint_couplings and self.training and torch.is_grad_enabled()
         for block in blocks:
-            if self.training and torch.is_grad_enabled():
+            if use_checkpoint:
                 z, ld = checkpoint(
                     block, z, pos, allowed_keys, reverse,
                     use_reentrant=False, preserve_rng_state=False,

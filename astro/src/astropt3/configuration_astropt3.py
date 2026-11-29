@@ -126,6 +126,7 @@ class AstroPT3Config(SmolLM3Config):
         jetformer_flow_hidden: int = 128,
         jetformer_flow_depth: int = 4,
         jetformer_flow_heads: int = 8,
+        jetformer_flow_checkpoint: bool = True,
         jetformer_gmm_k: int = 4,
         jetformer_noise_max: float = 0.1,
         jetformer_noise_min: float = 0.0,
@@ -163,10 +164,13 @@ class AstroPT3Config(SmolLM3Config):
                 raise ValueError("jetformer flow dimensions must be positive integers")
         if jetformer_flow_hidden % jetformer_flow_heads:
             raise ValueError("jetformer_flow_hidden must be divisible by jetformer_flow_heads")
+        if type(jetformer_flow_checkpoint) is not bool:
+            raise ValueError("jetformer_flow_checkpoint must be a bool")
         self.jetformer_flow_steps = jetformer_flow_steps
         self.jetformer_flow_hidden = jetformer_flow_hidden
         self.jetformer_flow_depth = jetformer_flow_depth
         self.jetformer_flow_heads = jetformer_flow_heads
+        self.jetformer_flow_checkpoint = jetformer_flow_checkpoint
         self.jetformer_gmm_k = jetformer_gmm_k
         self.jetformer_noise_max = jetformer_noise_max
         self.jetformer_noise_min = jetformer_noise_min
