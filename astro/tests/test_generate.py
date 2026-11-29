@@ -282,11 +282,11 @@ def test_render_sampled_tokens_inverts_rgb_rescale_and_size(tmp_path, monkeypatc
         "record_keys": ["galaxy_image"],
         "image_format": "rgb",
         "token_ids": [23, 24, 25],
-        "input_size": 192,
-        "patch_size": 8,
-        "max_positions": 256,
+        "input_size": 48,
+        "patch_size": 4,
+        "max_positions": 576,
         "image_crop": 0,
-        "image_resize": 128,
+        "image_resize": 96,
     }
     config = AstroPT3Config(modalities=[rgb], spiral=True)
     flux = torch.linspace(0.1, 0.9, 3 * 256 * 256, dtype=torch.float32).reshape(3, 256, 256)
@@ -311,44 +311,12 @@ def test_render_sampled_tokens_inverts_rgb_rescale_and_size(tmp_path, monkeypatc
         tag="rgb",
         show_truth=True,
     )
-    expected = torch.nn.functional.avg_pool2d(flux, 2).numpy()
-    assert captured["values"].shape == (1, 3, 128, 128)
-    assert captured["truth"].shape == (3, 128, 128)
+    expected = torch.nn.functional.interpolate(flux.unsqueeze(0), size=(96, 96), mode="area").squeeze(0).numpy()
+    assert captured["values"].shape == (1, 3, 96, 96)
+    assert captured["truth"].shape == (3, 96, 96)
     np.testing.assert_allclose(captured["values"][0], expected, atol=1e-6)
     np.testing.assert_allclose(captured["truth"], expected, atol=1e-6)
     assert pngs["galaxies"].stat().st_size > 0
-
-    rgb_r = {
-        "name": "galaxies_r",
-        "family": "image",
-        "source": "galaxies_with_hats",
-        "record_keys": ["galaxy_image"],
-        "image_format": "rgb",
-        "band": "rgb-r",
-        "token_ids": [217, 218, 219],
-        "input_size": 64,
-        "patch_size": 8,
-        "max_positions": 144,
-        "image_crop": 0,
-        "image_resize": 96,
-    }
-    config_r = AstroPT3Config(modalities=[rgb_r], spiral=True)
-    template_r = ObjectSequencer(config_r).build(record)
-    pngs_r = render_sampled_tokens(
-        SimpleNamespace(config=config_r),
-        record,
-        template_r,
-        {"galaxies_r": template_r.values["galaxies_r"].unsqueeze(0)},
-        out_dir=tmp_path,
-        tag="rgb_r",
-        show_truth=True,
-    )
-    expected_r = torch.nn.functional.interpolate(flux[0:1].unsqueeze(0), size=(96, 96), mode="area").squeeze(0).numpy()
-    assert captured["values"].shape == (1, 1, 96, 96)
-    assert captured["truth"].shape == (1, 96, 96)
-    np.testing.assert_allclose(captured["values"][0], expected_r, atol=1e-6)
-    np.testing.assert_allclose(captured["truth"], expected_r, atol=1e-6)
-    assert pngs_r["galaxies_r"].stat().st_size > 0
 
 
 def test_save_spectra_png_guards_shared_ylim_against_single_bin_outliers(tmp_path, monkeypatch):
@@ -416,28 +384,24 @@ def test_spectra_to_images_probes_spectra_directly_before_each_image_survey(jet_
         "band": "des-r",
         "token_ids": [163, 164, 165],
     }
-    galaxies_rgb = [
-        {
-            "name": f"galaxies_{ch}",
-            "family": "image",
-            "source": "galaxies_with_hats",
-            "record_keys": ["galaxy_image"],
-            "image_format": "rgb",
-            "band": f"rgb-{ch}",
-            "token_ids": [217 + 3 * i, 218 + 3 * i, 219 + 3 * i],
-            "input_size": 64,
-            "patch_size": 8,
-            "max_positions": 144,
-            "image_crop": 0,
-            "image_resize": 96,
-        }
-        for i, ch in enumerate("rgb")
-    ]
+    galaxies = {
+        "name": "galaxies",
+        "family": "image",
+        "source": "galaxies_with_hats",
+        "record_keys": ["galaxy_image"],
+        "image_format": "rgb",
+        "token_ids": [23, 24, 25],
+        "input_size": 48,
+        "patch_size": 4,
+        "max_positions": 576,
+        "image_crop": 0,
+        "image_resize": 96,
+    }
     north_first = AstroPT3Config(
-        **{**jet_config.to_dict(), "modalities": [*jet_config.modalities, north_r, *galaxies_rgb], "vocab_size": None}
+        **{**jet_config.to_dict(), "modalities": [*jet_config.modalities, north_r, galaxies], "vocab_size": None}
     )
     galaxies_first = AstroPT3Config(
-        **{**jet_config.to_dict(), "modalities": [*galaxies_rgb, *jet_config.modalities, north_r], "vocab_size": None}
+        **{**jet_config.to_dict(), "modalities": [galaxies, *jet_config.modalities, north_r], "vocab_size": None}
     )
     record = {
         **make_record(3, image_only_fraction=0.0),
@@ -450,17 +414,17 @@ def test_spectra_to_images_probes_spectra_directly_before_each_image_survey(jet_
     templates = build_templates(ObjectSequencer(north_first), record, "spectra-to-images")
     assert [set(t.masks) for t in templates] == [
         {"spectra", "legacy_north_g", "legacy_north_r"},
-        {"spectra", "galaxies_r", "galaxies_g", "galaxies_b"},
+        {"spectra", "galaxies"},
     ]
     for template in templates:
         spec_end = template.masks["spectra"].nonzero()[-1].item()
         img_start = min(template.masks[m].nonzero()[0].item() for m in template.masks if m != "spectra")
         assert spec_end < img_start
 
-    # Regardless of YAML modality order, galaxies_{r,g,b} gets the exact same spectra->galaxies template.
+    # Regardless of YAML modality order, galaxies gets the exact same spectra->galaxies template.
     rev_templates = build_templates(ObjectSequencer(galaxies_first), record, "spectra-to-images")
-    gal_a = next(t for t in templates if "galaxies_r" in t.masks)
-    gal_b = next(t for t in rev_templates if "galaxies_r" in t.masks)
+    gal_a = next(t for t in templates if "galaxies" in t.masks)
+    gal_b = next(t for t in rev_templates if "galaxies" in t.masks)
     assert torch.equal(gal_a.input_ids, gal_b.input_ids)
 
     # Other modes and --band keep one template; invalid image_key combinations are rejected.
@@ -490,14 +454,12 @@ def test_spectra_to_images_probes_spectra_directly_before_each_image_survey(jet_
     )
     assert seen_rollouts == [
         {"spectra", "legacy_north_g", "legacy_north_r"},
-        {"spectra", "galaxies_r", "galaxies_g", "galaxies_b"},
+        {"spectra", "galaxies"},
     ]
     oid = record["object_id"]
     assert set(pngs) == {
         f"spectra-to-images/legacy_north_g/{oid}",
         f"spectra-to-images/legacy_north_r/{oid}",
-        f"spectra-to-images/galaxies_r/{oid}",
-        f"spectra-to-images/galaxies_g/{oid}",
-        f"spectra-to-images/galaxies_b/{oid}",
+        f"spectra-to-images/galaxies/{oid}",
     }
     assert all(Path(p).stat().st_size > 0 for p in pngs.values())

@@ -46,16 +46,13 @@ def test_yaml_uses_current_modalities(path):
     images = {m["name"]: m for m in expected if m["family"] == "image"}
     assert set(images) == {
         "legacy_north_g", "legacy_north_r", "legacy_north_z",
-        "hsc_g", "hsc_r", "hsc_i", "hsc_z", "hsc_y",
-        "galaxies_r", "galaxies_g", "galaxies_b",
+        "hsc_g", "hsc_r", "hsc_i", "hsc_z", "hsc_y", "galaxies",
     }
-    for index, channel in enumerate("rgb"):
-        rgb = images[f"galaxies_{channel}"]
-        begin = 217 + 3 * index
-        assert rgb["image_format"] == "rgb" and rgb["band"] == f"rgb-{channel}"
-        assert rgb["token_ids"] == [begin, begin + 1, begin + 2]
-        assert (rgb["input_size"], rgb["patch_size"], rgb["max_positions"], rgb["image_resize"]) == (64, 8, 144, 96)
-        assert rgb["pre_flow_noise_max"] == 0.20
+    rgb = images["galaxies"]
+    assert rgb["image_format"] == "rgb" and "band" not in rgb
+    assert rgb["token_ids"] == [23, 24, 25]
+    assert (rgb["input_size"], rgb["patch_size"], rgb["max_positions"], rgb["image_resize"]) == (48, 4, 576, 96)
+    assert rgb["pre_flow_noise_max"] == 0.20
     spectra = {m["name"]: m for m in expected if m["family"] == "spectrum"}
     assert set(spectra) == {"spectra", "sdss_spectra"}
     for spec_mod in spectra.values():
@@ -66,8 +63,8 @@ def test_yaml_uses_current_modalities(path):
     assert {
         m["name"]: m.get("pre_flow_noise_max")
         for m in model["modalities"]
-        if m["name"].startswith("galaxies_")
-    } == {"galaxies_r": 0.20, "galaxies_g": 0.20, "galaxies_b": 0.20}
+        if m["name"] == "galaxies"
+    } == {"galaxies": 0.20}
     # Noise amplitude is a training setting, not part of the data contract.
     expected_definitions = [
         {key: value for key, value in m.items() if key != "pre_flow_noise_max"}
@@ -77,7 +74,7 @@ def test_yaml_uses_current_modalities(path):
         {key: value for key, value in m.items() if key != "pre_flow_noise_max"}
         for m in model["modalities"]
     ]
-    assert len(definitions) == 59
+    assert len(definitions) == 57
     assert {"gz10_label", "gz10_images"}.isdisjoint(m["name"] for m in definitions)
     assert definitions[: len(expected_definitions)] == expected_definitions
     south = definitions[len(expected) :]
@@ -123,6 +120,5 @@ def test_70m_recipe_combines_pre_flow_and_constant_latent_noise():
         "legacy_north_g": 0.21, "legacy_north_r": 0.37, "legacy_north_z": 1.08,
         "legacy_south_g": 0.15, "legacy_south_r": 0.14, "legacy_south_i": 0.45, "legacy_south_z": 0.64,
         "hsc_g": 0.15, "hsc_r": 0.20, "hsc_i": 0.32, "hsc_z": 0.49, "hsc_y": 0.93,
-        "galaxies_r": 0.20, "galaxies_g": 0.20, "galaxies_b": 0.20,
-        "spectra": 0.1, "sdss_spectra": 0.1,
+        "galaxies": 0.20, "spectra": 0.1, "sdss_spectra": 0.1,
     }

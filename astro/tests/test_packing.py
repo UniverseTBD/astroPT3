@@ -195,12 +195,11 @@ def test_image_config_requires_band_and_single_channel_width():
         ModalityConfig(input_size=64, band="des-g", image_resize=10, **base)
     with pytest.raises(ValueError, match="max_positions"):
         ModalityConfig(input_size=64, band="des-g", max_positions=16, image_resize=64, **base)
-    rgb_base = {**base, "name": "galaxies_r", "source": "galaxies_with_hats", "record_keys": ["galaxy_image"], "token_ids": [217, 218, 219], "image_format": "rgb"}
-    assert ModalityConfig(input_size=64, band="rgb-r", **rgb_base).band == "rgb-r"
-    with pytest.raises(ValueError, match="rgb-"):
-        ModalityConfig(input_size=64, band="des-g", **{**rgb_base, "name": "custom_rgb", "token_ids": [226, 227, 228]})
+    rgb_base = {**base, "name": "galaxies", "source": "galaxies_with_hats", "record_keys": ["galaxy_image"], "token_ids": [23, 24, 25], "image_format": "rgb"}
+    with pytest.raises(ValueError, match="cannot declare a band"):
+        ModalityConfig(input_size=48, patch_size=4, band="rgb-r", **{k: v for k, v in rgb_base.items() if k != "patch_size"})
     with pytest.raises(ValueError, match="input_size"):
-        ModalityConfig(input_size=192, band="rgb-r", **rgb_base)
+        ModalityConfig(input_size=64, patch_size=4, **{k: v for k, v in rgb_base.items() if k != "patch_size"})
 
 
 def test_image_resize_downsamples_full_frame_and_propagates_fill_mask():
@@ -216,51 +215,24 @@ def test_image_resize_downsamples_full_frame_and_propagates_fill_mask():
         "record_keys": ["galaxy_image"],
         "image_format": "rgb",
         "token_ids": [23, 24, 25],
-        "input_size": 192,
-        "patch_size": 8,
-        "max_positions": 256,
+        "input_size": 48,
+        "patch_size": 4,
+        "max_positions": 576,
         "image_crop": 0,
-        "image_resize": 128,
+        "image_resize": 96,
     }
     sequencer = ObjectSequencer(AstroPT3Config(modalities=[rgb], spiral=True))
     # Distinct corner values verify full-frame area averaging rather than a center crop.
     flux = torch.linspace(0.1, 0.9, 3 * 256 * 256, dtype=torch.float32).reshape(3, 256, 256)
     fill_mask = torch.zeros_like(flux, dtype=torch.bool)
-    fill_mask[0, 0, 1] = True  # one invalid pixel in the top-left 2x2 block
+    fill_mask[0, 0, 1] = True  # one invalid pixel in the top-left resized block
     seq = sequencer.build({"object_id": "g1", "galaxy_image": {"band": ["rgb-r", "rgb-g", "rgb-b"], "flux": flux, "fill_mask": fill_mask}})
-    assert seq.values["galaxies"].shape == (256, 192)
-    recovered = unpatchify_image(antispiralise(seq.values["galaxies"]), patch_size=8, channels=3, side=128)
-    expected = torch.nn.functional.avg_pool2d(flux, 2) * RGB_SCALE
+    assert seq.values["galaxies"].shape == (576, 48)
+    recovered = unpatchify_image(antispiralise(seq.values["galaxies"]), patch_size=4, channels=3, side=96)
+    expected = torch.nn.functional.interpolate(flux.unsqueeze(0), size=(96, 96), mode="area").squeeze(0) * RGB_SCALE
     torch.testing.assert_close(recovered[1:], expected[1:])
     torch.testing.assert_close(recovered[0, 1:], expected[0, 1:])
     assert not torch.isclose(recovered[0, 0, 0], expected[0, 0, 0])  # invalidated block was noise-filled
-
-    # Single-channel RGB spans select one channel and downsample 256x256 -> 96x96.
-    split_mods = [
-        {
-            "name": f"galaxies_{ch}",
-            "family": "image",
-            "source": "galaxies_with_hats",
-            "record_keys": ["galaxy_image"],
-            "image_format": "rgb",
-            "band": f"rgb-{ch}",
-            "token_ids": [217 + 3 * idx, 218 + 3 * idx, 219 + 3 * idx],
-            "input_size": 64,
-            "patch_size": 8,
-            "max_positions": 144,
-            "image_crop": 0,
-            "image_resize": 96,
-        }
-        for idx, ch in enumerate("rgb")
-    ]
-    split_seq = ObjectSequencer(AstroPT3Config(modalities=split_mods, spiral=True)).build(
-        {"object_id": "g1", "galaxy_image": {"band": ["rgb-r", "rgb-g", "rgb-b"], "flux": flux}}
-    )
-    expected_96 = torch.nn.functional.interpolate(flux.unsqueeze(0), size=(96, 96), mode="area").squeeze(0) * RGB_SCALE
-    for idx, ch in enumerate("rgb"):
-        assert split_seq.values[f"galaxies_{ch}"].shape == (144, 64)
-        rec_ch = unpatchify_image(antispiralise(split_seq.values[f"galaxies_{ch}"]), patch_size=8, channels=1, side=96)
-        torch.testing.assert_close(rec_ch, expected_96[idx : idx + 1])
 
     small = torch.full((3, 64, 64), 0.5)
     with pytest.raises(ValueError, match="smaller than image_resize"):
