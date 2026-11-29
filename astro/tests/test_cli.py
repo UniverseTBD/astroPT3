@@ -267,6 +267,21 @@ def test_cli_exits_2_with_stderr_on_invalid_modality(capsys, cli_env):
     assert "nonexistent_modality" in captured.err
 
 
+@pytest.mark.parametrize("command", ["generate", "predict"])
+def test_cli_reports_missing_plot_dependency_before_loading_weights(capsys, monkeypatch, tmp_path, command):
+    monkeypatch.setattr(cli, "find_spec", lambda _: None)
+    out = tmp_path / "results"
+    argv = [command, "--checkpoint", "not-a-checkpoint", "--target", "spectra", "--plot", "--out", str(out)]
+    if command == "predict":
+        argv += ["--input", "unused.parquet", "--teacher-forced"]
+    with pytest.raises(SystemExit) as err:
+        cli.main(argv)
+    assert err.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "--plot requires matplotlib" in captured.err
+    assert not out.exists()
+
+
 def test_cli_validates_output_paths_before_loading_weights(capsys, monkeypatch, tmp_path, cli_env):
     def _must_not_load(*args, **kwargs):
         raise AssertionError("checkpoint weights should not load before output validation")

@@ -46,6 +46,8 @@ to stdout and write bulk outputs to Parquet/NPZ/PNG on disk.
 
 ## CLI Quick Reference
 
+The optional `--plot` flag needs Matplotlib. From `astro/`, run `uv sync --extra dev` to install it, or omit `--plot` to write only the numeric artifacts.
+
 ```bash
 # 1. Zero-shot GMM posteriors (photo-z, mass, SFR, morphology) conditioned on imaging
 astropt predict --checkpoint <ckpt> --input field.parquet \

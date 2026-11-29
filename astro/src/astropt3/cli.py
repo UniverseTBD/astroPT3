@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -222,6 +223,11 @@ def _save_reconstructed_outputs(
     return written
 
 
+def _check_plot_dependency(plot: bool) -> None:
+    if plot and find_spec("matplotlib") is None:
+        raise ValueError("--plot requires matplotlib; from astro/, run uv sync --extra dev")
+
+
 def _cmd_inspect(args: argparse.Namespace) -> None:
     _emit(inspect_checkpoint(args.checkpoint))
 
@@ -274,6 +280,7 @@ def _cmd_nll(args: argparse.Namespace) -> None:
 
 
 def _cmd_predict(args: argparse.Namespace) -> None:
+    _check_plot_dependency(args.plot)
     col_map = _parse_key_value_str(args.column_map, "--map") or None
     overrides = _parse_overrides(args.override) or None
     targets = _parse_csv_list(args.target)
@@ -349,6 +356,7 @@ def _cmd_predict(args: argparse.Namespace) -> None:
 
 
 def _cmd_generate(args: argparse.Namespace) -> None:
+    _check_plot_dependency(args.plot)
     col_map = _parse_key_value_str(args.column_map, "--map") or None
     overrides = _parse_overrides(args.override) or None
     targets = _parse_csv_list(args.target)
