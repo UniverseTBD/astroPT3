@@ -496,9 +496,9 @@ def _observed(mod: ModalityConfig, record: dict) -> bool:
     return True
 
 
-def _validate_batch_size(batch_size: int) -> None:
-    if type(batch_size) is not int or batch_size < 1:
-        raise ValueError("batch_size must be a positive integer")
+def _validate_positive_int(value: int, name: str) -> None:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
 
 
 def _validate_modalities(names: Sequence[str], registry) -> list[str]:
@@ -830,7 +830,7 @@ class AstroPTPipeline:
         Use ``grad=True`` for attribution, or compare ``nll_total`` across
         contexts for identical target tokens.
         """
-        _validate_batch_size(batch_size)
+        _validate_positive_int(batch_size, "batch_size")
         self.model.eval()
         recs = load_records(records, column_map=column_map, config=self.config)
         if not recs:
@@ -1030,7 +1030,8 @@ class AstroPTPipeline:
         - ``teacher_forced=True``: 1-step teacher-forced readout for scalars
           and/or patch modalities (inverted to physical flux + residuals).
         """
-        _validate_batch_size(batch_size)
+        _validate_positive_int(batch_size, "batch_size")
+        _validate_positive_int(n_mc, "n_mc")
         self.model.eval()
         recs = load_records(records, column_map=column_map, config=self.config)
         if not recs:
@@ -1041,6 +1042,11 @@ class AstroPTPipeline:
             raise ValueError("targets must contain at least one modality")
         explicit_given = _validate_modalities(given, self.registry) if given is not None else None
         override_names = _validate_modalities(list(overrides.keys()), self.registry) if overrides else []
+        if overridden_targets := set(override_names) & set(target_names):
+            raise ValueError(
+                f"cannot predict overridden targets {sorted(overridden_targets)}; "
+                "use them as conditioning modalities instead"
+            )
 
         if explicit_given is not None:
             overlap = set(target_names) & set(explicit_given)
@@ -1524,9 +1530,8 @@ class AstroPTPipeline:
         wavelength_grids: Mapping[str, np.ndarray] | None = None,
     ) -> dict[str, Any]:
         """Sample complete target spans in physical units, conditioned only on ``given`` and overrides."""
+        _validate_positive_int(n, "n")
         self.model.eval()
-        if n < 1:
-            raise ValueError(f"n must be >= 1, got {n}")
         recs = load_records(records, column_map=column_map, config=self.config)
         if not recs:
             raise ValueError("no records provided")
@@ -1670,7 +1675,7 @@ class AstroPTPipeline:
         batch_size: int = 8,
     ) -> dict[str, Any]:
         """Extract hidden-state representations (scalar-free by default)."""
-        _validate_batch_size(batch_size)
+        _validate_positive_int(batch_size, "batch_size")
         self.model.eval()
         recs = load_records(records, column_map=column_map, config=self.config)
         if not recs:

@@ -133,3 +133,21 @@ def test_sparse_dataframe_and_empty_or_null_structs_treat_modalities_as_absent(
         assert loaded["spectrum"] is None
         row = pipe.nll([rec])["rows"][0]
         assert "nll_legacy_north_g" in row and "nll_spectra" not in row
+
+
+def test_predict_rejects_overridden_targets_and_invalid_sample_counts(tiny_model, image_only_record):
+    pipe = AstroPTPipeline(tiny_model)
+    for teacher_forced in (False, True):
+        with pytest.raises(ValueError, match="overridden targets.*Z"):
+            pipe.predict(
+                [image_only_record],
+                targets=["Z"],
+                given=["legacy_north_g"],
+                overrides={"Z": 0.4},
+                teacher_forced=teacher_forced,
+            )
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="n_mc"):
+            pipe.predict("nonexistent.parquet", targets=["Z"], n_mc=bad)
+        with pytest.raises(ValueError, match="n must be"):
+            pipe.generate("nonexistent.parquet", targets=["Z"], n=bad)
