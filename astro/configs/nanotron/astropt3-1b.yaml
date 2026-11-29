@@ -519,7 +519,7 @@ parallelism:
   pp_engine: 1f1b
   tp_mode: ALL_REDUCE # required: modality modules are TP-replicated
   tp_linear_async_communication: false
-  recompute_layer: false # recipe says selective; enable if the dry run OOMs
+  recompute_layer: true # 1B layers + 512-wide flows exceed 80 GiB without it (~98 GiB at dp=64)
 data_stages:
   - name: multimodal
     start_training_step: 1
