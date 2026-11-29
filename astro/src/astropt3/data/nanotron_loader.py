@@ -216,8 +216,11 @@ def _decode_spectrum(value: Any) -> dict:
 
 def trim_sdss_padding(spec: dict) -> dict:
     """Drop nonpositive wavelengths across aligned columns; NaNs must fail grid validation."""
-    keep = ~(spec["lambda"] <= 0)
-    if keep.ndim != 1 or any(spec[k].shape != keep.shape for k in ("flux", "mask")):
+    lam = spec.get("lambda")
+    if lam is None or getattr(lam, "ndim", None) != 1:
+        raise ValueError("SDSS flux, lambda and mask must be aligned 1-D arrays")
+    keep = ~(lam <= 0)
+    if any(spec.get(k) is None or getattr(spec[k], "shape", None) != keep.shape for k in ("flux", "mask")):
         raise ValueError("SDSS flux, lambda and mask must be aligned 1-D arrays")
     if keep.all():
         return spec

@@ -1,12 +1,16 @@
 """Regression checks for the public inference and interchange contracts."""
 
+import io
+
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 import torch
+from PIL import Image
 
 from astropt3 import AstroPT3Config, AstroPT3Model, AstroPTPipeline, load_records
+from astropt3.configuration_astropt3 import LEGACY_SOUTH_MODALITIES
 from astropt3.infer import save_records_parquet, save_table_parquet
 
 
@@ -312,3 +316,191 @@ def test_inference_batches_trim_trailing_padding(monkeypatch, tiny_model, image_
     pipe.embed([image_only_record], given=["legacy_north_g"], seq_len=4096)
     # Single legacy_north_g span is 1 + 146 = 147 tokens (+1 for <|begin_Z|> in predict).
     assert seen_widths == [147, 148, 147]
+
+
+def test_grad_attribution_works_inside_no_grad_for_predict_encode_and_decode(
+    tiny_config, full_record
+):
+    mods = [*tiny_config.modalities, LEGACY_SOUTH_MODALITIES[0]]
+    cfg = AstroPT3Config(**{**tiny_config.to_dict(), "modalities": mods, "vocab_size": None})
+    pipe = AstroPTPipeline(AstroPT3Model(cfg).eval())
+    oid = full_record["object_id"]
+
+    # Zero-shot predict with Legacy South NaN replacement during load_records
+    south_flux = torch.full((1, 8, 8), 0.1, dtype=torch.float32)
+    south_flux[0, 0, 0] = float("nan")
+    south_flux.requires_grad_(True)
+    south_rec = {"object_id": oid, "legacy_south_image": {"flux": south_flux, "band": ["des-g"]}}
+    with torch.no_grad():
+        pred = pipe.predict([south_rec], targets=["Z"], given=["legacy_south_g"], n_mc=8, grad=True)
+        assert not torch.is_grad_enabled()
+    pred["tensors"][oid]["Z"]["mean_norm"].sum().backward()
+    assert south_flux.grad is not None and torch.isfinite(south_flux.grad).all()
+    assert south_flux.grad.abs().sum() > 0
+
+    # Teacher-forced predict
+    tf_flux = torch.tensor(full_record["image"]["flux"], dtype=torch.float32, requires_grad=True)
+    tf_rec = {**full_record, "image": {**full_record["image"], "flux": tf_flux}}
+    with torch.no_grad():
+        tf = pipe.predict([tf_rec], targets=["legacy_north_g"], given=[], teacher_forced=True, grad=True)
+        assert not torch.is_grad_enabled()
+    tf["tensors"][oid]["legacy_north_g"]["residual"].square().mean().backward()
+    assert tf_flux.grad is not None and tf_flux.grad[0].abs().sum() > 0
+
+    # Flow encode and decode
+    enc_flux = torch.tensor(full_record["image"]["flux"], dtype=torch.float32, requires_grad=True)
+    enc_rec = {**full_record, "image": {**full_record["image"], "flux": enc_flux}}
+    with torch.no_grad():
+        enc, = pipe.encode([enc_rec], modality="legacy_north_g", grad=True)
+        assert not torch.is_grad_enabled()
+    enc["z"].sum().backward()
+    assert enc_flux.grad is not None and enc_flux.grad[0].abs().sum() > 0
+
+    z_in = enc["z"].detach().requires_grad_(True)
+    with torch.no_grad():
+        dec = pipe.decode(z_in, modality="legacy_north_g", meta=enc["meta"], grad=True)
+        assert not torch.is_grad_enabled()
+    dec.sum().backward()
+    assert z_in.grad is not None and z_in.grad.abs().sum() > 0
+
+
+def test_unused_survey_columns_skipped_and_corrupt_sdss_raises_value_error(
+    monkeypatch, tmp_path, tiny_config
+):
+    mods = [
+        *tiny_config.modalities,
+        {
+            "name": "hsc_g", "family": "image", "source": "hsc", "record_keys": ["hsc_image"],
+            "band": "hsc-g", "input_size": 64, "patch_size": 8, "max_positions": 144,
+        },
+        {
+            "name": "sdss_spectra", "family": "spectrum", "source": "sdss",
+            "record_keys": ["spectrum_sdss"], "input_size": 64, "patch_size": 64,
+            "pos_type": "continuous", "pos_input_size": 1, "max_positions": 256,
+        },
+    ]
+    cfg = AstroPT3Config(**{**tiny_config.to_dict(), "modalities": mods, "vocab_size": None})
+    pipe = AstroPTPipeline(AstroPT3Model(cfg).eval())
+
+    row = {
+        "object_id": "g0",
+        "image": {"flux": np.full((1, 8, 8), 0.1, dtype=np.float32), "band": ["des-g"]},
+        "hsc_image": {"flux": np.full((1, 8, 8), np.nan, dtype=np.float32), "band": ["hsc-g"]},
+        "spectrum_sdss": {"flux": None, "lambda": [4000.0], "mask": [False]},
+    }
+    pq_path = save_records_parquet([row], tmp_path / "mixed.parquet")
+
+    read_columns: list[list[str]] = []
+    orig_iter = pq.ParquetFile.iter_batches
+
+    def spy_iter(self, *args, columns=None, **kwargs):
+        read_columns.append(list(columns) if columns is not None else [])
+        return orig_iter(self, *args, columns=columns, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", spy_iter)
+
+    for source in ([row], pq_path):
+        assert np.isfinite(pipe.nll(source, targets=["legacy_north_g"], given=[])["rows"][0]["nll_total"])
+        assert len(pipe.predict(source, targets=["Z"], given=["legacy_north_g"], n_mc=8)["rows"]) == 1
+        assert pipe.embed(source, given=["legacy_north_g"])["embeddings"].shape[0] == 1
+        assert len(pipe.encode(source, modality="legacy_north_g")) == 1
+        assert "g0" in pipe.generate(source, targets=["Z"], given=["legacy_north_g"], argmax=True)["samples"]
+
+    assert read_columns and all("hsc_image" not in cols and "spectrum_sdss" not in cols for cols in read_columns)
+
+    with pytest.raises(ValueError, match="aligned"):
+        pipe.nll([row], targets=["sdss_spectra"], given=[])
+    with pytest.raises(ValueError, match="aligned"):
+        load_records([{"spectrum_sdss": row["spectrum_sdss"]}], config=cfg)
+
+
+def test_parquet_streams_in_batches_without_read_table(monkeypatch, tmp_path, tiny_model):
+    pipe = AstroPTPipeline(tiny_model)
+    rows = [
+        {
+            "object_id": f"obj_{i}",
+            "image": {"flux": np.full((1, 8, 8), 0.05 * (i + 1), dtype=np.float32), "band": ["des-g"]},
+            "Z": 0.1 + 0.05 * i,
+            "ZWARN": 0.0,
+        }
+        for i in range(5)
+    ]
+    pq_path = save_records_parquet(rows, tmp_path / "stream.parquet")
+
+    def _forbid_read_table(*args, **kwargs):
+        raise AssertionError("Parquet inputs must stream via ParquetFile.iter_batches")
+
+    chunk_sizes: list[int] = []
+    orig_iter = pq.ParquetFile.iter_batches
+
+    def spy_iter(self, *args, **kwargs):
+        for batch in orig_iter(self, *args, **kwargs):
+            chunk_sizes.append(batch.num_rows)
+            yield batch
+
+    monkeypatch.setattr(pq, "read_table", _forbid_read_table)
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", spy_iter)
+
+    streamed = pipe.nll(pq_path, targets=["legacy_north_g"], given=[], batch_size=2)["rows"]
+    in_mem = pipe.nll(rows, targets=["legacy_north_g"], given=[], batch_size=2)["rows"]
+    assert chunk_sizes == [2, 2, 1]
+    assert [r["object_id"] for r in streamed] == [r["object_id"] for r in in_mem]
+    np.testing.assert_allclose(
+        [r["nll_total"] for r in streamed], [r["nll_total"] for r in in_mem], rtol=1e-6
+    )
+
+    # Parquet with zero needed columns (unconditional prior, no object_id column)
+    other_pq = save_records_parquet([{"unrelated": 1}, {"unrelated": 2}], tmp_path / "other.parquet")
+    prior = pipe.predict(other_pq, targets=["Z"], given=[], n_mc=8, batch_size=1)
+    assert [r["object_id"] for r in prior["rows"]] == ["obj_0", "obj_1"]
+
+    # Duplicate object_ids across separate Parquet chunks still raise
+    dup_pq = save_records_parquet([rows[0], rows[1], rows[0]], tmp_path / "dup.parquet")
+    with pytest.raises(ValueError, match="duplicate object_id 'obj_0'"):
+        pipe.nll(dup_pq, targets=["legacy_north_g"], given=[], batch_size=2)
+
+
+def test_decode_supports_batched_positions_and_null_desi_lambda(tiny_model, full_record):
+    pipe = AstroPTPipeline(tiny_model)
+
+    for modality in ("legacy_north_g", "spectra"):
+        enc = pipe.encode([full_record, {**full_record, "object_id": "copy"}], modality=modality)
+        z_batch = torch.stack([e["z"] for e in enc], dim=0)
+        pos_batch = torch.stack([e["positions"] for e in enc], dim=0)
+        decoded_batch = pipe.decode(z_batch, modality=modality, positions=pos_batch, meta=enc[0]["meta"])
+        decoded_single = pipe.decode(enc[0]["z"], modality=modality, positions=enc[0]["positions"], meta=enc[0]["meta"])
+        torch.testing.assert_close(decoded_batch[0], decoded_single)
+        torch.testing.assert_close(decoded_batch[1], decoded_single)
+        with pytest.raises(ValueError, match="expected positions shaped"):
+            pipe.decode(z_batch, modality=modality, positions=pos_batch[:1], meta=enc[0]["meta"])
+
+    enc_spec, = pipe.encode([full_record], modality="spectra")
+    torch.testing.assert_close(
+        pipe.decode(enc_spec["z"], modality="spectra", meta={"lambda": None}),
+        pipe.decode(enc_spec["z"], modality="spectra"),
+    )
+
+
+def test_load_records_decodes_rgb_png_bytes_from_single_and_batched_npz(tmp_path):
+    buf0, buf1 = io.BytesIO(), io.BytesIO()
+    Image.fromarray(np.full((16, 16, 3), 64, dtype=np.uint8)).save(buf0, format="PNG")
+    Image.fromarray(np.full((16, 16, 3), 192, dtype=np.uint8)).save(buf1, format="PNG")
+    png0, png1 = buf0.getvalue(), buf1.getvalue()
+
+    ref0, ref1 = load_records([
+        {"object_id": "rgb_0", "galaxy_image": {"bytes": png0}},
+        {"object_id": "rgb_1", "galaxy_image": {"bytes": png1}},
+    ])
+
+    single_npz = tmp_path / "rgb_single.npz"
+    np.savez(single_npz, object_id=np.asarray("rgb_0"), galaxy_image__bytes=np.asarray(png0))
+    loaded_single, = load_records(single_npz)
+    assert loaded_single["galaxy_image"]["band"] == ["rgb-r", "rgb-g", "rgb-b"]
+    np.testing.assert_array_equal(loaded_single["galaxy_image"]["flux"], ref0["galaxy_image"]["flux"])
+
+    batch_npz = tmp_path / "rgb_batch.npz"
+    np.savez(batch_npz, object_id=np.asarray(["rgb_0", "rgb_1"]), galaxy_image__bytes=np.asarray([png0, png1]))
+    loaded_batch = load_records(batch_npz)
+    assert [r["object_id"] for r in loaded_batch] == ["rgb_0", "rgb_1"]
+    np.testing.assert_array_equal(loaded_batch[0]["galaxy_image"]["flux"], ref0["galaxy_image"]["flux"])
+    np.testing.assert_array_equal(loaded_batch[1]["galaxy_image"]["flux"], ref1["galaxy_image"]["flux"])
