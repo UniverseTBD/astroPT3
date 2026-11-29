@@ -20,6 +20,13 @@ def test_parquet_keeps_sparse_columns(tmp_path, writer, reverse):
     ]
 
 
+def test_generate_rejects_resampling_an_override(tiny_model):
+    pipe = AstroPTPipeline(tiny_model)
+    with pytest.raises(ValueError, match="overridden targets.*Z"):
+        pipe.generate({}, targets=["Z", "ebv"], overrides={"Z": 0.2})
+    assert pipe.generate({}, targets=["ebv"], overrides={"Z": 0.2})["given"] == ["Z"]
+
+
 def test_generate_absent_band_from_partial_cube(tiny_model, full_record):
     pipe = AstroPTPipeline(tiny_model)
     image = full_record["image"]

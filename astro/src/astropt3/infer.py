@@ -1612,8 +1612,11 @@ class AstroPTPipeline:
             raise ValueError("targets must contain at least one modality")
         cond_names = _validate_modalities(given, self.registry) if given is not None else []
         override_names = _validate_modalities(list(overrides.keys()), self.registry) if overrides else []
+        if overridden_targets := set(override_names) & set(target_names):
+            raise ValueError(f"cannot generate overridden targets {sorted(overridden_targets)}; "
+                             "use them as conditioning modalities instead")
         for name in override_names:
-            if name not in cond_names and name not in target_names:
+            if name not in cond_names:
                 cond_names.append(name)
 
         overlap = set(cond_names) & set(target_names)
