@@ -48,6 +48,15 @@ def test_column_map_is_a_simultaneous_rename():
         load_records(raw, column_map={"missing": "x", "z": "missing"})
 
 
+def test_npz_batches_on_mapped_object_id(tmp_path):
+    path = tmp_path / "mapped.npz"
+    np.savez(path, dr8_id=[42, 43], Z=[0.1, 0.2])
+    assert load_records(path, column_map={"object_id": "dr8_id"}) == [
+        {"object_id": "42", "Z": 0.1},
+        {"object_id": "43", "Z": 0.2},
+    ]
+
+
 @pytest.mark.parametrize("shared", [True, False])
 def test_npz_three_objects_with_three_bands(tmp_path, shared):
     bands = ["des-g", "des-r", "des-z"]

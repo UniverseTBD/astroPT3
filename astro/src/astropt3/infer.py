@@ -257,16 +257,16 @@ def _normalize_record(
     return record
 
 
-def _load_npz_records(path: Path) -> list[dict[str, Any]]:
+def _load_npz_records(path: Path, *, id_column: str) -> list[dict[str, Any]]:
     """Load one or more MMU records from flat dotted or double-underscore ``.npz`` keys.
 
     Keys such as ``image.flux`` / ``image__flux``, ``image.band``, or
-    ``spectrum.flux`` group into nested dicts. When ``object_id`` is 1-D,
+    ``spectrum.flux`` group into nested dicts. When the ID column is 1-D,
     nested arrays with ``ndim >= 2`` and leading axis ``len(object_id)`` are
     sliced per object, while shared 1-D metadata (bands, wavelengths) stay whole.
     """
     with np.load(path, allow_pickle=False) as archive:
-        # Flat / grouped keys: support single object or batched when object_id is 1-D.
+        # Flat / grouped keys: support single object or batched when the IDs are 1-D.
         grouped: dict[str, Any] = {}
         for key in archive.files:
             arr = archive[key].copy()
@@ -279,7 +279,7 @@ def _load_npz_records(path: Path) -> list[dict[str, Any]]:
             else:
                 grouped[key] = arr
 
-        oid = grouped.get("object_id")
+        oid = grouped.get(id_column)
         if isinstance(oid, np.ndarray) and oid.ndim == 1:
             n = len(oid)
             records = []
@@ -326,7 +326,8 @@ def load_records(
             table = pq.read_table(path)
             raw_rows = table.to_pylist()
         elif suffix == ".npz":
-            raw_rows = _load_npz_records(path)
+            id_column = (column_map or {}).get("object_id", "object_id")
+            raw_rows = _load_npz_records(path, id_column=id_column)
         elif suffix == ".jsonl":
             raw_rows = [
                 json.loads(line)
