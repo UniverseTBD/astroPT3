@@ -44,13 +44,7 @@ from transformers.models.smollm3.modeling_smollm3 import (
 from transformers.utils.generic import ModelOutput
 
 from .configuration_astropt3 import AstroPT3Config
-from .flows import (
-    FlowCoupling,
-    JetFormerFlow,
-    fixed_modality_span_length,
-    flow_object_ids,
-    pre_flow_noise_scale,
-)
+from .flows import FlowCoupling, JetFormerFlow, flow_object_ids, pre_flow_noise_scale
 from .modalities import (
     Encoder,
     CategoricalHead,
@@ -133,8 +127,6 @@ class AstroPT3Model(SmolLM3PreTrainedModel):
                 pos_type=modality.pos_type,
                 max_positions=modality.max_positions,
                 pos_input_size=modality.pos_input_size,
-                fixed_span_length=fixed_modality_span_length(modality),
-                checkpoint_couplings=config.jetformer_flow_checkpoint,
             )
         self.decoders = nn.ModuleDict(
             {
@@ -257,15 +249,10 @@ class AstroPT3Model(SmolLM3PreTrainedModel):
                 sigma = self.pre_flow_noise_max[name] * pre_flow_scale
                 if sigma > 0 and values.numel():
                     values = values + sigma * torch.randn_like(values)
-                object_ids = (
-                    None
-                    if flow.fixed_span_length is not None
-                    else flow_object_ids(position_ids, modality_masks[name])
-                )
                 z, flow_logdets[name] = flow(
                     values.to(next(flow.parameters()).dtype),
                     modality_positions[name],
-                    object_ids,
+                    flow_object_ids(position_ids, modality_masks[name]),
                 )
                 modality_values[name] = z
                 embed_values[name] = z + latent_sigma * torch.randn_like(z) if latent_sigma > 0 and z.numel() else z
