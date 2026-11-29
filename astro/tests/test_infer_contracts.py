@@ -52,9 +52,19 @@ def test_column_map_is_a_simultaneous_rename():
 def test_npz_three_objects_with_three_bands(tmp_path, shared):
     bands = ["des-g", "des-r", "des-z"]
     labels = [bands, bands[::-1], bands]
+    lam = np.array([4000.0, 5500.0, 7000.0], dtype=np.float32)
     path = tmp_path / "three.npz"
-    np.savez(path, object_id=["a", "b", "c"], image__band=bands if shared else labels)
-    assert [r["image"]["band"] for r in load_records(path)] == ([bands] * 3 if shared else labels)
+    np.savez(
+        path,
+        object_id=["a", "b", "c"],
+        image__band=bands if shared else labels,
+        spectrum__lambda=lam if shared else np.stack([lam, lam + 1, lam + 2]),
+    )
+    recs = load_records(path)
+    assert [r["image"]["band"] for r in recs] == ([bands] * 3 if shared else labels)
+    expected_lams = [lam] * 3 if shared else [lam, lam + 1, lam + 2]
+    for rec, expected in zip(recs, expected_lams, strict=True):
+        np.testing.assert_array_equal(rec["spectrum"]["lambda"], expected)
 
 
 @pytest.mark.parametrize("size", [-1, 0])

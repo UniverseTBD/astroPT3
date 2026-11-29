@@ -246,34 +246,14 @@ def _normalize_record(
 
 
 def _load_npz_records(path: Path) -> list[dict[str, Any]]:
-    """Load one or more MMU records from an ``.npz`` archive.
+    """Load one or more MMU records from flat dotted or double-underscore ``.npz`` keys.
 
-    Supports either a ``__records_meta__`` JSON manifest (written by
-    :func:`save_records_npz`) or flat dotted / double-underscore keys such as
-    ``image.flux`` / ``image__flux``, ``image.band``, ``spectrum.flux``, etc.
+    Keys such as ``image.flux`` / ``image__flux``, ``image.band``, or
+    ``spectrum.flux`` group into nested dicts. When ``object_id`` is 1-D,
+    nested arrays with ``ndim >= 2`` and leading axis ``len(object_id)`` are
+    sliced per object, while shared 1-D metadata (bands, wavelengths) stay whole.
     """
     with np.load(path, allow_pickle=False) as archive:
-        if "__records_meta__" in archive:
-            meta = json.loads(str(archive["__records_meta__"]))
-            records = []
-            for item in meta:
-                rec: dict[str, Any] = {}
-                for key, spec in item.items():
-                    if isinstance(spec, dict) and "__npz_key__" in spec:
-                        rec[key] = archive[spec["__npz_key__"]].copy()
-                    elif isinstance(spec, dict) and "__npz_struct__" in spec:
-                        struct = {}
-                        for sub_k, sub_v in spec["__npz_struct__"].items():
-                            if isinstance(sub_v, dict) and "__npz_key__" in sub_v:
-                                struct[sub_k] = archive[sub_v["__npz_key__"]].copy()
-                            else:
-                                struct[sub_k] = sub_v
-                        rec[key] = struct
-                    else:
-                        rec[key] = spec
-                records.append(rec)
-            return records
-
         # Flat / grouped keys: support single object or batched when object_id is 1-D.
         grouped: dict[str, Any] = {}
         for key in archive.files:
@@ -296,11 +276,7 @@ def _load_npz_records(path: Path) -> list[dict[str, Any]]:
                 for k, v in grouped.items():
                     if isinstance(v, dict):
                         rec[k] = {
-                            sk: (
-                                sv[i]
-                                if sv.ndim >= (2 if sk == "band" else 1) and len(sv) == n
-                                else sv
-                            )
+                            sk: sv[i] if sv.ndim >= 2 and len(sv) == n else sv
                             for sk, sv in v.items()
                         }
                     elif isinstance(v, np.ndarray) and v.ndim >= 1 and len(v) == n:
