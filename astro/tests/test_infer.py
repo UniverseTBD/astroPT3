@@ -415,6 +415,20 @@ def test_predict_teacher_forced_reconstruction_and_grad_attribution(pipeline, fu
     assert flux_t.grad is not None and flux_t.grad[0].abs().sum().item() > 0
 
 
+@pytest.mark.gpu
+def test_cuda_desi_teacher_forced_and_decode(saved_checkpoint, spectrum_only_record):
+    pipe = AstroPTPipeline.from_pretrained(saved_checkpoint, device="cuda", dtype=torch.float32)
+    rec = spectrum_only_record
+    result = pipe.predict([rec], targets=["spectra"], given=[], teacher_forced=True, seq_len=128)
+    reconstruction = result["reconstructed"][rec["object_id"]]["spectra"]
+    np.testing.assert_allclose(reconstruction["observed"], rec["spectrum"]["flux"], atol=1e-3)
+
+    encoded, = pipe.encode([rec], modality="spectra")
+    decoded = pipe.decode(encoded["z"], modality="spectra", meta=encoded["meta"])
+    assert decoded.is_cuda
+    np.testing.assert_allclose(decoded.cpu(), rec["spectrum"]["flux"], atol=1e-3)
+
+
 # ---------------------------------------------------------------------------
 # 3. generate
 # ---------------------------------------------------------------------------
