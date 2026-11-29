@@ -936,10 +936,9 @@ class AstroPTPipeline:
                         token_nlls[name] = F.cross_entropy(logits, target_idx, reduction="none")
                     else:
                         logits_pi, mu, log_sigma = self.model.decoders[name](h_pred)
-                        # exp(-2 * log_sigma) can overflow fp16 even at the allowed width floor.
-                        nll = gmm_nll(latents[name].float(), logits_pi.float(), mu.float(), log_sigma.float())
+                        nll = gmm_nll(latents[name], logits_pi, mu, log_sigma)
                         if name in logdets:
-                            nll = nll - logdets[name].float()
+                            nll = nll - logdets[name].to(nll.dtype)
                         token_nlls[name] = nll
 
                 # Slice flat modality token NLLs back to individual objects (row-major order).

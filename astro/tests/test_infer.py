@@ -262,8 +262,17 @@ def test_nll_fp16_centered_narrow_gaussian_for_scalar_and_patch(tiny_config):
     }}
     row = pipe.nll(record, targets=targets, seq_len=7)["rows"][0]
     nll_at_mean = 0.5 * np.log(2 * np.pi) - 7
+    expected_band = 64 * nll_at_mean - 32 * np.tanh(0.125)
     assert row["nll_Z"] == pytest.approx(nll_at_mean)
-    assert row[f"nll_{band}"] == pytest.approx(64 * nll_at_mean - 32 * np.tanh(0.125))
+    assert row[f"nll_{band}"] == pytest.approx(expected_band)
+
+    seq = ObjectSequencer(tiny_config).build(record, modality_order=targets, only_modalities=targets)
+    batch = PackedCollator(tiny_config, seq_len=len(seq))([seq])
+    batch["modality_values"] = {k: v.half() for k, v in batch["modality_values"].items()}
+    with torch.no_grad():
+        direct = pipe.model(**batch, compute_loss=True)
+    assert direct.modality_losses["Z"].item() == pytest.approx(nll_at_mean)
+    assert direct.modality_losses[band].item() == pytest.approx(expected_band)
 
 
 def test_nll_scores_all_normalized_spectrum_dimensions(tiny_config, full_record):
