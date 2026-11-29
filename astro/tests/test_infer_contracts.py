@@ -120,6 +120,22 @@ def test_score_categories_declared_only_in_checkpoint(tiny_config):
             pipe.nll({"review_class": invalid}, targets=["review_class"])
 
 
+def test_default_query_embedding_uses_context_in_one_layer_model(tiny_config):
+    config = AstroPT3Config(**{
+        **tiny_config.to_dict(), "num_hidden_layers": 1, "layer_types": tiny_config.layer_types[:1],
+    })
+    pipe = AstroPTPipeline(AstroPT3Model(config))
+    embeddings = []
+    for signal in (0.001, 0.01):
+        result = pipe.embed(
+            {"image": {"band": ["des-g"], "flux": np.full((1, 8, 8), signal, dtype=np.float32)}},
+            given=["legacy_north_g"], query_modality="spectra",
+        )
+        assert result["layer_index"] == 1
+        embeddings.append(result["embeddings"])
+    assert not np.array_equal(*embeddings)
+
+
 def test_embed_excludes_labels_and_query_target(tiny_model, full_record):
     pipe = AstroPTPipeline(tiny_model)
     with pytest.raises(ValueError, match="include_scalars"):

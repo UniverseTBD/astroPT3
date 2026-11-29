@@ -717,7 +717,7 @@ def _summarize_categorical_scalar(logits: torch.Tensor) -> dict[str, Any]:
 
 def _select_layer_index(layer: str | int, num_hidden_layers: int) -> int:
     if layer == "middle":
-        return num_hidden_layers // 2
+        return max(1, num_hidden_layers // 2) if num_hidden_layers else 0
     if layer == "last":
         return num_hidden_layers
     if isinstance(layer, int) and not isinstance(layer, bool):
