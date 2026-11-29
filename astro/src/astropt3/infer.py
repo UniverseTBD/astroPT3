@@ -1876,19 +1876,22 @@ class AstroPTPipeline:
             )
         batch_n, length, _ = z_batch.shape
 
-        if positions is None:
-            if mod.family == "image":
-                pos_single = torch.arange(length, device=self.device, dtype=torch.long)
-            else:
-                lam = (
-                    torch.as_tensor(meta["lambda"], dtype=torch.float32)
-                    if meta and "lambda" in meta
-                    else _default_spectrum_grid(mod)
-                )
-                _, lam_mean = patchify_spectrum(torch.zeros_like(lam), lam, mod.patch_size)
-                pos_single = normalize_wavelength(lam_mean).unsqueeze(-1).to(self.device)
-        else:
+        lam = None
+        if mod.family == "spectrum":
+            if mod.source == "sdss" and (meta is None or meta.get("lambda") is None):
+                raise ValueError("SDSS decode requires the original meta['lambda'] wavelength grid")
+            grid = meta["lambda"] if meta and "lambda" in meta else _default_spectrum_grid(mod)
+            lam = torch.as_tensor(grid, dtype=torch.float32, device=self.device)
+            if lam.ndim != 1 or (len(lam) + mod.patch_size - 1) // mod.patch_size != length:
+                raise ValueError("wavelength grid does not match the latent span length")
+
+        if positions is not None:
             pos_single = positions.to(self.device)
+        elif lam is not None:
+            _, lam_mean = patchify_spectrum(torch.zeros_like(lam), lam, mod.patch_size)
+            pos_single = normalize_wavelength(lam_mean).unsqueeze(-1)
+        else:
+            pos_single = torch.arange(length, device=self.device, dtype=torch.long)
         pos_flat = (
             pos_single.repeat(batch_n) if pos_single.ndim == 1 else pos_single.repeat(batch_n, 1)
         )
@@ -1910,11 +1913,7 @@ class AstroPTPipeline:
                     image_norm_divisor=self.config.image_norm_divisor,
                 )
             else:
-                lam = (
-                    torch.as_tensor(meta["lambda"], dtype=torch.float32, device=self.device)
-                    if meta and "lambda" in meta
-                    else _default_spectrum_grid(mod).to(self.device)
-                )
+                assert lam is not None
                 phys = _unpatchify_to_physical_spectrum(
                     toks,
                     mod,

@@ -163,6 +163,11 @@ def test_padded_sdss_tensor_alignment_and_grad(tiny_config):
     raw = {"observed": spec}
     encoded, = pipe.encode(raw, modality="spectra", grad=True)
     torch.testing.assert_close(encoded["meta"]["lambda"], torch.from_numpy(lam))
+    for pos in (None, encoded["positions"]):
+        with pytest.raises(ValueError, match="SDSS.*lambda"):
+            pipe.decode(encoded["z"], "spectra", positions=pos)
+        decoded = pipe.decode(encoded["z"], "spectra", positions=pos, meta=encoded["meta"])
+        torch.testing.assert_close(decoded, flux[1:-1])
     encoded["z"].sum().backward()
     assert flux.grad is not None and flux.grad[1:-1].abs().sum() > 0
     assert flux.grad[0] == flux.grad[-1] == 0
