@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
+import torch
 
 from astropt3 import AstroPT3Config, AstroPT3Model, AstroPTPipeline, load_records
 from astropt3.infer import save_records_parquet, save_table_parquet
@@ -26,6 +27,23 @@ def test_generate_rejects_resampling_an_override(tiny_model):
     with pytest.raises(ValueError, match="overridden targets.*Z"):
         pipe.generate({}, targets=["Z", "ebv"], overrides={"Z": 0.2})
     assert pipe.generate({}, targets=["ebv"], overrides={"Z": 0.2})["given"] == ["Z"]
+
+
+def test_rectangular_image_keeps_its_shape_in_inference(tiny_config):
+    config = AstroPT3Config(**{**tiny_config.to_dict(), "spiral": False})
+    pipe = AstroPTPipeline(AstroPT3Model(config))
+    band = "legacy_north_g"
+    flux = torch.linspace(0.001, 0.01, 256).reshape(1, 8, 32)
+    record = {"image": {"band": ["des-g"], "flux": flux}}
+
+    encoded, = pipe.encode(record, band)
+    torch.testing.assert_close(pipe.decode(encoded["z"], band, meta=encoded["meta"]), flux)
+    scored = pipe.nll(record, targets=[band], per_token=True)
+    assert scored["per_token"]["obj_0"][band]["map_2d"].shape == (1, 4)
+    reconstructed = pipe.predict(record, targets=[band], teacher_forced=True)
+    assert reconstructed["reconstructed"]["obj_0"][band]["predicted"].shape == (1, 8, 32)
+    generated = pipe.generate(record, targets=[band], argmax=True)
+    assert generated["samples"]["obj_0"][band]["values"].shape == (1, 1, 8, 32)
 
 
 def test_generate_absent_band_from_partial_cube(tiny_model, full_record):

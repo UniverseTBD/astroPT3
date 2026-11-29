@@ -559,21 +559,26 @@ def _unpatchify_to_physical_image(
     *,
     spiral: bool,
     image_norm_divisor: float,
+    image_shape: tuple[int, int] | None = None,
 ) -> tuple[torch.Tensor, list[str]]:
     """Invert ``[..., T, D]`` normalized image tokens to physical ``[..., C, H, W]``."""
     bands = _image_bands(mod)
     single = tokens.ndim == 2
     batch_tokens = tokens.unsqueeze(0) if single else tokens
-    n_patches = batch_tokens.shape[1]
-    n_side = math.isqrt(n_patches)
-    if n_side * n_side != n_patches:
-        raise ValueError(f"{mod.name!r} has non-square patch count {n_patches}")
-    side = n_side * mod.patch_size
+    if image_shape is None:
+        n_patches = batch_tokens.shape[1]
+        n_side = math.isqrt(n_patches)
+        if n_side * n_side != n_patches:
+            raise ValueError(f"{mod.name!r} needs image_shape metadata for {n_patches} patches")
+        side = n_side * mod.patch_size
+        image_shape = (side, side)
+    if spiral and image_shape[0] != image_shape[1]:
+        raise ValueError(f"spiral ordering requires a square image, got {image_shape}")
     channels = len(bands)
     pixels = torch.stack(
         [
             unpatchify_image(
-                antispiralise(t) if spiral else t, mod.patch_size, channels, side
+                antispiralise(t) if spiral else t, mod.patch_size, channels, image_shape
             )
             for t in batch_tokens
         ]
@@ -960,14 +965,13 @@ class AstroPTPipeline:
                             arr = tok_loss.detach().cpu().numpy().astype(np.float32)
                             detail: dict[str, Any] = {"token_nll": arr}
                             if mod.family == "image":
-                                n_side = math.isqrt(len(arr))
-                                if n_side * n_side == len(arr):
-                                    unsp = (
-                                        antispiralise(torch.from_numpy(arr)).numpy()
-                                        if self.config.spiral
-                                        else arr
-                                    )
-                                    detail["map_2d"] = unsp.reshape(n_side, n_side)
+                                height, width = obj.image_shapes[m]
+                                unsp = (
+                                    antispiralise(torch.from_numpy(arr)).numpy()
+                                    if self.config.spiral
+                                    else arr
+                                )
+                                detail["map_2d"] = unsp.reshape(height // mod.patch_size, width // mod.patch_size)
                             elif mod.family == "spectrum":
                                 detail["lambda_patch"] = (
                                     denormalize_wavelength(obj.positions[m].detach().cpu())
@@ -1289,12 +1293,14 @@ class AstroPTPipeline:
                                     mod,
                                     spiral=self.config.spiral,
                                     image_norm_divisor=self.config.image_norm_divisor,
+                                    image_shape=obj.image_shapes[target],
                                 )
                                 obs_phys, _ = _unpatchify_to_physical_image(
                                     tok_obs_f,
                                     mod,
                                     spiral=self.config.spiral,
                                     image_norm_divisor=self.config.image_norm_divisor,
+                                    image_shape=obj.image_shapes[target],
                                 )
                                 entry = {
                                     "predicted": pred_phys.detach().cpu().numpy(),
@@ -1431,7 +1437,7 @@ class AstroPTPipeline:
                     lam = torch.as_tensor(record[mod.record_keys[0]]["lambda"], dtype=torch.float32)
                     meta[name] = {"lambda": lam, "has_truth": True}
                 elif mod.family == "image":
-                    meta[name] = {"bands": _image_bands(mod), "has_truth": True}
+                    meta[name] = {"image_shape": tgt_seq.image_shapes[name], "has_truth": True}
                 else:
                     meta[name] = {"has_truth": True}
             elif mod.family == "scalar":
@@ -1443,7 +1449,7 @@ class AstroPTPipeline:
                 n_patches = (side // mod.patch_size) ** 2
                 vals = torch.zeros((n_patches, mod.input_size), dtype=torch.float32)
                 pos = torch.arange(n_patches, dtype=torch.long)
-                meta[name] = {"bands": _image_bands(mod), "has_truth": False}
+                meta[name] = {"image_shape": (side, side), "has_truth": False}
             else:
                 if has_custom_grid:
                     assert wavelength_grids is not None
@@ -1575,6 +1581,7 @@ class AstroPTPipeline:
                         mod,
                         spiral=self.config.spiral,
                         image_norm_divisor=self.config.image_norm_divisor,
+                        image_shape=meta[name]["image_shape"],
                     )
                     entry: dict[str, Any] = {
                         "family": "image",
@@ -1587,6 +1594,7 @@ class AstroPTPipeline:
                             mod,
                             spiral=self.config.spiral,
                             image_norm_divisor=self.config.image_norm_divisor,
+                            image_shape=meta[name]["image_shape"],
                         )
                         entry["truth"] = truth.numpy()
                     obj_out[name] = entry
@@ -1834,7 +1842,7 @@ class AstroPTPipeline:
                 z, logdet = flow(vals, pos, obj_ids, reverse=False)
                 meta: dict[str, Any]
                 if mod.family == "image":
-                    meta = {"bands": _image_bands(mod)}
+                    meta = {"bands": _image_bands(mod), "image_shape": seq.image_shapes[modality]}
                 else:
                     meta = {
                         "lambda": torch.as_tensor(
@@ -1864,6 +1872,7 @@ class AstroPTPipeline:
         """Decode ``[T, D]`` or ``[B, T, D]`` latents to preprocessed flux in physical units.
 
         For SDSS, pass the original wavelength grid in ``meta['lambda']``.
+        For rectangular images, pass ``meta['image_shape']`` from :meth:`encode`.
         Cropped, clamped or noise-filled measurements cannot be recovered.
         """
         self.model.eval()
@@ -1919,6 +1928,7 @@ class AstroPTPipeline:
                     mod,
                     spiral=self.config.spiral,
                     image_norm_divisor=self.config.image_norm_divisor,
+                    image_shape=meta.get("image_shape") if meta else None,
                 )
             else:
                 assert lam is not None

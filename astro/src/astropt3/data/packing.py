@@ -36,7 +36,7 @@ from __future__ import annotations
 import random
 import zlib
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
@@ -132,6 +132,7 @@ class ObjectSeq:
     values: dict  # name -> [n_m, input_size]
     positions: dict  # name -> long [n_m] or float [n_m, pos_input_size]
     object_id: str = ""
+    image_shapes: dict[str, tuple[int, int]] = field(default_factory=dict)  # after crop/resize
 
     def __len__(self) -> int:
         return len(self.input_ids)
@@ -214,11 +215,14 @@ class ObjectSequencer:
             # Legacy South zeros denote missing pixels even with an explicit mask.
             fill = fill | (flux == 0)
         flux = noise_fill(flux, fill, seed)
+        height, width = flux.shape[-2:]
+        if self.spiral and height != width:
+            raise ValueError(f"spiral ordering requires a square image, got {(height, width)}")
         patches = patchify_image(flux, mod.patch_size)
         if self.spiral:
             patches = spiralise(patches)
         positions = torch.arange(len(patches), dtype=torch.long)
-        return patches, positions
+        return patches, positions, (height, width)
 
     def _spectrum_tokens(self, name: str, record: dict, seed: int = 0):
         mod = self.registry.get_config(name)
@@ -302,6 +306,7 @@ class ObjectSequencer:
         ``include_scalars=False`` omits every scalar span (the linear probe
         must pool over sequences that cannot contain the target, ADR 0008)."""
         parts = {}
+        image_shapes = {}
         for name in self.registry.names():
             if only_modalities is not None and name not in only_modalities:
                 continue
@@ -317,7 +322,8 @@ class ObjectSequencer:
             # fill-noise seed: per (object, modality, epoch), like the span order
             seed = zlib.crc32(f"{record.get('object_id', '')}/{name}".encode()) ^ epoch
             if mod.family == "image":
-                parts[name] = self._image_tokens(name, record, seed)
+                values, positions, image_shapes[name] = self._image_tokens(name, record, seed)
+                parts[name] = (values, positions)
             elif mod.family == "spectrum":
                 parts[name] = self._spectrum_tokens(name, record, seed)
         if not parts:
@@ -368,6 +374,7 @@ class ObjectSequencer:
             values=values,
             positions=positions,
             object_id=str(record.get("object_id", "")),
+            image_shapes=image_shapes,
         )
 
 

@@ -42,7 +42,8 @@ Unknown bands (e.g., `euclid-*`) raise `NotImplementedError`. Per-band modalitie
 (e.g., `legacy_north_g`, `hsc_r`) select their single declared `band` from the
 multi-band cube, center-crop to `image_crop`, optionally area-downsample to
 `image_resize`, apply `arcsinh(flux_nMgy / image_norm_divisor)`, noise-fill
-invalid/zero pixels, patchify, and spiralise when `config.spiral` is true.
+invalid/zero pixels, patchify, and spiralise when `config.spiral` is true (square images only).
+For rectangular images, pass the `meta` returned by `encode` when decoding latents.
 
 ### Spectra
 * **Record field:** matches `record_keys[0]` (e.g., `spectrum`, `spectrum_sdss`).

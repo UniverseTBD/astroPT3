@@ -165,15 +165,17 @@ def patchify_image(flux: torch.Tensor, patch_size: int) -> torch.Tensor:
 
 
 def unpatchify_image(
-    patches: torch.Tensor, patch_size: int, channels: int, side: int
+    patches: torch.Tensor, patch_size: int, channels: int, side: int | tuple[int, int]
 ) -> torch.Tensor:
-    """Inverse of :func:`patchify_image`."""
-    n_side = side // patch_size
+    """Inverse of :func:`patchify_image`, given a side or (height, width)."""
+    height, width = (side, side) if isinstance(side, int) else side
+    if height % patch_size or width % patch_size:
+        raise ValueError(f"image size {(height, width)} not divisible by patch size {patch_size}")
     return einops.rearrange(
         patches,
         "(h w) (p1 p2 c) -> c (h p1) (w p2)",
-        h=n_side,
-        w=n_side,
+        h=height // patch_size,
+        w=width // patch_size,
         p1=patch_size,
         p2=patch_size,
         c=channels,
