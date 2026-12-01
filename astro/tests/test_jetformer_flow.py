@@ -9,7 +9,13 @@ from test_model import single_band_config as single_band_config
 
 from astropt3 import AstroPT3Config, AstroPT3Model
 from astropt3.data.packing import ObjectSequencer, PackedCollator
-from astropt3.flows import FlowTransformerBlock, JetFormerFlow, flow_object_ids
+from astropt3.flows import (
+    COMPILE_FLOWS_ENV,
+    FlowCoupling,
+    FlowTransformerBlock,
+    JetFormerFlow,
+    flow_object_ids,
+)
 from astropt3.generation import generate, reconstruct
 
 RECIPES = Path(__file__).resolve().parents[1] / "configs/nanotron"
@@ -265,3 +271,184 @@ def test_recipe_flow_parameter_counts(name, flow):
     with torch.device("meta"):
         model = AstroPT3Model(AstroPT3Config(**config))
     assert sum(p.numel() for p in model.flows.parameters()) == flow
+
+
+def test_compile_couplings_toggle_and_env_validation(monkeypatch):
+    monkeypatch.delenv(COMPILE_FLOWS_ENV, raising=False)
+    default_flow = small_flow()
+    assert not default_flow.compile_couplings
+    assert default_flow.blocks[0]._compiled_call_impl is None
+
+    monkeypatch.setenv(COMPILE_FLOWS_ENV, "1")
+    env_flow = small_flow()
+    assert env_flow.compile_couplings
+    assert all(isinstance(block, FlowCoupling) for block in env_flow.blocks)
+    assert all(block._compiled_call_impl is not None for block in env_flow.blocks)
+    assert list(env_flow.state_dict()) == list(default_flow.state_dict())
+    assert not any("_orig_mod" in key for key in env_flow.state_dict())
+
+    assert not small_flow(compile_couplings=False).compile_couplings
+    monkeypatch.setenv(COMPILE_FLOWS_ENV, "0")
+    assert small_flow(compile_couplings=True).compile_couplings
+
+    with torch.device("meta"):
+        meta_flow = small_flow(compile_couplings=True)
+    assert meta_flow.compile_couplings
+
+    monkeypatch.setenv(COMPILE_FLOWS_ENV, "maybe")
+    with pytest.raises(ValueError, match=COMPILE_FLOWS_ENV):
+        small_flow()
+    monkeypatch.delenv(COMPILE_FLOWS_ENV, raising=False)
+    with pytest.raises(ValueError, match="compile_couplings"):
+        small_flow(compile_couplings=1)  # pyright: ignore[reportArgumentType] -- exercise invalid input
+
+
+@pytest.mark.parametrize("checkpoint_couplings", [False, True])
+@pytest.mark.parametrize("pos_type", ["index", "continuous"])
+def test_compiled_couplings_match_eager_forward_backward_and_reverse(checkpoint_couplings, pos_type):
+    torch.manual_seed(116)
+    eager = activate(
+        JetFormerFlow(
+            8, steps=2, hidden_dim=16, depth=1, num_heads=2,
+            pos_type=pos_type, max_positions=16, checkpoint_couplings=checkpoint_couplings,
+        )
+    ).bfloat16().train()
+    compiled = JetFormerFlow(
+        8, steps=2, hidden_dim=16, depth=1, num_heads=2,
+        pos_type=pos_type, max_positions=16, checkpoint_couplings=checkpoint_couplings,
+    ).bfloat16().train()
+    compiled.load_state_dict(eager.state_dict(), strict=True)
+    compiled.compile_coupling_blocks(backend="aot_eager")
+
+    assert list(compiled.state_dict()) == list(eager.state_dict())
+    assert not any("_orig_mod" in key for key in compiled.state_dict())
+
+    if pos_type == "index":
+        values = torch.randn(3 * 6, 8, dtype=torch.bfloat16)
+        positions = torch.arange(6).repeat(3)
+        ids = torch.arange(3).repeat_interleave(6)
+    else:
+        values = torch.randn(11, 8, dtype=torch.bfloat16)
+        positions = torch.randn(11, 1)
+        ids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1])
+
+    ze, lde = eager(values, positions, ids)
+    zc, ldc = compiled(values, positions, ids)
+    torch.testing.assert_close(zc, ze, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(ldc, lde, atol=1e-3, rtol=1e-3)
+    (ze.square().mean() - lde.mean()).backward()
+    (zc.square().mean() - ldc.mean()).backward()
+    for pe, pc in zip(eager.parameters(), compiled.parameters(), strict=True):
+        assert pe.grad is not None and pc.grad is not None
+        torch.testing.assert_close(pc.grad, pe.grad, atol=2e-2, rtol=2e-2)
+
+    # Empty modality stays connected to autograd without entering compiled blocks.
+    compiled.zero_grad(set_to_none=True)
+    empty_pos = torch.empty((0,), dtype=torch.long) if pos_type == "index" else torch.empty((0, 1))
+    ez, eld = compiled(torch.empty((0, 8), dtype=torch.bfloat16), empty_pos, torch.empty((0,), dtype=torch.long))
+    (ez.sum() + eld.sum()).backward()
+    assert all(p.grad is not None and not p.grad.any() for p in compiled.parameters())
+
+    # Eval + reverse roundtrip matches eager.
+    compiled.eval()
+    with torch.no_grad():
+        zf, ldf = compiled(values, positions, ids)
+        rec, inv_ld = compiled(zf, positions, ids, reverse=True)
+    torch.testing.assert_close(rec, values.float(), atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(ldf, -inv_ld, atol=5e-2, rtol=5e-2)
+
+
+def test_compiled_couplings_share_graphs_with_zero_recompiles_across_batch_sizes():
+    torch._dynamo.reset()
+    compile_calls = 0
+
+    def counting_backend(gm, example_inputs):
+        nonlocal compile_calls
+        compile_calls += 1
+        return gm.forward
+
+    eagers, compileds = [], []
+    for seed in (10, 20, 30):
+        torch.manual_seed(seed)
+        eager = activate(
+            JetFormerFlow(8, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False)
+        ).train()
+        compiled = JetFormerFlow(
+            8, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False,
+        ).train()
+        compiled.load_state_dict(eager.state_dict(), strict=True)
+        compiled.compile_coupling_blocks(backend=counting_backend)
+        eagers.append(eager)
+        compileds.append(compiled)
+
+    for batch_objects in (2, 3, 5, 4, 7, 6):
+        values = torch.randn(batch_objects * 6, 8)
+        positions = torch.arange(6).repeat(batch_objects)
+        ids = torch.arange(batch_objects).repeat_interleave(6)
+        outputs = []
+        for eager, compiled in zip(eagers, compileds, strict=True):
+            ze, lde = eager(values, positions, ids)
+            zc, ldc = compiled(values, positions, ids)
+            torch.testing.assert_close(zc, ze, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(ldc, lde, atol=1e-4, rtol=1e-4)
+            (zc.square().mean() - ldc.mean()).backward()
+            outputs.append(zc.detach())
+        assert not torch.allclose(outputs[0], outputs[1])
+
+    # Block 0 sees requires_grad=False input, block 1 sees requires_grad=True;
+    # identical-shape flows and all dynamic batch sizes B >= 2 share those 2 graphs.
+    assert compile_calls == 2
+
+
+def test_compiled_heterogeneous_modalities_do_not_hit_default_recompile_limit(monkeypatch):
+    # Regression guard: all modalities share FlowCoupling.forward.__code__, so
+    # AstroPT3's heterogeneous (dim, pos_type, ragged/uniform, B=1/B>=2, train/eval)
+    # signatures must not trip Dynamo's default recompile_limit of 8.
+    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 8)
+    torch._dynamo.reset()
+    compile_calls = 0
+
+    def counting_backend(gm, example_inputs):
+        nonlocal compile_calls
+        compile_calls += 1
+        return gm.forward
+
+    flows = [
+        JetFormerFlow(16, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False).bfloat16(),
+        JetFormerFlow(16, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False).bfloat16(),
+        JetFormerFlow(12, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False).bfloat16(),
+        JetFormerFlow(16, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="continuous", max_positions=16, checkpoint_couplings=True).bfloat16(),
+    ]
+    for flow in flows:
+        flow.compile_coupling_blocks(backend=counting_backend)
+    assert torch._dynamo.config.recompile_limit >= 64
+
+    def run_step(batch_sizes, spec_lens):
+        for flow, dim in ((flows[0], 16), (flows[1], 16), (flows[2], 12)):
+            for b in batch_sizes:
+                z, ld = flow(torch.randn(b * 6, dim, dtype=torch.bfloat16), torch.arange(6).repeat(b), torch.arange(b).repeat_interleave(6))
+                (z.square().mean() - ld.mean()).backward()
+        for lens in spec_lens:
+            ids = torch.cat([torch.full((length,), i) for i, length in enumerate(lens)])
+            z, ld = flows[3](torch.randn(sum(lens), 16, dtype=torch.bfloat16), torch.randn(sum(lens), 1), ids)
+            (z.square().mean() - ld.mean()).backward()
+
+    run_step((1, 2), ([5], [5, 5], [4, 7]))
+    warmed_train_graphs = compile_calls
+    # New unseen batch sizes and ragged lengths must trigger zero recompiles.
+    run_step((3, 5), ([6, 6, 6], [3, 5, 9], [2, 8, 10, 11]))
+    assert compile_calls == warmed_train_graphs
+
+    # Eval + reverse across all signatures also fits cleanly under the bumped limit.
+    with torch.no_grad():
+        for flow, dim in ((flows[0], 16), (flows[2], 12)):
+            flow.eval()
+            pos = torch.arange(6).repeat(2)
+            ids = torch.arange(2).repeat_interleave(6)
+            z, _ = flow(torch.randn(12, dim, dtype=torch.bfloat16), pos, ids)
+            flow(z, pos, ids, reverse=True)
+        flows[3].eval()
+        pos = torch.randn(11, 1)
+        ids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1])
+        z, _ = flows[3](torch.randn(11, 16, dtype=torch.bfloat16), pos, ids)
+        flows[3](z, pos, ids, reverse=True)

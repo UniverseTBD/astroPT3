@@ -9,6 +9,7 @@ configurations reconstruct identical permutations in HF and Nanotron.
 """
 
 import math
+import os
 from itertools import pairwise
 
 import torch
@@ -16,6 +17,18 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.checkpoint import checkpoint
+
+COMPILE_FLOWS_ENV = "ASTROPT3_COMPILE_FLOWS"
+_MIN_DYNAMO_RECOMPILE_LIMIT = 64
+
+
+def _env_compile_flows() -> bool:
+    raw = os.environ.get(COMPILE_FLOWS_ENV, "").strip().lower()
+    if raw in {"", "0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    raise ValueError(f"{COMPILE_FLOWS_ENV} must be a boolean value, got {raw!r}")
 
 
 def pre_flow_noise_scale(frac: float) -> float:
@@ -122,7 +135,7 @@ class JetFormerFlow(nn.Module):
         self, dim: int, steps: int = 16, hidden_dim: int = 512,
         depth: int = 4, num_heads: int = 8, pos_type: str = "index",
         max_positions: int = 144, pos_input_size: int = 1,
-        *, checkpoint_couplings: bool = True,
+        *, checkpoint_couplings: bool = True, compile_couplings: bool | None = None,
     ):
         super().__init__()
         for name, value in {
@@ -136,10 +149,15 @@ class JetFormerFlow(nn.Module):
             raise ValueError("JetFormer flows require even dim and hidden_dim divisible by num_heads")
         if pos_type not in {"index", "continuous"}:
             raise ValueError(f"unsupported flow position type {pos_type!r}")
+        if compile_couplings is None:
+            compile_couplings = _env_compile_flows()
+        elif type(compile_couplings) is not bool:
+            raise ValueError("compile_couplings must be a bool or None")
         self.dim = dim
         self.pos_type = pos_type
         self.pos_input_size = pos_input_size
         self.checkpoint_couplings = bool(checkpoint_couplings)
+        self.compile_couplings = compile_couplings
         self.blocks = nn.ModuleList(
             FlowCoupling(
                 dim, hidden_dim, depth, num_heads, pos_type, max_positions,
@@ -147,6 +165,27 @@ class JetFormerFlow(nn.Module):
             )
             for stage in range(steps)
         )
+        if self.compile_couplings:
+            self.compile_coupling_blocks()
+
+    def compile_coupling_blocks(
+        self, *, dynamic: bool = True, fullgraph: bool = True, **compile_kwargs,
+    ):
+        """Compile each FlowCoupling in place (no ``_orig_mod.`` state_dict prefix).
+
+        Compiles only the tensor-math coupling blocks so ``JetFormerFlow.forward``'s
+        span-splitting control flow stays outside the graph. On hosts with ``/tmp``
+        mounted ``noexec``, point ``TORCHINDUCTOR_CACHE_DIR`` at an executable path.
+        """
+        # All modalities share FlowCoupling.forward.__code__; heterogeneous dims,
+        # pos_types, ragged masks, B=1 specialization, and train/eval modes exceed
+        # Dynamo's default recompile_limit of 8.
+        if torch._dynamo.config.recompile_limit < _MIN_DYNAMO_RECOMPILE_LIMIT:
+            torch._dynamo.config.recompile_limit = _MIN_DYNAMO_RECOMPILE_LIMIT
+        for block in self.blocks:
+            block.compile(dynamic=dynamic, fullgraph=fullgraph, **compile_kwargs)
+        self.compile_couplings = True
+        return self
 
     def reset_coupling_outputs(self):
         """Reapply zero-output initialization after the parent model initializes."""
