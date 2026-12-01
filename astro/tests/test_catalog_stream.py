@@ -398,7 +398,7 @@ def test_recipe_and_shared_builder(recipe, offline):
                 assert batch[f"{name}_values"].shape == (144, 64)
             assert batch["spectra_values"].shape == (122, 64)
             assert batch["sdss_spectra_values"].shape == (8, 64)
-            assert batch["galaxies_values"].shape == (256, 192)
+            assert batch["galaxies_values"].shape == (576, 48)
             assert batch["gwh_redshift_values"].shape == (1, 1)
     assert len(offline.streams) == 1
     assert offline.closed == ["client", "cluster"]
@@ -747,10 +747,12 @@ def test_galaxies_with_hats_png_scalars_and_sentinels(recipe):
     np.testing.assert_array_equal(first, second)
     assert not np.array_equal(image["flux"], first)
     values = ObjectSequencer(config).build(record).values
+    resized = torch.nn.functional.interpolate(
+        torch.from_numpy(image["flux"]).unsqueeze(0), size=(96, 96), mode="area"
+    ).squeeze(0)
     tokens = values["galaxies"]
-    assert tokens.shape == (256, 192)
-    resized = torch.nn.functional.avg_pool2d(torch.from_numpy(image["flux"]), 2)
-    torch.testing.assert_close(antispiralise(tokens), patchify_image(resized * RGB_SCALE, 8))
+    assert tokens.shape == (576, 48)
+    torch.testing.assert_close(antispiralise(tokens), patchify_image(resized * RGB_SCALE, 4))
     torch.testing.assert_close(values["gwh_redshift"], torch.log1p(torch.tensor([[0.1]])))
     assert values["gwh_gz_bar"].shape == (1, 2)  # one joint span per Galaxy Zoo question
     torch.testing.assert_close(values["gwh_gz_bar"], torch.tensor([[-0.5, 0.0]]))

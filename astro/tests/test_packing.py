@@ -195,6 +195,11 @@ def test_image_config_requires_band_and_single_channel_width():
         ModalityConfig(input_size=64, band="des-g", image_resize=10, **base)
     with pytest.raises(ValueError, match="max_positions"):
         ModalityConfig(input_size=64, band="des-g", max_positions=16, image_resize=64, **base)
+    rgb_base = {**base, "name": "galaxies", "source": "galaxies_with_hats", "record_keys": ["galaxy_image"], "token_ids": [23, 24, 25], "image_format": "rgb"}
+    with pytest.raises(ValueError, match="cannot declare a band"):
+        ModalityConfig(input_size=48, patch_size=4, band="rgb-r", **{k: v for k, v in rgb_base.items() if k != "patch_size"})
+    with pytest.raises(ValueError, match="input_size"):
+        ModalityConfig(input_size=64, patch_size=4, **{k: v for k, v in rgb_base.items() if k != "patch_size"})
 
 
 def test_image_resize_downsamples_full_frame_and_propagates_fill_mask():
@@ -210,21 +215,21 @@ def test_image_resize_downsamples_full_frame_and_propagates_fill_mask():
         "record_keys": ["galaxy_image"],
         "image_format": "rgb",
         "token_ids": [23, 24, 25],
-        "input_size": 192,
-        "patch_size": 8,
-        "max_positions": 256,
+        "input_size": 48,
+        "patch_size": 4,
+        "max_positions": 576,
         "image_crop": 0,
-        "image_resize": 128,
+        "image_resize": 96,
     }
     sequencer = ObjectSequencer(AstroPT3Config(modalities=[rgb], spiral=True))
     # Distinct corner values verify full-frame area averaging rather than a center crop.
     flux = torch.linspace(0.1, 0.9, 3 * 256 * 256, dtype=torch.float32).reshape(3, 256, 256)
     fill_mask = torch.zeros_like(flux, dtype=torch.bool)
-    fill_mask[0, 0, 1] = True  # one invalid pixel in the top-left 2x2 block
+    fill_mask[0, 0, 1] = True  # one invalid pixel in the top-left resized block
     seq = sequencer.build({"object_id": "g1", "galaxy_image": {"band": ["rgb-r", "rgb-g", "rgb-b"], "flux": flux, "fill_mask": fill_mask}})
-    assert seq.values["galaxies"].shape == (256, 192)
-    recovered = unpatchify_image(antispiralise(seq.values["galaxies"]), patch_size=8, channels=3, side=128)
-    expected = torch.nn.functional.avg_pool2d(flux, 2) * RGB_SCALE
+    assert seq.values["galaxies"].shape == (576, 48)
+    recovered = unpatchify_image(antispiralise(seq.values["galaxies"]), patch_size=4, channels=3, side=96)
+    expected = torch.nn.functional.interpolate(flux.unsqueeze(0), size=(96, 96), mode="area").squeeze(0) * RGB_SCALE
     torch.testing.assert_close(recovered[1:], expected[1:])
     torch.testing.assert_close(recovered[0, 1:], expected[0, 1:])
     assert not torch.isclose(recovered[0, 0, 0], expected[0, 0, 0])  # invalidated block was noise-filled
