@@ -476,10 +476,10 @@ model:
         max_positions: 1
     spiral: true # center-outward image patch order (ADR 0004)
     hidden_size: 768
-    num_hidden_layers: 25
-    num_attention_heads: 12
-    num_key_value_heads: 4
-    intermediate_size: 2048
+    num_hidden_layers: 13
+    num_attention_heads: 6
+    num_key_value_heads: 2
+    intermediate_size: 4608
     max_position_embeddings: 4096
     rope_theta: 100000.0
     no_rope_layer: 4
@@ -666,13 +666,14 @@ optimizer:
   accumulate_grad_in_fp32: true
   clip_grad: 1.0
   learning_rate_scheduler:
-    learning_rate: 0.0006 # Pythia 160M peak LR
-    lr_warmup_steps: 2000 # min(2000, 1% of train_steps)
+    learning_rate: 0.0003 # alpha-2 (#113): matches alpha-1 160M LR; WSD 80/20 linear-to-zero
+    lr_warmup_steps: 2000
     lr_warmup_style: linear
-    lr_decay_style: cosine # cosine to 0.1x peak
-    lr_decay_steps: null # defaults to train_steps - warmup
-    lr_decay_starting_step: null
-    min_decay_lr: 0.00006
+    lr_decay_style: linear
+    # explicit: nanotron helpers.py subtracts both warmup and decay_starting_step when null
+    lr_decay_steps: 2000
+    lr_decay_starting_step: 8000
+    min_decay_lr: 0.0
   optimizer_factory:
     adam_beta1: 0.9
     adam_beta2: 0.95
