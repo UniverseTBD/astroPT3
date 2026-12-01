@@ -13,7 +13,7 @@ import pytest
 import torch
 from legacy_fixture import TINY_CATALOG_STREAM, legacy_row, make_record, nested_frame
 
-from astropt3.data import catalog_stream, nanotron_loader
+from astropt3.data import catalog_stream, nanotron_loader, telemetry
 from astropt3.data.nanotron_loader import (
     PackedMicroBatches,
     build_astropt3_dataloader,
@@ -23,7 +23,8 @@ from astropt3.data.nanotron_loader import (
 from astropt3.data.nanotron_loader import (
     regroup_micro_batch as regroup,
 )
-from astropt3.tokenization import BOS_ID, modality_token_ids
+from astropt3.data.packing import ObjectSeq
+from astropt3.tokenization import BOS_ID, PAD_ID, modality_token_ids
 
 MBS = 2
 SEQ_LEN = 896
@@ -300,7 +301,7 @@ def test_packing_keeps_each_record_once_and_preserves_base_shuffle(tiny_config):
     assert len({tuple(obj.input_ids.tolist()) for obj in objects}) > 1
 
 
-def test_unequal_objects_keep_emptiest_first_placement_across_flushes(tiny_config):
+def test_unequal_objects_use_best_fit_and_retire_rows_individually(tiny_config):
     config = type(tiny_config)(**{
         **tiny_config.to_dict(),
         "modalities": [m for m in tiny_config.modalities if m["name"] in {"legacy_north_g", "spectra"}],
@@ -317,15 +318,100 @@ def test_unequal_objects_keep_emptiest_first_placement_across_flushes(tiny_confi
     objects = [stream.sequencer.build(record, epoch=7) for record in records]
     assert [len(obj) for obj in objects[:4]] == [147, 125, 147, 271]
     stream._epoch = 7
-    # Frozen factor-1 placements from the removed first-fitting/emptiest-row path.
-    expected_rows = [[[0, 3], [1, 2, 4]], [[5, 8], [6, 7, 9]]]
+    # Best-fit across open rows (FIFO retirement on overflow) packs [3,4,7] to 521/542
+    # instead of flushing both rows together when object 3 arrives.
+    expected_full = [[[0, 1, 2], [3, 4, 7]]]
     batches = list(stream._pack_records(iter(records)))
-    assert len(batches) == len(expected_rows)
-    for batch, rows in zip(batches, expected_rows, strict=True):
+    assert len(batches) == len(expected_full)
+    for batch, rows in zip(batches, expected_full, strict=True):
         packed = stream.collator.collate_rows([[objects[i] for i in row] for row in rows])
         expected = nanotron_loader.flatten_packed_batch(packed, config, 542)
         for key in batch:
             assert torch.equal(batch[key], expected[key])
+
+    # flush_tail drains every remaining open row in FIFO order without losing records.
+    expected_all = [*expected_full, [[5, 6], [8, 9]], [[10], []]]
+    flushed = list(stream._pack_records(iter(records), flush_tail=True))
+    assert len(flushed) == len(expected_all)
+    for batch, rows in zip(flushed, expected_all, strict=True):
+        packed = stream.collator.collate_rows([[objects[i] for i in row] for row in rows])
+        expected = nanotron_loader.flatten_packed_batch(packed, config, 542)
+        for key in batch:
+            assert torch.equal(batch[key], expected[key])
+
+
+def test_best_fit_exact_fit_retires_without_evicting_open_rows(tiny_config):
+    config = type(tiny_config)(**{
+        **tiny_config.to_dict(),
+        "modalities": [m for m in tiny_config.modalities if m["name"] in {"legacy_north_g", "spectra"}],
+    })
+    full = make_record(1, image_only_fraction=0.0)
+    # Row 0 holds [0, 1] (294 tok); objects 2 and 3 (271 tok each) open row 1 and exact-fill
+    # it to 542, retiring row 1 immediately while row 0 stays open to absorb object 4 (147 tok).
+    kinds = ["image", "image", "both", "both", "image"]
+    records = [
+        {"object_id": str(i), **{key: full[key] for key in ("image", "spectrum")
+                                if kind == "both" or key == kind}}
+        for i, kind in enumerate(kinds)
+    ]
+    stream = PackedMicroBatches(config, 2, 542, catalog_stream=TINY_CATALOG_STREAM)
+    objects = [stream.sequencer.build(record, epoch=0) for record in records]
+    flushed = list(stream._pack_records(iter(records), flush_tail=True))
+    assert len(flushed) == 1
+    packed = stream.collator.collate_rows([[objects[2], objects[3]], [objects[0], objects[1], objects[4]]])
+    expected = nanotron_loader.flatten_packed_batch(packed, config, 542)
+    for key in flushed[0]:
+        assert torch.equal(flushed[0][key], expected[key])
+
+
+def test_best_fit_packing_utilization_and_anchor_accounting(tiny_config, monkeypatch, tmp_path):
+    import random
+
+    monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
+    rng = random.Random(115)
+    # Realistic AstroPT3 multi-survey whole-object lengths (450..1800 tok at seq_len=4096, mbs=32).
+    palette = [450, 595, 595, 595, 595, 725, 725, 1180, 1360, 1750]
+    records = [
+        {
+            "object_id": f"obj-{i}",
+            "length": rng.choice(palette) + rng.randint(-10, 10),
+            "anchor_path": "north" if i % 5 == 0 else "south",
+        }
+        for i in range(2500)
+    ]
+    stream = PackedMicroBatches(tiny_config, 32, 4096, catalog_stream=TINY_CATALOG_STREAM)
+
+    def fake_build(record, *, epoch=0):
+        ids = torch.full((record["length"],), 2, dtype=torch.long)
+        ids[0] = BOS_ID
+        return ObjectSeq(input_ids=ids, masks={}, values={}, positions={}, object_id=record["object_id"])
+
+    monkeypatch.setattr(stream.sequencer, "build", fake_build)
+    batches = list(stream._pack_records(iter(records), flush_tail=True))
+    full_batches = batches[:-1]
+    assert len(full_batches) >= 15
+
+    utils = [int((b["input_ids"] != PAD_ID).sum()) / (32 * 4096) for b in full_batches]
+    assert sum(utils) / len(utils) >= 0.93
+    assert sorted(utils)[len(utils) // 10] >= 0.90
+
+    # Every input record appears once with exact per-batch anchor telemetry and intact object boundaries.
+    totals = {"north": [0, 0], "south": [0, 0]}
+    for batch in batches:
+        ids, pos = batch["input_ids"], batch["position_ids"]
+        nonpad = int((ids != PAD_ID).sum())
+        n_objects = int((ids == BOS_ID).sum())
+        assert ((ids == BOS_ID) == ((pos == 0) & (ids != PAD_ID))).all()
+        anchors = batch[telemetry.ANCHOR_METADATA]
+        assert sum(c["objects"] for c in anchors.values()) == n_objects
+        assert sum(c["tokens_nonpad"] for c in anchors.values()) == nonpad
+        for name, counts in anchors.items():
+            totals[name][0] += counts["objects"]
+            totals[name][1] += counts["tokens_nonpad"]
+
+    for name in ("north", "south"):
+        expected_objs = [r for r in records if r["anchor_path"] == name]
+        assert totals[name] == [len(expected_objs), sum(r["length"] for r in expected_objs)]
 
 
 def test_catalog_stream_argument_is_required(tiny_config):

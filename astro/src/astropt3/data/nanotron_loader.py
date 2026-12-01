@@ -274,44 +274,89 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
             del batches
 
     def _pack_records(self, records, *, flush_tail=False):
-        rows: list[list] = [[] for _ in range(self.micro_batch_size)]
-        used = [0] * self.micro_batch_size
+        # Online best-fit across an open pool of `micro_batch_size` rows (#115).
+        # Rows retire individually (exact-fit or FIFO on overflow) instead of
+        # flushing all `micro_batch_size` rows together when one large object arrives.
+        open_rows: list[tuple[list, int, dict[str, dict[str, int]]]] = []
+        ready_rows: list[tuple[list, int, dict[str, dict[str, int]]]] = []
         track_anchors = telemetry_dir() is not None
-        by_anchor: dict[str, dict[str, int]] = {}
+        expected_shape = (self.micro_batch_size, self.seq_len)
 
-        def flatten(batch):
+        def record_anchor(row_anchors, anchor, length):
+            if anchor is None:
+                return
+            counts = row_anchors.setdefault(anchor, {"objects": 0, "tokens_nonpad": 0})
+            counts["objects"] += 1
+            counts["tokens_nonpad"] += length
+
+        def emit(chunk):
+            rows = [objs for objs, _, _ in chunk]
+            if len(rows) < self.micro_batch_size:
+                rows.extend([] for _ in range(self.micro_batch_size - len(rows)))
+            batch = self.collator.collate_rows(rows)
+            if batch["input_ids"].shape != expected_shape:
+                raise AssertionError(
+                    f"packing mismatch: {batch['input_ids'].shape} != {expected_shape}"
+                )
             flat = flatten_packed_batch(batch, self.config, self.seq_len)
-            if by_anchor:
-                flat[ANCHOR_METADATA] = by_anchor
+            if track_anchors:
+                by_anchor: dict[str, dict[str, int]] = {}
+                for _, _, row_anchors in chunk:
+                    for anchor, counts in row_anchors.items():
+                        merged = by_anchor.setdefault(
+                            anchor, {"objects": 0, "tokens_nonpad": 0}
+                        )
+                        merged["objects"] += counts["objects"]
+                        merged["tokens_nonpad"] += counts["tokens_nonpad"]
+                if by_anchor:
+                    flat[ANCHOR_METADATA] = by_anchor
             return flat
 
         for record in records:
             obj = self.sequencer.build(record, epoch=self._epoch)
-            if len(obj) > self.seq_len:
+            length = len(obj)
+            if length > self.seq_len:
                 raise ValueError(
-                    f"object of length {len(obj)} exceeds seq_len {self.seq_len}"
+                    f"object of length {length} exceeds seq_len {self.seq_len}"
                 )
-            row_index = min(range(len(used)), key=lambda row: (used[row], row))
-            if used[row_index] + len(obj) > self.seq_len:
-                batch = self.collator.collate_rows(rows)
-                expected_shape = (self.micro_batch_size, self.seq_len)
-                if batch["input_ids"].shape != expected_shape:
-                    raise AssertionError(
-                        f"packing mismatch: {batch['input_ids'].shape} != {expected_shape}"
-                    )
-                yield flatten(batch)
-                by_anchor = {}
-                rows = [[] for _ in range(self.micro_batch_size)]
-                used = [0] * self.micro_batch_size
-                row_index = 0
-            rows[row_index].append(obj)
-            used[row_index] += len(obj)
-            if track_anchors and (anchor := record.get("anchor_path")) is not None:
-                counts = by_anchor.setdefault(anchor, {"objects": 0, "tokens_nonpad": 0})
-                counts["objects"] += 1
-                counts["tokens_nonpad"] += len(obj)
-        if flush_tail and any(used):
-            yield flatten(self.collator.collate_rows(rows))
+            anchor = record.get("anchor_path") if track_anchors else None
+            if length == self.seq_len:
+                row_anchors: dict[str, dict[str, int]] = {}
+                record_anchor(row_anchors, anchor, length)
+                ready_rows.append(([obj], length, row_anchors))
+            else:
+                best_index = None
+                best_used = -1
+                for index, (_, used, _) in enumerate(open_rows):
+                    if used + length <= self.seq_len and used > best_used:
+                        best_used = used
+                        best_index = index
+                if best_index is not None:
+                    row_objs, used, row_anchors = open_rows[best_index]
+                    row_objs.append(obj)
+                    record_anchor(row_anchors, anchor, length)
+                    new_used = used + length
+                    if new_used == self.seq_len:
+                        ready_rows.append((row_objs, new_used, row_anchors))
+                        open_rows.pop(best_index)
+                    else:
+                        open_rows[best_index] = (row_objs, new_used, row_anchors)
+                else:
+                    if len(open_rows) == self.micro_batch_size:
+                        ready_rows.append(open_rows.pop(0))
+                    row_anchors = {}
+                    record_anchor(row_anchors, anchor, length)
+                    open_rows.append(([obj], length, row_anchors))
+            while len(ready_rows) >= self.micro_batch_size:
+                yield emit(ready_rows[: self.micro_batch_size])
+                del ready_rows[: self.micro_batch_size]
+
+        if flush_tail:
+            ready_rows.extend(open_rows)
+            open_rows.clear()
+            while ready_rows:
+                yield emit(ready_rows[: self.micro_batch_size])
+                del ready_rows[: self.micro_batch_size]
 
 
 def build_astropt3_dataloader(
