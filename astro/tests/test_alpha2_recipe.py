@@ -16,8 +16,8 @@ MODEL_DIR = ASTRO_DIR / "configs/model"
 @pytest.mark.parametrize(
     ("name", "hidden", "layers", "heads", "kv_heads", "inter"),
     [
-        ("astropt3-10m", 256, 7, 2, 1, 1536),
-        ("astropt3-160m", 768, 13, 6, 2, 4608),
+        ("astropt3-10m", 256, 6, 2, 1, 2048),
+        ("astropt3-160m", 768, 10, 6, 2, 6144),
     ],
 )
 def test_alpha2_geometry_invariants(name, hidden, layers, heads, kv_heads, inter):
@@ -31,7 +31,7 @@ def test_alpha2_geometry_invariants(name, hidden, layers, heads, kv_heads, inter
         model["intermediate_size"],
     ) == (hidden, layers, heads, kv_heads, inter)
     assert hidden // heads == 128
-    assert inter == 6 * hidden
+    assert inter == 8 * hidden
 
     model_yaml = MODEL_DIR / f"{name}.yaml"
     if model_yaml.exists():
@@ -118,8 +118,8 @@ def nt():
 @pytest.mark.parametrize(
     ("hidden", "layers", "heads", "kv_heads", "inter"),
     [
-        (256, 4, 2, 1, 1536),
-        (768, 2, 6, 2, 4608),
+        (256, 4, 2, 1, 2048),
+        (768, 2, 6, 2, 6144),
     ],
 )
 def test_alpha2_head_dim_128_hf_nanotron_parity(nt, hidden, layers, heads, kv_heads, inter):

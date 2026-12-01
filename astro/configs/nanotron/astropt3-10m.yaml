@@ -1,5 +1,5 @@
-# ~10M single-GPU smoke twin of astropt3-70m.yaml: hidden 256 (head dim 64, GQA 4:1 as 70M),
-# Pythia-14M LR (= 70M LR); flow width follows the rule. Single GPU.
+# ~10M ablation sibling (#113): hidden 256 (head_dim 128, GQA 2:1, 8x FFN),
+# WSD 80/20 linear-to-zero; flow width follows the rule. Single GPU default.
 general:
   project: astropt3
   run: astropt3-10m
@@ -465,10 +465,10 @@ model:
         max_positions: 1
     spiral: true
     hidden_size: 256
-    num_hidden_layers: 7
+    num_hidden_layers: 6
     num_attention_heads: 2
     num_key_value_heads: 1
-    intermediate_size: 1536
+    intermediate_size: 2048
     max_position_embeddings: 4096
     rope_theta: 100000.0
     no_rope_layer: 4
