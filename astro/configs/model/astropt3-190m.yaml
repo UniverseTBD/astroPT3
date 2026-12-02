@@ -1,8 +1,8 @@
-# AstroPT3 160m — Olmicro-inspired geometry (#113): head_dim=128, 8x FFN, monotone depth
-name: astropt3-160m
-nominal_params: 160000000
+# AstroPT3 190m — alpha-2 ladder (#113): head_dim=128, 8x FFN, NoPE/4 cycles
+name: astropt3-190m
+nominal_params: 190000000
 hidden_size: 768
-num_hidden_layers: 10
+num_hidden_layers: 12
 num_attention_heads: 6
 num_key_value_heads: 2
 intermediate_size: 6144

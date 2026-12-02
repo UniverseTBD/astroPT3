@@ -1,4 +1,4 @@
-# AstroPT3 1B multimodal pretraining (Pythia-mirrored size; recipe: 64 GPUs,
+# AstroPT3 1B multimodal pretraining (alpha-2 ladder #113; recipe: 64 GPUs,
 # TP=1, DP=64, ZeRO-1 — see astro/EXPERIMENTS.md Part I parallelism table).
 #
 #   sbatch --nodes=8 astro/scripts/launch_slurm.sbatch \
@@ -33,7 +33,7 @@ model:
     is_astropt3_config: true
     # JetFormer flow; width = min(hidden_size // 4, 512) (docs/jetformer-flow.md)
     jetformer_flow_steps: 8
-    jetformer_flow_hidden: 512
+    jetformer_flow_hidden: 384
     jetformer_flow_depth: 4
     jetformer_flow_heads: 8
     modalities:
@@ -475,11 +475,11 @@ model:
         pos_type: index
         max_positions: 1
     spiral: true # center-outward image patch order (ADR 0004)
-    hidden_size: 2048
-    num_hidden_layers: 22
-    num_attention_heads: 16
+    hidden_size: 1536
+    num_hidden_layers: 16
+    num_attention_heads: 12
     num_key_value_heads: 4
-    intermediate_size: 5632
+    intermediate_size: 12288
     max_position_embeddings: 4096
     rope_theta: 100000.0
     no_rope_layer: 4
@@ -666,13 +666,14 @@ optimizer:
   accumulate_grad_in_fp32: true
   clip_grad: 1.0
   learning_rate_scheduler:
-    learning_rate: 0.0003 # Pythia 1B peak LR
-    lr_warmup_steps: 2000 # min(2000, 1% of train_steps)
+    learning_rate: 0.0003 # alpha-2 (#113): WSD 80/20 linear-to-zero
+    lr_warmup_steps: 2000
     lr_warmup_style: linear
-    lr_decay_style: cosine # cosine to 0.1x peak
-    lr_decay_steps: null # defaults to train_steps - warmup
-    lr_decay_starting_step: null
-    min_decay_lr: 0.00003
+    lr_decay_style: linear
+    # explicit: nanotron helpers.py subtracts both warmup and decay_starting_step when null
+    lr_decay_steps: 2000
+    lr_decay_starting_step: 8000
+    min_decay_lr: 0.0
   optimizer_factory:
     adam_beta1: 0.9
     adam_beta2: 0.95

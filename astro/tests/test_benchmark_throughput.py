@@ -16,7 +16,7 @@ import benchmark_throughput as bench  # pyright: ignore[reportMissingImports]
 @pytest.fixture
 def baseline(monkeypatch):
     monkeypatch.delenv("NANOTRON_BENCHMARK", raising=False)
-    return yaml.safe_load((bench.REPO / "astro/configs/nanotron/astropt3-70m.yaml").read_text())
+    return yaml.safe_load((bench.REPO / "astro/configs/nanotron/astropt3-85m.yaml").read_text())
 
 
 def test_overrides_preserve_workload_schedules_and_explicit_initialization(baseline, tmp_path):

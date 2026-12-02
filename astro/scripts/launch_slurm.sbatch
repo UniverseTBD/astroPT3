@@ -3,8 +3,8 @@
 #
 # Usage, from the REPO ROOT (paths in the configs are cwd-relative):
 #
-#   sbatch --nodes=4  astro/scripts/launch_slurm.sbatch astro/configs/nanotron/astropt3-70m.yaml
-#   sbatch --nodes=4  astro/scripts/launch_slurm.sbatch astro/configs/nanotron/astropt3-160m.yaml
+#   sbatch --nodes=4  astro/scripts/launch_slurm.sbatch astro/configs/nanotron/astropt3-85m.yaml
+#   sbatch --nodes=4  astro/scripts/launch_slurm.sbatch astro/configs/nanotron/astropt3-190m.yaml
 #   sbatch --nodes=8  astro/scripts/launch_slurm.sbatch astro/configs/nanotron/astropt3-1b.yaml
 #
 # Node counts per size (recipe table in EXPERIMENTS.md Part I / docs/training.md, 8 GPUs/node):

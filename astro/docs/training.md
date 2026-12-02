@@ -57,13 +57,13 @@ errors fail immediately.
 
 ## 3. Configs
 
-Full nanotron run configs live in `astro/configs/nanotron/`: the Pythia ladder
-`astropt3-{70m,160m,410m,1b,1p4b,2p8b,6p9b,12b}.yaml` plus single-GPU smoke
-recipes `astropt3-{1m,10m}.yaml`. Every rung trains the same 57 modalities from
+Full nanotron run configs live in `astro/configs/nanotron/`: the `alpha-2`
+ladder `astropt3-{15m,85m,190m,450m,1b,2p7b,7b,12b}.yaml` plus the single-GPU
+smoke recipe `astropt3-1m.yaml`. Every rung trains the same 57 modalities from
 the same dual-anchor stream: 12 calibrated image bands, one display RGB
 product (`galaxies`), two spectra and 42 scalars. Rungs differ in model size, cluster
 topology, batch and LR. The convenience launcher's default is
-**`astropt3-70m.yaml`**, run at DP=1 with at most 4 loader workers (TP=1 rungs
+**`astropt3-85m.yaml`**, run at DP=1 with at most 4 loader workers (TP=1 rungs
 only). Every ladder rung echoes each draw 4 times.
 Model, catalog list, join policy, worker count and schedule are explicit YAML,
 not injected by the script (see §9).
@@ -298,7 +298,7 @@ checks without changing the configured learning-rate schedule.
 
 ### Catalogs and modalities
 
-Copy the [default YAML](../configs/nanotron/astropt3-70m.yaml).
+Copy the [default YAML](../configs/nanotron/astropt3-85m.yaml).
 `model.model_config.modalities` and
 the `catalog_stream` source lists (`anchors` and their shared `catalogs`) are independent;
 modality `record_keys` match catalog outputs. A catalog supplies `record_key`

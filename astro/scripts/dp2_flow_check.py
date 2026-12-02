@@ -30,7 +30,7 @@ STEPS = 3
 
 def main():
     config = yaml.safe_load((ASTRO_DIR / "tests/fixtures/astropt3-test-tiny.yaml").read_text())
-    recipe = yaml.safe_load((ASTRO_DIR / "configs/nanotron/astropt3-70m.yaml").read_text())
+    recipe = yaml.safe_load((ASTRO_DIR / "configs/nanotron/astropt3-85m.yaml").read_text())
     recipe_model = recipe["model"]["model_config"]
     config["model"]["model_config"].update(modalities=recipe_model["modalities"], vocab_size=recipe_model["vocab_size"])
     config["data_stages"] = recipe["data_stages"]  # parsed only: streams are never opened

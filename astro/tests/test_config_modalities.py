@@ -32,7 +32,7 @@ def test_invalid_fixed_band_config_is_rejected(backend, overrides, message):
 
 
 def test_catalog_cannot_feed_south_flux_to_north_marker():
-    recipe = yaml.safe_load((ASTRO_DIR / "configs/nanotron/astropt3-70m.yaml").read_text())
+    recipe = yaml.safe_load((ASTRO_DIR / "configs/nanotron/astropt3-85m.yaml").read_text())
     spec = recipe["data_stages"][0]["data"]["dataset"]["catalog_stream"]
     modality = {**DEFAULT_MODALITIES[0], "record_keys": ["legacy_south_image"]}
     with pytest.raises(ValueError, match="legacy_north_g.*source disagrees with its image decoder"):
@@ -113,8 +113,8 @@ def test_yaml_uses_current_modalities(path):
         CatalogStream(stream, config)
 
 
-def test_70m_recipe_combines_pre_flow_and_constant_latent_noise():
-    config = yaml.safe_load((ASTRO_DIR / "configs/nanotron/astropt3-70m.yaml").read_text())["model"]["model_config"]
+def test_85m_recipe_combines_pre_flow_and_constant_latent_noise():
+    config = yaml.safe_load((ASTRO_DIR / "configs/nanotron/astropt3-85m.yaml").read_text())["model"]["model_config"]
     assert config["jetformer_noise_min"] == config["jetformer_noise_max"] == 0.1
     assert {m["name"]: m["pre_flow_noise_max"] for m in config["modalities"] if "pre_flow_noise_max" in m} == {
         "legacy_north_g": 0.21, "legacy_north_r": 0.37, "legacy_north_z": 1.08,

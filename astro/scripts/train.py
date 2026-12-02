@@ -28,7 +28,7 @@ from astropt3.data.catalog_stream import CatalogStream
 from astropt3.data.echo import validate_echo_factor
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG = REPO / "astro/configs/nanotron/astropt3-70m.yaml"
+DEFAULT_CONFIG = REPO / "astro/configs/nanotron/astropt3-85m.yaml"
 
 
 def validate_resume(resume_from: Path, model_config: dict) -> int:

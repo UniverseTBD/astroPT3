@@ -29,14 +29,14 @@ is added to normalized patch values before the flow. Its standard deviation
 cosine-decays from `pre_flow_noise_max` to zero at the final training step.
 The same flow pass supplies the latents and logdet for the likelihood.
 
-The [70M Nanotron recipe](../configs/nanotron/astropt3-70m.yaml) also adds
+The [85M Nanotron recipe](../configs/nanotron/astropt3-85m.yaml) also adds
 Gaussian noise with constant σ = 0.1 to the patch latents fed into the
 causal decoder. This second draw does not alter the likelihood targets
 or logdet. `jetformer_noise_max` and `jetformer_noise_min` control the
-linear latent-input schedule; 70M sets them equal. Neither curriculum
+linear latent-input schedule; 85M sets them equal. Neither curriculum
 adds noise during evaluation or generation.
 
-Choose σ in the normalized units each flow sees. The 70M recipe starts
+Choose σ in the normalized units each flow sees. The 85M recipe starts
 Legacy North at `(0.21, 0.37, 1.08)` for `g, r, z`, Legacy South at
 `(0.15, 0.14, 0.45, 0.64)` for `g, r, i, z`, and HSC at
 `(0.15, 0.20, 0.32, 0.49, 0.93)` for `g, r, i, z, y`. The estimates use

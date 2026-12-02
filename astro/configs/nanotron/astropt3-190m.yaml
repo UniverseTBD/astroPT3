@@ -1,18 +1,17 @@
-# AstroPT3 70M multimodal pretraining (Pythia-mirrored size; recipe: 32 GPUs,
-# TP=1, DP=32, ZeRO-1, no recompute — see astro/EXPERIMENTS.md Part I
-# parallelism table).
+# AstroPT3 190M multimodal pretraining (alpha-2 ladder #113; recipe: 32 GPUs,
+# TP=1, DP=32, ZeRO-1 — see astro/EXPERIMENTS.md Part I parallelism table).
 #
 #   sbatch --nodes=4 astro/scripts/launch_slurm.sbatch \
-#       astro/configs/nanotron/astropt3-70m.yaml
+#       astro/configs/nanotron/astropt3-190m.yaml
 #
-# GBS = dp(32) x mbs(16) x seq(4096) = 2.10M tokens/step.
+# GBS = dp(32) x mbs(16) x acc(1) x seq(4096) = 2.10M tokens/step.
 # Dry-run 100 steps at the target topology first (see the sbatch header).
 # For a smaller box, scale `parallelism.dp` down and
 # `batch_accumulation_per_replica` up to keep GBS.
 # TP=1 sizes also run on one GPU: astro/scripts/run_train.bash sets DP=1.
 general:
   project: astropt3
-  run: astropt3-70m
+  run: astropt3-190m
   seed: 42
   step: null
   consumed_train_samples: null
@@ -34,21 +33,19 @@ model:
     is_astropt3_config: true
     # JetFormer flow; width = min(hidden_size // 4, 512) (docs/jetformer-flow.md)
     jetformer_flow_steps: 8
-    jetformer_flow_hidden: 128
+    jetformer_flow_hidden: 192
     jetformer_flow_depth: 4
     jetformer_flow_heads: 8
-    jetformer_noise_max: 0.1 # constant noise on decoder inputs, separate from pre-flow noise
-    jetformer_noise_min: 0.1
     modalities:
       - {name: legacy_north_g, family: image, source: legacy_north,
          record_keys: [image], band: des-g, token_ids: [160, 161, 162],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 0.21}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: legacy_north_r, family: image, source: legacy_north,
          record_keys: [image], band: des-r, token_ids: [163, 164, 165],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 0.37}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: legacy_north_z, family: image, source: legacy_north,
          record_keys: [image], band: des-z, token_ids: [166, 167, 168],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 1.08}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - name: spectra
         family: spectrum
         source: desi
@@ -59,7 +56,6 @@ model:
         pos_type: continuous
         pos_input_size: 1
         max_positions: 256
-        pre_flow_noise_max: 0.1
       - name: sdss_spectra
         family: spectrum
         source: sdss
@@ -70,22 +66,21 @@ model:
         pos_type: continuous
         pos_input_size: 1
         max_positions: 256
-        pre_flow_noise_max: 0.1
       - {name: hsc_g, family: image, source: hsc,
          record_keys: [hsc_image], band: hsc-g, token_ids: [181, 182, 183],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 0.15}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: hsc_r, family: image, source: hsc,
          record_keys: [hsc_image], band: hsc-r, token_ids: [184, 185, 186],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 0.20}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: hsc_i, family: image, source: hsc,
          record_keys: [hsc_image], band: hsc-i, token_ids: [187, 188, 189],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 0.32}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: hsc_z, family: image, source: hsc,
          record_keys: [hsc_image], band: hsc-z, token_ids: [190, 191, 192],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 0.49}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: hsc_y, family: image, source: hsc,
          record_keys: [hsc_image], band: hsc-y, token_ids: [193, 194, 195],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 0.93}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: galaxies, family: image, source: galaxies_with_hats,
          record_keys: [galaxy_image], image_format: rgb, token_ids: [23, 24, 25],
          input_size: 48, patch_size: 4, max_positions: 576, image_crop: 0, image_resize: 96, pre_flow_noise_max: 0.20}
@@ -451,16 +446,16 @@ model:
         max_positions: 1
       - {name: legacy_south_g, family: image, source: legacy_south,
          record_keys: [legacy_south_image], band: des-g, token_ids: [169, 170, 171],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 0.15}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: legacy_south_r, family: image, source: legacy_south,
          record_keys: [legacy_south_image], band: des-r, token_ids: [172, 173, 174],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 0.14}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: legacy_south_i, family: image, source: legacy_south,
          record_keys: [legacy_south_image], band: des-i, token_ids: [175, 176, 177],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 0.45}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: legacy_south_z, family: image, source: legacy_south,
          record_keys: [legacy_south_image], band: des-z, token_ids: [178, 179, 180],
-         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96, pre_flow_noise_max: 0.64}
+         input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - name: legacy_south_ebv
         family: scalar
         source: legacy_south
@@ -480,11 +475,11 @@ model:
         pos_type: index
         max_positions: 1
     spiral: true # center-outward image patch order (ADR 0004)
-    hidden_size: 512
-    num_hidden_layers: 23
-    num_attention_heads: 8
+    hidden_size: 768
+    num_hidden_layers: 12
+    num_attention_heads: 6
     num_key_value_heads: 2
-    intermediate_size: 1536
+    intermediate_size: 6144
     max_position_embeddings: 4096
     rope_theta: 100000.0
     no_rope_layer: 4
@@ -671,13 +666,14 @@ optimizer:
   accumulate_grad_in_fp32: true
   clip_grad: 1.0
   learning_rate_scheduler:
-    learning_rate: 0.0003 # 1e-3 (Pythia 70M) lost to 3e-4 on paired batches; see EXPERIMENTS.md
-    lr_warmup_steps: 2000 # min(2000, 1% of train_steps)
+    learning_rate: 0.0003 # alpha-2 (#113): WSD 80/20 linear-to-zero
+    lr_warmup_steps: 2000
     lr_warmup_style: linear
-    lr_decay_style: cosine # cosine to 0.1x peak
-    lr_decay_steps: null # defaults to train_steps - warmup
-    lr_decay_starting_step: null
-    min_decay_lr: 0.00003
+    lr_decay_style: linear
+    # explicit: nanotron helpers.py subtracts both warmup and decay_starting_step when null
+    lr_decay_steps: 2000
+    lr_decay_starting_step: 8000
+    min_decay_lr: 0.0
   optimizer_factory:
     adam_beta1: 0.9
     adam_beta2: 0.95
@@ -697,11 +693,10 @@ tokens:
   micro_batch_size: 16
   batch_accumulation_per_replica: 1
   val_check_interval: 100
-  validation_objects: 256 # pilot panel; calibrate across seeds before LR comparisons
-  limit_val_batches: 0
-  limit_test_batches: 0
+  limit_val_batches: 0 # eval never runs in the trainer (ADR 0015 defers
+  limit_test_batches: 0 # source-backed val/probe sweeps)
 checkpoints:
-  checkpoints_path: ../astroPTv3_checkpoints/astropt3-70m-dual-anchor
+  checkpoints_path: ../astroPTv3_checkpoints/astropt3-190m-dual-anchor
   checkpoint_schedule: pythia # steps 1,2,4,...,512 + every interval
   checkpoint_interval: 1000
   save_initial_state: false

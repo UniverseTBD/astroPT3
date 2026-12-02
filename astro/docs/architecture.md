@@ -12,8 +12,8 @@ This document focuses on the survey-to-model contract.
 ## What this is
 
 AstroPTv3 is a from-scratch suite of **multimodal astronomical
-foundation models** spanning 70M–12B parameters, mirroring the Pythia suite's
-sizes and checkpoint schedule so that scaling behaviour can be studied across
+foundation models** spanning 15M–12B parameters, following a Pythia-style
+checkpoint schedule so that scaling behaviour can be studied across
 the whole family. The recipe combines two lineages:
 
 - **AstroPT** (Smith et al.): autoregressive *next-token regression* over
@@ -27,7 +27,7 @@ the whole family. The recipe combines two lineages:
 The **Multimodal Universe** catalogs supply partially overlapping sources.
 Each record contributes whichever configured modalities it carries; unmatched
 right-side records remain separate objects. A join does not guarantee a complete
-survey pass. The 70M–12B family studies how modeling changes with scale, not a
+survey pass. The 15M–12B family studies how modeling changes with scale, not a
 claim that every size has already been trained.
 
 ## From a survey source to a token sequence
@@ -161,10 +161,12 @@ reference):
   per-token means. Special tokens and pads carry no loss.
 - **Init**: stock SmolLM3 `_init_weights`, normal(0, 0.02).
 
-### Size family (Pythia-mirrored nominal sizes, no vocab head)
+### Size family (`alpha-2` ladder, no vocab head)
 
-The 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B, and 12B model configs live in
-`configs/model/`. `scripts/count_params.py` calculates their **current**
+The 15M, 85M, 190M, 450M, 1B, 2.7B, 7B, and 12B model configs live in
+`configs/model/` (every rung uses `head_dim=128`, `8× d_model` SwiGLU FFN,
+and `num_hidden_layers % 4 == 0` for complete `NoPE/4` cycles; see
+`EXPERIMENTS.md` §16). `scripts/count_params.py` calculates their **current**
 parameter totals, including JetFormer modality modules, and checks the
 nominal-size tolerance. The configuration ladder is not evidence of a
 completed training or scientific scaling study at every size.
@@ -228,9 +230,9 @@ Pythia-style, adapted to a smaller corpus:
 
 - bf16, fused AdamW (β=0.9/0.95, ε=1e-8), weight decay 0.1 on ≥2D params
   (norms excluded), grad clip 1.0, fp32 gradient accumulation.
-- LR: linear warmup min(2000 steps, 1%), cosine decay to 0.1× peak.
-  Peak LR by size (Pythia values): 1e-3, 6e-4, 3e-4, 3e-4, 2e-4, 1.6e-4,
-  1.2e-4, 1.2e-4 for 70M → 12B.
+- LR: WSD 80/20 schedule — 2,000-step linear warmup, constant plateau to 80%
+  of `train_steps`, linear decay to 0.0 (explicit `lr_decay_steps`).
+  Peak LR by size: 3e-4 (15M–1B), 1.6e-4 (2.7B), 1.2e-4 (7B, 12B).
 - GBS 2M tokens (512×4096) at cluster scale; live LSDB partition sampling
   is cursorless and does not define a complete corpus epoch.
 - **Checkpointing**: `checkpoint_schedule: pythia` saves at steps

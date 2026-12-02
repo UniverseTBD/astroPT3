@@ -13,13 +13,19 @@ NANOTRON_DIR = ASTRO_DIR / "configs/nanotron"
 MODEL_DIR = ASTRO_DIR / "configs/model"
 
 
-@pytest.mark.parametrize(
-    ("name", "hidden", "layers", "heads", "kv_heads", "inter"),
-    [
-        ("astropt3-10m", 256, 6, 2, 1, 2048),
-        ("astropt3-160m", 768, 10, 6, 2, 6144),
-    ],
-)
+LADDER = [
+    ("astropt3-15m", 256, 8, 2, 1, 2048),
+    ("astropt3-85m", 512, 12, 4, 2, 4096),
+    ("astropt3-190m", 768, 12, 6, 2, 6144),
+    ("astropt3-450m", 1024, 16, 8, 4, 8192),
+    ("astropt3-1b", 1536, 16, 12, 4, 12288),
+    ("astropt3-2p7b", 2048, 24, 16, 8, 16384),
+    ("astropt3-7b", 3072, 28, 24, 8, 24576),
+    ("astropt3-12b", 4096, 28, 32, 8, 32768),
+]
+
+
+@pytest.mark.parametrize(("name", "hidden", "layers", "heads", "kv_heads", "inter"), LADDER)
 def test_alpha2_geometry_invariants(name, hidden, layers, heads, kv_heads, inter):
     raw = yaml.safe_load((NANOTRON_DIR / f"{name}.yaml").read_text())
     model = raw["model"]["model_config"]
@@ -32,19 +38,36 @@ def test_alpha2_geometry_invariants(name, hidden, layers, heads, kv_heads, inter
     ) == (hidden, layers, heads, kv_heads, inter)
     assert hidden // heads == 128
     assert inter == 8 * hidden
+    assert layers % 4 == 0
+    assert heads % raw["parallelism"]["tp"] == 0
+    assert kv_heads % raw["parallelism"]["tp"] == 0
+
+    sched = raw["optimizer"]["learning_rate_scheduler"]
+    assert sched["lr_decay_starting_step"] is not None
+    assert sched["lr_decay_style"] == "linear"
+    assert sched["min_decay_lr"] == 0.0
 
     model_yaml = MODEL_DIR / f"{name}.yaml"
-    if model_yaml.exists():
-        hf = yaml.safe_load(model_yaml.read_text())
-        for key in (
-            "hidden_size",
-            "num_hidden_layers",
-            "num_attention_heads",
-            "num_key_value_heads",
-            "intermediate_size",
-            "jetformer_flow_hidden",
-        ):
-            assert hf[key] == model[key], f"{name}: model YAML disagrees with nanotron YAML on {key}"
+    assert model_yaml.exists(), f"missing model YAML for {name}"
+    hf = yaml.safe_load(model_yaml.read_text())
+    for key in (
+        "hidden_size",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "intermediate_size",
+        "jetformer_flow_hidden",
+    ):
+        assert hf[key] == model[key], f"{name}: model YAML disagrees with nanotron YAML on {key}"
+
+
+def test_alpha2_ladder_monotone_width_and_depth():
+    widths = [row[1] for row in LADDER]
+    depths = [row[2] for row in LADDER]
+    assert widths == sorted(widths) and len(set(widths)) == len(widths)
+    assert depths == sorted(depths)
+    assert not (MODEL_DIR / "astropt3-1p4b.yaml").exists()
+    assert not (NANOTRON_DIR / "astropt3-1p4b.yaml").exists()
 
 
 @pytest.mark.parametrize("path", sorted(NANOTRON_DIR.glob("*.yaml")), ids=lambda p: p.stem)

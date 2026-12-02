@@ -184,7 +184,7 @@ def tiny_nt_config(nt, modalities=None, vocab_size=None, **overrides):
 
 def smoke_config(nt, workdir):
     """Shrink the current recipe without maintaining a second training YAML."""
-    config = _load_yaml(ASTRO_DIR / "configs/nanotron/astropt3-70m.yaml")
+    config = _load_yaml(ASTRO_DIR / "configs/nanotron/astropt3-85m.yaml")
     config["general"]["run"] = "test-tiny"
     model = config["model"]["model_config"]
     model.update(asdict(tiny_nt_config(

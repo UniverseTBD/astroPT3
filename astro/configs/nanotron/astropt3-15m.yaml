@@ -1,8 +1,8 @@
-# ~10M ablation sibling (#113): hidden 256 (head_dim 128, GQA 2:1, 8x FFN),
+# AstroPT3 15M — alpha-2 ladder (#113): hidden 256 (head_dim 128, GQA 2:1, 8x FFN),
 # WSD 80/20 linear-to-zero; flow width follows the rule. Single GPU default.
 general:
   project: astropt3
-  run: astropt3-10m
+  run: astropt3-15m
   seed: 42
   step: null
   consumed_train_samples: null
@@ -465,7 +465,7 @@ model:
         max_positions: 1
     spiral: true
     hidden_size: 256
-    num_hidden_layers: 6
+    num_hidden_layers: 8
     num_attention_heads: 2
     num_key_value_heads: 1
     intermediate_size: 2048
@@ -654,7 +654,7 @@ optimizer:
   accumulate_grad_in_fp32: true
   clip_grad: 1.0
   learning_rate_scheduler:
-    learning_rate: 0.0003 # alpha-2 (#113): matches alpha-1 10M LR; WSD 80/20 linear-to-zero
+    learning_rate: 0.0003 # alpha-2 (#113): WSD 80/20 linear-to-zero
     lr_warmup_steps: 2000
     lr_warmup_style: linear
     lr_decay_style: linear
@@ -682,7 +682,7 @@ tokens:
   limit_val_batches: 0
   limit_test_batches: 0
 checkpoints:
-  checkpoints_path: ../astroPTv3_checkpoints/astropt3-10m-dual-anchor
+  checkpoints_path: ../astroPTv3_checkpoints/astropt3-15m-dual-anchor
   resume_checkpoint_path: null
   checkpoint_schedule: pythia
   checkpoint_interval: 1000
