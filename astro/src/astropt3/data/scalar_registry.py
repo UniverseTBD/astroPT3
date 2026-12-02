@@ -179,24 +179,29 @@ def _one_hot(classes: int):
     )
 
 
-def scalar_valid(name: str, values, record: dict) -> bool:
+def quality_flag_passes(record, flag: str, limit: float) -> bool:
+    """Whether a single scalar quality-gate field is present and passes its threshold."""
+    raw = record.get(flag)
+    if raw is None:
+        return False
+    value = float(raw.detach() if isinstance(raw, torch.Tensor) else raw)
+    return value == limit if flag in _ZERO_WARNING_FLAGS else value <= limit
+
+
+def scalar_valid(name: str, values, record: dict, *, categories: int | None = None) -> bool:
     """Whether a scalar's raw values pass its range and quality predicates."""
     try:
-        numbers = [float(value) for value in values]
+        numbers = [float(v.detach() if isinstance(v, torch.Tensor) else v) for v in values]
     except (TypeError, ValueError) as error:
         raise ValueError(f"modality {name!r} has a non-numeric value") from error
     low, high = VALID_RANGES.get(name, (-math.inf, math.inf))
     if not all(math.isfinite(x) and low < x < high for x in numbers):
         return False
-    if name in CATEGORICAL and not all(x.is_integer() and 0 <= x < CATEGORICAL[name] for x in numbers):
+    if categories is None:
+        categories = CATEGORICAL.get(name, 0)
+    if categories and not all(x.is_integer() and 0 <= x < categories for x in numbers):
         return False
-    for flag, limit in QUALITY_GATES.get(name, {}).items():
-        if record.get(flag) is None:
-            return False
-        value = float(record[flag])
-        if not (value == limit if flag in _ZERO_WARNING_FLAGS else value <= limit):
-            return False
-    return True
+    return all(quality_flag_passes(record, flag, limit) for flag, limit in QUALITY_GATES.get(name, {}).items())
 
 
 def _transforms(name: str):

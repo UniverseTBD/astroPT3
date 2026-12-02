@@ -17,22 +17,12 @@ def evaluate(model, *, batches):
     if model.training:
         raise ValueError("Call model.eval() before evaluating loss")
     device = next(model.parameters()).device
-    dtype = next(model.parameters()).dtype
     total, per_key, per_key_n = 0.0, {}, {}
     per_family, per_family_n = {}, {}
     n = 0
     for kwargs in batches:
         kwargs = {
-            k: (
-                {
-                    kk: vv.to(
-                        device=device, dtype=dtype if vv.is_floating_point() else None
-                    )
-                    for kk, vv in v.items()
-                }
-                if isinstance(v, dict)
-                else v.to(device)
-            )
+            k: {kk: vv.to(device=device) for kk, vv in v.items()} if isinstance(v, dict) else v.to(device)
             for k, v in kwargs.items()
         }
         out = model(**kwargs)

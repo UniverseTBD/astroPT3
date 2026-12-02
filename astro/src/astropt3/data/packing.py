@@ -36,9 +36,8 @@ from __future__ import annotations
 import random
 import zlib
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -71,7 +70,9 @@ def has_modality(modality, record: dict) -> bool:
     values = [record.get(key) for key in modality.record_keys]
     if any(value is None for value in values):
         return False
-    return modality.family != "scalar" or scalar_valid(modality.name, values, record)
+    return modality.family != "scalar" or scalar_valid(
+        modality.name, values, record, categories=modality.categories
+    )
 
 
 def span_order(names, object_id: str, epoch: int = 0) -> list[str]:
@@ -133,9 +134,52 @@ class ObjectSeq:
     values: dict  # name -> [n_m, input_size]
     positions: dict  # name -> long [n_m] or float [n_m, pos_input_size]
     object_id: str = ""
+    image_shapes: dict[str, tuple[int, int]] = field(default_factory=dict)  # after crop/resize
 
     def __len__(self) -> int:
         return len(self.input_ids)
+
+
+def assemble_object_seq(
+    registry,
+    order: list[str],
+    parts: dict[str, tuple[torch.Tensor, torch.Tensor]],
+    *,
+    object_id: str = "",
+    image_shapes: dict[str, tuple[int, int]] | None = None,
+) -> ObjectSeq:
+    """Pack ordered ``{modality: (values, positions)}`` spans into one :class:`ObjectSeq`."""
+    ids = [BOS_ID]
+    spans = {}
+    for name in order:
+        vals, _ = parts[name]
+        token_ids = registry.get_config(name).token_ids
+        if token_ids is None:  # guarded by ModalityConfig; keeps type checkers honest
+            raise ValueError(f"modality {name!r} has no token ids")
+        begin_id, placeholder_id, end_id = token_ids
+        ids.append(begin_id)
+        spans[name] = (len(ids), len(ids) + len(vals))
+        ids.extend([placeholder_id] * len(vals))
+        ids.append(end_id)
+
+    input_ids = torch.tensor(ids, dtype=torch.long)
+    masks, values, positions = {}, {}, {}
+    for name in order:
+        vals, pos = parts[name]
+        start, stop = spans[name]
+        m = torch.zeros(len(ids), dtype=torch.bool)
+        m[start:stop] = True
+        masks[name] = m
+        values[name] = vals
+        positions[name] = pos
+    return ObjectSeq(
+        input_ids=input_ids,
+        masks=masks,
+        values=values,
+        positions=positions,
+        object_id=object_id,
+        image_shapes=dict(image_shapes) if image_shapes else {},
+    )
 
 
 class ObjectSequencer:
@@ -180,10 +224,10 @@ class ObjectSequencer:
         cube = torch.as_tensor(image["flux"])
         if cube.ndim != 3 or cube.shape[0] != len(bands):
             raise ValueError(f"image modality {name!r} has inconsistent flux shape and band labels")
-        flux = cube[selected].to(torch.float32)
+        flux = cube[selected].to(device="cpu", dtype=torch.float32)
         fill = None
         if "fill_mask" in image:
-            mask = torch.as_tensor(image["fill_mask"], dtype=torch.bool)
+            mask = torch.as_tensor(image["fill_mask"], dtype=torch.bool, device="cpu")
             if mask.shape != cube.shape:
                 raise ValueError(f"image modality {name!r} has inconsistent flux and fill_mask shapes")
             fill = mask[selected]
@@ -196,6 +240,11 @@ class ObjectSequencer:
             flux = flux[region]
             if fill is not None:
                 fill = fill[region]
+        if fill is None:
+            fill = flux == 0
+        elif mod.source == "legacy_south":
+            # Legacy South zeros denote missing pixels even with an explicit mask.
+            fill = fill | (flux == 0)
         resize = mod.image_resize  # 0 keeps the native/cropped size
         if resize:
             h, w = flux.shape[-2:]
@@ -205,24 +254,32 @@ class ObjectSequencer:
                 )
             if (h, w) != (resize, resize):
                 flux = F.interpolate(flux.unsqueeze(0), size=(resize, resize), mode="area").squeeze(0)
-                if fill is not None:
-                    # Any invalid source pixel invalidates the averaged output pixel.
-                    fill = F.interpolate(fill.float().unsqueeze(0), size=(resize, resize), mode="area").squeeze(0) > 0
+                # Any invalid source pixel invalidates the averaged output pixel.
+                fill = F.interpolate(fill.float().unsqueeze(0), size=(resize, resize), mode="area").squeeze(0) > 0
         flux = physical_normalize(flux, bands[selected], divisor=self.image_norm_divisor)
-        # Use the published pixel validity when available; do not erase measured zeros.
-        flux = noise_fill(flux, flux == 0 if fill is None else fill, seed)
+        flux = noise_fill(flux, fill, seed)
+        height, width = flux.shape[-2:]
+        if self.spiral and height != width:
+            raise ValueError(f"spiral ordering requires a square image, got {(height, width)}")
         patches = patchify_image(flux, mod.patch_size)
         if self.spiral:
             patches = spiralise(patches)
         positions = torch.arange(len(patches), dtype=torch.long)
-        return patches, positions
+        return patches, positions, (height, width)
 
     def _spectrum_tokens(self, name: str, record: dict, seed: int = 0):
         mod = self.registry.get_config(name)
         spec = record[mod.record_keys[0]]
-        flux = torch.as_tensor(spec["flux"], dtype=torch.float32)
-        lam = torch.as_tensor(spec["lambda"], dtype=torch.float32)
-        mask = torch.as_tensor(spec["mask"], dtype=torch.bool)
+        flux = torch.as_tensor(spec["flux"], dtype=torch.float32, device="cpu")
+        lam = torch.as_tensor(spec["lambda"], dtype=torch.float32, device="cpu")
+        mask = torch.as_tensor(spec["mask"], dtype=torch.bool, device="cpu")
+        if flux.ndim != 1 or lam.ndim != 1 or mask.ndim != 1 or not (flux.shape == lam.shape == mask.shape):
+            raise ValueError(
+                f"spectrum modality {name!r} requires matching 1-D flux, lambda, and mask shapes; "
+                f"got {tuple(flux.shape)}, {tuple(lam.shape)}, {tuple(mask.shape)}"
+            )
+        if not torch.isfinite(flux[~mask]).all():
+            raise ValueError(f"spectrum modality {name!r} has nonfinite flux in unmasked bins")
         # Masked and exact-zero bins carry no measurement; zero before normalization
         # so masked garbage never reaches arcsinh, then fill along the local continuum.
         invalid = mask | (flux == 0)
@@ -235,21 +292,20 @@ class ObjectSequencer:
         fill[: len(invalid)] = invalid
         flat = patches.reshape(-1)
         center = None
-        if fill.any() and (~fill).any():
-            # Linearly interpolate across interior masked bins (and hold robust end
-            # medians on leading/tail padding) so noise_fill tracks the local continuum
-            # instead of teaching a zero-flux mode.
-            idx = np.arange(flat.numel())
-            valid_idx = idx[(~fill).numpy()]
-            valid_vals = flat.numpy()[valid_idx]
-            interp = np.interp(
-                idx,
-                valid_idx,
-                valid_vals,
-                left=float(np.median(valid_vals[:16])),
-                right=float(np.median(valid_vals[-16:])),
-            ).astype(np.float32)
-            center = torch.from_numpy(interp).unsqueeze(0)
+        valid = (~fill).nonzero(as_tuple=True)[0]
+        if 0 < len(valid) < len(flat):
+            center = torch.zeros_like(flat)
+            first, last = int(valid[0]), int(valid[-1])
+            # Unlike Tensor.median(), quantile averages the middle pair for even windows.
+            if first:
+                center[:first] = flat[valid[:16]].quantile(0.5)
+            if last + 1 < len(flat):
+                center[last + 1:] = flat[valid[-16:]].quantile(0.5)
+            gaps = fill[first:last].nonzero(as_tuple=True)[0] + first
+            if len(gaps):
+                right = torch.searchsorted(valid, gaps)
+                lo, hi = valid[right - 1], valid[right]
+                center[gaps] = torch.lerp(flat[lo], flat[hi], (gaps - lo) / (hi - lo))
         patches = noise_fill(flat.unsqueeze(0), fill.unsqueeze(0), seed, center=center).view_as(patches)
         positions = normalize_wavelength(lam_mean).unsqueeze(-1)
         return patches, positions
@@ -264,7 +320,14 @@ class ObjectSequencer:
         mod = self.registry.get_config(name)
         if not has_modality(mod, record):
             return None
-        return [float(record[key]) for key in mod.record_keys]
+        raw = [record[key] for key in mod.record_keys]
+        scalars = [v if isinstance(v, torch.Tensor) else float(v) for v in raw]
+        if any(isinstance(v, torch.Tensor) for v in scalars):
+            # Stack scalar tensors rather than copying their values out of the graph.
+            return torch.stack([
+                torch.as_tensor(v, dtype=torch.float32, device="cpu").reshape(()) for v in scalars
+            ])
+        return torch.tensor(scalars, dtype=torch.float32)
 
     def _scalar_tokens(self, name: str, record: dict):
         value = self._scalar_value(name, record)
@@ -273,7 +336,11 @@ class ObjectSequencer:
         # one token of input_size values; per-patch standardization never
         # applies (the mean/std of a single value are degenerate) — the
         # scalar_registry transform is the whole normalization
-        values = scalar_normalize(name, torch.tensor([value], dtype=torch.float32))
+        categories = self.registry.get_config(name).categories
+        values = (
+            F.one_hot(value.long(), categories).to(value.dtype)
+            if categories else scalar_normalize(name, value.unsqueeze(0))
+        )
         return values, torch.zeros(1, dtype=torch.long)
 
     def build(
@@ -293,6 +360,7 @@ class ObjectSequencer:
         ``include_scalars=False`` omits every scalar span (the linear probe
         must pool over sequences that cannot contain the target, ADR 0008)."""
         parts = {}
+        image_shapes = {}
         for name in self.registry.names():
             if only_modalities is not None and name not in only_modalities:
                 continue
@@ -308,7 +376,8 @@ class ObjectSequencer:
             # fill-noise seed: per (object, modality, epoch), like the span order
             seed = zlib.crc32(f"{record.get('object_id', '')}/{name}".encode()) ^ epoch
             if mod.family == "image":
-                parts[name] = self._image_tokens(name, record, seed)
+                values, positions, image_shapes[name] = self._image_tokens(name, record, seed)
+                parts[name] = (values, positions)
             elif mod.family == "spectrum":
                 parts[name] = self._spectrum_tokens(name, record, seed)
         if not parts:
@@ -329,36 +398,12 @@ class ObjectSequencer:
             # superseded ADR 0005 parity rule's 50/50 flip in distribution
             order = span_order(parts, record.get("object_id", ""), epoch)
 
-        ids = [BOS_ID]
-        spans = {}
-        for name in order:
-            values, _ = parts[name]
-            token_ids = self.registry.get_config(name).token_ids
-            if (
-                token_ids is None
-            ):  # guarded by ModalityConfig; keeps type checkers honest
-                raise ValueError(f"modality {name!r} has no token ids")
-            begin_id, placeholder_id, end_id = token_ids
-            ids.append(begin_id)
-            spans[name] = (len(ids), len(ids) + len(values))
-            ids.extend([placeholder_id] * len(values))
-            ids.append(end_id)
-
-        input_ids = torch.tensor(ids, dtype=torch.long)
-        masks, values, positions = {}, {}, {}
-        for name, (vals, pos) in parts.items():
-            start, stop = spans[name]
-            m = torch.zeros(len(ids), dtype=torch.bool)
-            m[start:stop] = True
-            masks[name] = m
-            values[name] = vals
-            positions[name] = pos
-        return ObjectSeq(
-            input_ids=input_ids,
-            masks=masks,
-            values=values,
-            positions=positions,
+        return assemble_object_seq(
+            self.registry,
+            order,
+            parts,
             object_id=str(record.get("object_id", "")),
+            image_shapes=image_shapes,
         )
 
 

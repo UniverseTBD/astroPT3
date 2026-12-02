@@ -50,7 +50,7 @@ DESI_LAMBDA_GRID = DESI_LAMBDA_MIN + DESI_LAMBDA_STEP * torch.arange(
 
 def _check_desi_grid(lam: torch.Tensor) -> None:
     if lam.shape[-1] != DESI_LAMBDA_BINS or not torch.allclose(
-        lam.double(), DESI_LAMBDA_GRID, atol=0.01
+        lam.double(), DESI_LAMBDA_GRID.to(lam.device), atol=0.01
     ):
         raise NotImplementedError(
             "physical spectra normalization only supports the DESI coadd grid "

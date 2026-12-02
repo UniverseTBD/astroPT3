@@ -318,6 +318,36 @@ def test_render_sampled_tokens_inverts_rgb_rescale_and_size(tmp_path, monkeypatc
     np.testing.assert_allclose(captured["truth"], expected, atol=1e-6)
     assert pngs["galaxies"].stat().st_size > 0
 
+    # Non-spiral rectangular cutouts keep their recorded (H, W) shape instead of assuming square
+    rect_mod = {
+        "name": "legacy_north_g",
+        "family": "image",
+        "source": "legacy_north",
+        "record_keys": ["image"],
+        "band": "des-g",
+        "input_size": 64,
+        "patch_size": 8,
+        "max_positions": 16,
+        "image_crop": 0,
+    }
+    rect_cfg = AstroPT3Config(modalities=[rect_mod], spiral=False)
+    rect_flux = torch.linspace(0.01, 0.2, 8 * 32, dtype=torch.float32).reshape(1, 8, 32)
+    rect_rec = {"object_id": "g-rect", "image": {"band": ["des-g"], "flux": rect_flux}}
+    rect_tpl = ObjectSequencer(rect_cfg).build(rect_rec)
+    captured.clear()
+    render_sampled_tokens(
+        SimpleNamespace(config=rect_cfg),
+        rect_rec,
+        rect_tpl,
+        {"legacy_north_g": rect_tpl.values["legacy_north_g"].unsqueeze(0)},
+        out_dir=tmp_path,
+        tag="rect",
+        show_truth=True,
+    )
+    assert captured["values"].shape == (1, 1, 8, 32)
+    assert captured["truth"].shape == (1, 8, 32)
+    np.testing.assert_allclose(captured["values"][0], rect_flux.numpy(), atol=1e-5)
+
 
 def test_save_spectra_png_guards_shared_ylim_against_single_bin_outliers(tmp_path, monkeypatch):
     import matplotlib.pyplot as plt

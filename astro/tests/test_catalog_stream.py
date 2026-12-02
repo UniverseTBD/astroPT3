@@ -23,6 +23,7 @@ from astropt3.data import catalog_stream as streaming
 from astropt3.data import nanotron_loader as loader
 from astropt3.data.band_registry import RGB_SCALE
 from astropt3.data.packing import ObjectSequencer
+from astropt3.infer import load_records
 from astropt3.tokenization import antispiralise, patchify_image
 
 NORTH_BANDS = {f"legacy_north_{band}" for band in "grz"}
@@ -423,6 +424,9 @@ def test_renamed_sdss_modality_and_padding(recipe, offline):
         np.testing.assert_array_equal(decoded["observed_spectrum"][key], values)
     assert decoded["observed_spectrum"]["flux"].dtype == np.float32
     assert decoded["observed_spectrum"]["mask"].dtype == bool
+    local, = load_records({"observed_spectrum": row["spectrum"]}, config=config)
+    for key, values in decoded["observed_spectrum"].items():
+        np.testing.assert_array_equal(local["observed_spectrum"][key], values)
     frame = nested_frame([row], ("spectrum",))
     offline.frames = lambda: [frame]
     with closing(iter(dataset)) as batches:
@@ -746,6 +750,13 @@ def test_galaxies_with_hats_png_scalars_and_sentinels(recipe):
     second = star.decode_row(row, dequantize_seed=76)["record"]["galaxy_image"]["flux"]
     np.testing.assert_array_equal(first, second)
     assert not np.array_equal(image["flux"], first)
+    # Local inference uses fixed-panel dequantization (seed 0) for this object.
+    panel = star.decode_row(row, dequantize_seed=0)["record"]
+    assert panel is not None
+    local, = load_records({"object_id": panel["object_id"], "galaxy_image": row["image"]})
+    np.testing.assert_array_equal(local["galaxy_image"]["flux"], panel["galaxy_image"]["flux"])
+    reloaded, = load_records(local)
+    np.testing.assert_array_equal(reloaded["galaxy_image"]["flux"], local["galaxy_image"]["flux"])
     values = ObjectSequencer(config).build(record).values
     resized = torch.nn.functional.interpolate(
         torch.from_numpy(image["flux"]).unsqueeze(0), size=(96, 96), mode="area"

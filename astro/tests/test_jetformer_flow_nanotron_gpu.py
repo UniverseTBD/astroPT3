@@ -156,7 +156,7 @@ def test_full_trainer_initializes_zero_outputs_and_integer_buffers(nt, tmp_path)
     assert torch.isfinite(loss)
     assert embedding["input_embeds"].dtype == torch.bfloat16
     for name, flow in flows.items():
-        expected = flat[f"{name}_values"].bfloat16().float()
+        expected = flat[f"{name}_values"].float()
         for block in flow.blocks:
             expected = expected[:, block.permutation]
         assert torch.equal(embedding[f"{name}_z"], expected)
@@ -291,7 +291,7 @@ def test_hf_nanotron_parity_and_exact_conversion(nt, tmp_path):
         for name in config.modality_names():
             if name in hf_model.flows:  # scalar modalities have no flow
                 z, logdet = hf_model.flows[name](
-                    flat[f"{name}_values"].bfloat16(),
+                    flat[f"{name}_values"],
                     flat[f"{name}_positions"],
                     flow_object_ids(flat["position_ids"], flat[f"{name}_mask"]),
                 )

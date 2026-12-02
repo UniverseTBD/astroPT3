@@ -3,6 +3,7 @@
 from transformers import AutoConfig, AutoModel
 
 from .configuration_astropt3 import DEFAULT_MODALITIES, AstroPT3Config
+from .infer import AstroPTPipeline, inspect_checkpoint, load_records
 from .modalities import Encoder, ModalityConfig, ModalityRegistry, PositionEmbedder
 from .modeling_astropt3 import AstroPT3Model, AstroPT3Output
 
@@ -14,8 +15,11 @@ __all__ = [
     "AstroPT3Config",
     "AstroPT3Model",
     "AstroPT3Output",
+    "AstroPTPipeline",
     "Encoder",
     "ModalityConfig",
     "ModalityRegistry",
     "PositionEmbedder",
+    "inspect_checkpoint",
+    "load_records",
 ]

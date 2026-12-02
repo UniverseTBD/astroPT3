@@ -46,8 +46,8 @@ from transformers.utils.generic import ModelOutput
 from .configuration_astropt3 import AstroPT3Config
 from .flows import FlowCoupling, JetFormerFlow, flow_object_ids, pre_flow_noise_scale
 from .modalities import (
-    Encoder,
     CategoricalHead,
+    Encoder,
     GMMHead,
     PositionEmbedder,
     gmm_nll,
@@ -169,7 +169,7 @@ class AstroPT3Model(SmolLM3PreTrainedModel):
         self.jet_noise_frac = 1.0
         self.post_init()
         for flow in self.flows.values():
-            flow.reset_coupling_outputs()
+            cast(JetFormerFlow, flow).reset_coupling_outputs()
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -214,6 +214,56 @@ class AstroPT3Model(SmolLM3PreTrainedModel):
             delta = delta.index_put((mask,), content.to(embeds.dtype))
         return embeds + delta
 
+    def flow_modalities(
+        self,
+        modality_values: dict[str, torch.Tensor],
+        modality_masks: dict[str, torch.Tensor],
+        modality_positions: dict[str, torch.Tensor],
+        position_ids: torch.LongTensor | None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        """Flow patch modalities once for both GMM target/logdet and (noised) embeddings."""
+        latents = dict(modality_values)
+        embed_values = dict(modality_values)
+        flow_logdets: dict[str, torch.Tensor] = {}
+        pre_flow_scale = pre_flow_noise_scale(self.jet_noise_frac) if self.training else 0.0
+        latent_sigma = self._jet_noise_sigma() if self.training else 0.0
+        for name, flow in self.flows.items():
+            if name not in modality_values:
+                continue
+            values = modality_values[name]
+            sigma = self.pre_flow_noise_max[name] * pre_flow_scale
+            if sigma > 0 and values.numel():
+                values = values + sigma * torch.randn_like(values)
+            z, flow_logdets[name] = flow(
+                values,
+                modality_positions[name],
+                flow_object_ids(position_ids, modality_masks[name]),
+            )
+            latents[name] = z
+            embed_values[name] = z + latent_sigma * torch.randn_like(z) if latent_sigma > 0 and z.numel() else z
+        return latents, embed_values, flow_logdets
+
+    def score_modality_tokens(
+        self,
+        name: str,
+        hidden: torch.Tensor,
+        mask: torch.Tensor,
+        target: torch.Tensor,
+        logdet: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-token NLL and point prediction for one modality span."""
+        h_pred = hidden[left_shift_mask(mask)]
+        if name in self.categorical_names:
+            # one-hot target -> class index; cross-entropy, no density
+            logits = self.decoders[name](h_pred).float()
+            return F.cross_entropy(logits, target.argmax(dim=-1), reduction="none"), torch.softmax(logits, dim=-1)
+        logits_pi, mu, log_sigma = self.decoders[name](h_pred)
+        nll = gmm_nll(target, logits_pi, mu, log_sigma)
+        token_loss = nll if logdet is None else nll - logdet.to(nll.dtype)
+        # z-space mixture mean as the point prediction; inverse flow maps patches back.
+        pred = (torch.softmax(logits_pi, dim=-1).unsqueeze(-1) * mu).sum(dim=-2)
+        return token_loss, pred
+
     def forward(
         self,
         input_ids: torch.LongTensor,
@@ -233,29 +283,12 @@ class AstroPT3Model(SmolLM3PreTrainedModel):
         modality_masks = modality_masks or {}
         modality_positions = modality_positions or {}
 
-        # Flow the (optionally noisy) normalized values once for both the
-        # GMM target and logdet. Latent noise only affects the embedded copy.
-        flow_logdets = {}
+        flow_logdets: dict[str, torch.Tensor] = {}
         embed_values = modality_values
         if modality_values and not values_are_latents:
-            modality_values = dict(modality_values)
-            embed_values = dict(modality_values)
-            pre_flow_scale = pre_flow_noise_scale(self.jet_noise_frac) if self.training else 0.0
-            latent_sigma = self._jet_noise_sigma() if self.training else 0.0
-            for name, flow in self.flows.items():
-                if name not in modality_values:
-                    continue
-                values = modality_values[name]
-                sigma = self.pre_flow_noise_max[name] * pre_flow_scale
-                if sigma > 0 and values.numel():
-                    values = values + sigma * torch.randn_like(values)
-                z, flow_logdets[name] = flow(
-                    values.to(next(flow.parameters()).dtype),
-                    modality_positions[name],
-                    flow_object_ids(position_ids, modality_masks[name]),
-                )
-                modality_values[name] = z
-                embed_values[name] = z + latent_sigma * torch.randn_like(z) if latent_sigma > 0 and z.numel() else z
+            modality_values, embed_values, flow_logdets = self.flow_modalities(
+                modality_values, modality_masks, modality_positions, position_ids
+            )
 
         inputs_embeds = self.assemble_inputs_embeds(
             input_ids, embed_values, modality_masks, modality_positions
@@ -284,34 +317,9 @@ class AstroPT3Model(SmolLM3PreTrainedModel):
                         f"modality '{name}' token at sequence position 0 has no "
                         "preceding token to predict it from (missing <|bos|>?)"
                     )
-                if name in self.categorical_names:
-                    # one-hot target -> class index; cross-entropy, no density
-                    logits = self.decoders[name](hidden[left_shift_mask(mask)]).float()
-                    token_loss = F.cross_entropy(
-                        logits, modality_values[name].argmax(dim=-1), reduction="none"
-                    )
-                    predictions[name] = torch.softmax(logits, dim=-1)
-                elif name in self.scalar_names:
-                    # ADR 0008: GMM NLL on the raw normalized scalar — no
-                    # flow, no logdet
-                    logits_pi, mu, log_sigma = self.decoders[name](
-                        hidden[left_shift_mask(mask)]
-                    )
-                    target = modality_values[name].to(mu.dtype)
-                    token_loss = gmm_nll(target, logits_pi, mu, log_sigma)
-                    pi = torch.softmax(logits_pi, dim=-1)
-                    predictions[name] = (pi.unsqueeze(-1) * mu).sum(dim=-2)
-                else:
-                    logits_pi, mu, log_sigma = self.decoders[name](
-                        hidden[left_shift_mask(mask)]
-                    )
-                    target = modality_values[name].to(mu.dtype)  # latent z
-                    nll = gmm_nll(target, logits_pi, mu, log_sigma)
-                    token_loss = nll - flow_logdets[name].to(nll.dtype)
-                    # z-space mixture mean as the point prediction; inverse
-                    # flow (self.flows[name](z, reverse=True)) maps it back.
-                    pi = torch.softmax(logits_pi, dim=-1)
-                    predictions[name] = (pi.unsqueeze(-1) * mu).sum(dim=-2)
+                token_loss, predictions[name] = self.score_modality_tokens(
+                    name, hidden, mask, modality_values[name], flow_logdets.get(name)
+                )
                 modality_losses[name] = token_loss.mean()
                 family = self.modality_families[name]
                 # patch tokens in nats per dimension; scalar tokens as they are

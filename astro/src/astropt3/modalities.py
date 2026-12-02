@@ -305,7 +305,16 @@ def gmm_nll(y, logits_pi, mu, log_sigma):
     """Per-token negative log-likelihood of y under the predicted GMM.
 
     y: (..., D); logits_pi: (..., K); mu/log_sigma: (..., K, D) -> (...,).
+    Evaluates in at least float32 because exp(-2 * log_sigma) overflows fp16
+    even at GMMHead's clamped width floor.
     """
+    dtype = torch.result_type(y, mu)
+    if dtype in {torch.float16, torch.bfloat16}:
+        dtype = torch.float32
+    y = y.to(dtype)
+    logits_pi = logits_pi.to(dtype)
+    mu = mu.to(dtype)
+    log_sigma = log_sigma.to(dtype)
     diff = y.unsqueeze(-2) - mu
     logp = (
         -0.5 * (diff.pow(2) * torch.exp(-2 * log_sigma)).sum(dim=-1)

@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import copy
 import inspect
-import io
 import math
 import re
 import time
-import zlib
 from contextlib import suppress
 from functools import lru_cache, partial
 from typing import Any
@@ -29,12 +27,7 @@ from lsdb.streams.catalog_streams import (
     _partition_delayeds,
     _restrict_to_footprint,
 )
-
-_LSDB_CROSSMATCH_STREAM = CrossMatchStream
-_MAX_ROWGROUP_FILTERS = 10
-_ORDER0_PIXEL_ARCSEC = 210_962.0  # sqrt(4*pi / 12) in arcseconds
 from mocpy import MOC
-from PIL import Image
 
 from . import nanotron_loader as loader
 from . import telemetry
@@ -42,6 +35,10 @@ from .hf_io import enable_hf_coalesced_parquet_reads, enable_hf_concurrent_range
 from .hf_listing import load_hats_metadata, seed_hf_listing
 from .packing import has_modality
 from .scalar_registry import CATEGORICAL, QUALITY_GATES, _transforms
+
+_LSDB_CROSSMATCH_STREAM = CrossMatchStream
+_MAX_ROWGROUP_FILTERS = 10
+_ORDER0_PIXEL_ARCSEC = 210_962.0  # sqrt(4*pi / 12) in arcseconds
 
 # Decoder names describe verified payload contracts, not arbitrary calibrations.
 _PROFILES = {
@@ -62,8 +59,6 @@ _IMAGE_SOURCE_DECODERS = {
 }
 # Catalogs whose identifier column is not ``object_id``.
 _ID_COLUMNS = {"rgb_png": "dr8_id"}
-# OS-seeded per process, so every DataLoader worker draws independent noise.
-_DEQUANTIZE = np.random.default_rng()
 _DEFAULTS = {
     "how": "outer", "radius_arcsec": 1.0,
     "partitions_per_chunk": 4, "worker_memory_limit": "auto",
@@ -196,30 +191,20 @@ class _Star:
             elif decoder == "hsc_image":
                 flux = loader._stack_nested(value.get("flux")).astype(np.float32, copy=False)
                 bands = [str(band) for band in value.get("band", ())]
-                if flux.shape != (5, 160, 160) or not np.isfinite(flux).all():
-                    raise ValueError("HSC Wide flux must be a finite (5, 160, 160) cube")
+                if flux.shape != (5, 160, 160):
+                    raise ValueError("HSC Wide flux must be a (5, 160, 160) cube")
                 if bands != [f"hsc-{band}" for band in "grizy"]:
                     raise ValueError("HSC Wide bands must be ordered hsc-g/r/i/z/y")
-                scale = np.asarray(value.get("scale"), dtype=np.float32)
-                if scale.shape != (5,) or not np.allclose(scale, 0.168, rtol=1e-6, atol=0):
-                    raise ValueError("HSC Wide pixel scale must be 0.168 arcsec in all five bands")
+                if value.get("scale") is None:
+                    raise ValueError("raw HSC Wide cutouts require a per-band pixel scale")
+                loader.validate_hsc_calibration(flux, value["scale"])
                 result = {"flux": flux, "band": bands}
             elif decoder == "rgb_png":
-                with Image.open(io.BytesIO(value["bytes"])) as png:
-                    rgb = np.asarray(png.convert("RGB"), dtype=np.float32)
-                # Uniform dequantization: a continuous likelihood on exact k/255 levels
-                # rewards piling density onto the 8-bit grid instead of modelling galaxies.
-                rng = _DEQUANTIZE if dequantize_seed is None else np.random.default_rng(
-                    zlib.crc32(f"{name}:{source_ids[name]}".encode(), dequantize_seed)
-                )
-                rgb = (rgb + rng.random(rgb.shape, dtype=np.float32)) / 255.0
-                result = {"flux": rgb.transpose(2, 0, 1), "band": ["rgb-r", "rgb-g", "rgb-b"]}
+                result = loader.decode_rgb_bytes(value["bytes"], f"{name}:{source_ids[name]}", seed=dequantize_seed)
             else:
                 result = loader._decode_spectrum(value)
                 if decoder == "sdss_spectrum":
-                    # Nonpositive SDSS wavelengths are padding; NaNs remain validation errors.
-                    keep = ~(result["lambda"] <= 0)
-                    result = {key: values[keep] for key, values in result.items()}
+                    result = loader.trim_sdss_padding(result)
             record[catalog["record_key"]] = result
         if not source_ids:
             raise ValueError("crossmatched row has no supported data or object_id")
