@@ -83,19 +83,9 @@ model:
       - {name: hsc_y, family: image, source: hsc,
          record_keys: [hsc_image], band: hsc-y, token_ids: [193, 194, 195],
          input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
-      - name: galaxies
-        family: image
-        source: galaxies_with_hats
-        record_keys: [galaxy_image]
-        image_format: rgb
-        token_ids: [23, 24, 25]
-        input_size: 192 # 8 * 8 * 3: 8-bit RGB PNG rescaled to [0, 5]
-        patch_size: 8
-        pos_type: index
-        pos_input_size: 1
-        max_positions: 256 # full 256x256 frame downsampled to 128x128, (128 / 8)^2 patches
-        image_crop: 0 # keep the whole image (the galaxy fills the frame)
-        image_resize: 128
+      - {name: galaxies, family: image, source: galaxies_with_hats,
+         record_keys: [galaxy_image], image_format: rgb, token_ids: [23, 24, 25],
+         input_size: 48, patch_size: 4, max_positions: 576, image_crop: 0, image_resize: 96, pre_flow_noise_max: 0.20}
       - name: Z
         family: scalar
         source: desi
@@ -531,12 +521,13 @@ data_stages:
                 sdss_VDISP: VDISP
             - name: desi
               repo: >-
-                UniverseTBD/mmu_desi_edr_sv3@9fd88ba48233cb9857701ce802a7eade2d4c4a88
+                hugging-science/mmu_desi_DR1@561be75c6fa84104205962a18034a8d53124fecf
               decoder: desi_spectrum
               record_key: spectrum
               scalar_columns:
                 Z: Z
-                ZWARN: ZWARN
+                # DR1's boolean ZWARN is inverted (True when bits == 0); gate Z on the raw bitmask.
+                ZWARN: ZWARN_BITS
             - name: hsc
               repo: >-
                 hugging-science/mmu_hsc_pdr3_wide_21@7de6b92fd99097207a00b9c42f2d2862d62662bf

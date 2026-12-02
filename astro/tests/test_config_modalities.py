@@ -51,7 +51,8 @@ def test_yaml_uses_current_modalities(path):
     rgb = images["galaxies"]
     assert rgb["image_format"] == "rgb" and "band" not in rgb
     assert rgb["token_ids"] == [23, 24, 25]
-    assert (rgb["input_size"], rgb["patch_size"], rgb["max_positions"], rgb["image_resize"]) == (192, 8, 256, 128)
+    assert (rgb["input_size"], rgb["patch_size"], rgb["max_positions"], rgb["image_resize"]) == (48, 4, 576, 96)
+    assert rgb["pre_flow_noise_max"] == 0.20
     spectra = {m["name"]: m for m in expected if m["family"] == "spectrum"}
     assert set(spectra) == {"spectra", "sdss_spectra"}
     for spec_mod in spectra.values():
@@ -59,14 +60,23 @@ def test_yaml_uses_current_modalities(path):
     raw = yaml.safe_load(path.read_text())
     assert Path(raw["checkpoints"]["checkpoints_path"]).name == f"{path.stem}-dual-anchor"
     model = raw["model"]["model_config"]
+    assert {
+        m["name"]: m.get("pre_flow_noise_max")
+        for m in model["modalities"]
+        if m["name"] == "galaxies"
+    } == {"galaxies": 0.20}
     # Noise amplitude is a training setting, not part of the data contract.
+    expected_definitions = [
+        {key: value for key, value in m.items() if key != "pre_flow_noise_max"}
+        for m in expected
+    ]
     definitions = [
         {key: value for key, value in m.items() if key != "pre_flow_noise_max"}
         for m in model["modalities"]
     ]
     assert len(definitions) == 57
     assert {"gz10_label", "gz10_images"}.isdisjoint(m["name"] for m in definitions)
-    assert definitions[: len(expected)] == expected
+    assert definitions[: len(expected_definitions)] == expected_definitions
     south = definitions[len(expected) :]
     assert ModalityRegistry(south[: len(LEGACY_SOUTH_MODALITIES)]).to_list() == (
         ModalityRegistry(LEGACY_SOUTH_MODALITIES).to_list()
@@ -87,11 +97,18 @@ def test_yaml_uses_current_modalities(path):
     assert "gz10" not in {catalog["name"] for catalog in original["catalogs"]}
     sdss = next(catalog for catalog in original["catalogs"] if catalog["name"] == "sdss")
     assert sdss["repo"] == "UniverseTBD/mmu_sdss_dr17@091f56aa923837b7672586f6076fda490a6062dc"
+    desi = next(catalog for catalog in original["catalogs"] if catalog["name"] == "desi")
+    assert desi["repo"] == "hugging-science/mmu_desi_DR1@561be75c6fa84104205962a18034a8d53124fecf"
+    # DR1's boolean ZWARN is inverted (True when bits == 0); Z must gate on raw ZWARN_BITS.
+    assert desi["scalar_columns"] == {"Z": "Z", "ZWARN": "ZWARN_BITS"}
+    val_catalogs = yaml.safe_load((ASTRO_DIR / "src/astropt3/data/validation_catalogs.yaml").read_text())["catalogs"]
+    val_desi = next(catalog for catalog in val_catalogs if catalog["name"] == "desi")
+    assert val_desi == desi
     for stage in raw["data_stages"]:
         stream = stage["data"]["dataset"]["catalog_stream"]
         north, south = stream["anchors"]
         assert [north] == original["anchors"] and north["draw_weight"] == 1
-        assert south["draw_weight"] == 2 and south["record_key"] == "legacy_south_image"
+        assert south["draw_weight"] == 4 and south["record_key"] == "legacy_south_image"
         assert stream == {**original, "anchors": [north, south]}
         CatalogStream(stream, config)
 

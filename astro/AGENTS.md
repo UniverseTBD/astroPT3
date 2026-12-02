@@ -85,7 +85,8 @@ stages is implicit and easy to break, so understand it before editing:
    conditional among the present spans lands in training; ADR 0008,
    generalizing 0005's bimodal 50/50 flip). Calibrated images have separate
    source-and-band spans, each with 144 patch-8 tokens (64 floats); display
-   RGB stays one span. DESI spectra → 122 patch-64 tokens with normalized per-patch
+   RGB (`galaxies`) stays one span of 576 patch-4 tokens (48 floats,
+   256×256 area-downsampled to 96×96). DESI spectra → 122 patch-64 tokens with normalized per-patch
    mean wavelength as a continuous position (masked, exact-zero, and tail-padded
    bins are noise-filled along the linearly interpolated local continuum); ADR 0008 adds one-token
    **scalar modalities** (`Z` gated on ZWARN==0, `ebv`, joint 3-band

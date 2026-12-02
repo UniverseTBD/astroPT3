@@ -72,8 +72,8 @@ survey data to model input (using LegacySurvey and DESI as examples):
      crop to 96×96, then form **144 patches of 64 floats per band** (8×8),
      with integer positions restarting at zero for each band;
    - display RGB (`image_format: rgb`) → keep all three channels together.
-     Galaxies-with-hats area-downsamples the full 256×256 frame to 128×128:
-     **256 patches of 192 floats** (8×8×3);
+     Galaxies-with-hats area-downsamples the full 256×256 frame to 96×96:
+     **576 patches of 48 floats** (4×4×3);
    - spectra → pad 7781→7808 → **122 patches of 64 floats**, each with a
      *continuous* position: the patch's mean wavelength, normalized
      `(λ−3000)/7000`.
@@ -110,7 +110,7 @@ survey data to model input (using LegacySurvey and DESI as examples):
 | Legacy North | `legacy_north_{g,r,z}` | 160–168 | 439 |
 | Legacy South | `legacy_south_{g,r,i,z}` | 169–180 | 585 |
 | HSC | `hsc_{g,r,i,z,y}` | 181–195 | 731 |
-| Galaxies-with-hats | `galaxies` (display RGB) | 23–25 | 259 |
+| Galaxies-with-hats | `galaxies` (display RGB) | 23–25 | 579 |
 
 Each row's IDs are assigned in consecutive triplets per category. Training
 recipes use a 256-row vocabulary; there is no text vocabulary. The
@@ -123,7 +123,7 @@ embedding, flow and head. Train the band models from scratch; resume requires
 a checkpoint with the same modality definitions.
 
 The offline packing test puts each Legacy anchor on a separate object, with
-HSC and RGB partners. The two image-only objects use 3000 of 4096 slots when
+HSC and RGB partners. The two image-only objects use 3640 of 4096 slots when
 packed together. This checks length and packing arithmetic, not utilization
 or throughput of the live training stream.
 
