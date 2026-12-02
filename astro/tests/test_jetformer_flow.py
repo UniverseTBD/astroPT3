@@ -75,7 +75,7 @@ def test_roundtrip_and_logdet_with_ragged_objects(pos_type):
 
 def test_logdet_matches_full_cross_token_jacobian():
     torch.manual_seed(3)
-    flow = activate(small_flow()).double().eval()
+    flow = activate(small_flow(compile_couplings=False)).double().eval()
     values = torch.randn(2, 4, dtype=torch.float64)
     pos = torch.tensor([[0.1], [0.3]], dtype=torch.float64)
     ids = torch.zeros(2, dtype=torch.long)
@@ -274,6 +274,7 @@ def test_recipe_flow_parameter_counts(name, flow):
 
 
 def test_compile_couplings_toggle_and_env_validation(monkeypatch):
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", torch._dynamo.config.cache_size_limit)
     monkeypatch.delenv(COMPILE_FLOWS_ENV, raising=False)
     default_flow = small_flow()
     assert not default_flow.compile_couplings
@@ -305,17 +306,20 @@ def test_compile_couplings_toggle_and_env_validation(monkeypatch):
 
 @pytest.mark.parametrize("checkpoint_couplings", [False, True])
 @pytest.mark.parametrize("pos_type", ["index", "continuous"])
-def test_compiled_couplings_match_eager_forward_backward_and_reverse(checkpoint_couplings, pos_type):
+def test_compiled_couplings_match_eager_forward_backward_and_reverse(monkeypatch, checkpoint_couplings, pos_type):
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", torch._dynamo.config.cache_size_limit)
     torch.manual_seed(116)
     eager = activate(
         JetFormerFlow(
             8, steps=2, hidden_dim=16, depth=1, num_heads=2,
             pos_type=pos_type, max_positions=16, checkpoint_couplings=checkpoint_couplings,
+            compile_couplings=False,
         )
     ).bfloat16().train()
     compiled = JetFormerFlow(
         8, steps=2, hidden_dim=16, depth=1, num_heads=2,
         pos_type=pos_type, max_positions=16, checkpoint_couplings=checkpoint_couplings,
+        compile_couplings=False,
     ).bfloat16().train()
     compiled.load_state_dict(eager.state_dict(), strict=True)
     compiled.compile_coupling_blocks(backend="aot_eager")
@@ -358,7 +362,8 @@ def test_compiled_couplings_match_eager_forward_backward_and_reverse(checkpoint_
     torch.testing.assert_close(ldf, -inv_ld, atol=5e-2, rtol=5e-2)
 
 
-def test_compiled_couplings_share_graphs_with_zero_recompiles_across_batch_sizes():
+def test_compiled_couplings_share_graphs_with_zero_recompiles_across_batch_sizes(monkeypatch):
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", torch._dynamo.config.cache_size_limit)
     torch._dynamo.reset()
     compile_calls = 0
 
@@ -371,10 +376,14 @@ def test_compiled_couplings_share_graphs_with_zero_recompiles_across_batch_sizes
     for seed in (10, 20, 30):
         torch.manual_seed(seed)
         eager = activate(
-            JetFormerFlow(8, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False)
+            JetFormerFlow(
+                8, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16,
+                checkpoint_couplings=False, compile_couplings=False,
+            )
         ).train()
         compiled = JetFormerFlow(
-            8, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False,
+            8, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16,
+            checkpoint_couplings=False, compile_couplings=False,
         ).train()
         compiled.load_state_dict(eager.state_dict(), strict=True)
         compiled.compile_coupling_blocks(backend=counting_backend)
@@ -403,8 +412,8 @@ def test_compiled_couplings_share_graphs_with_zero_recompiles_across_batch_sizes
 def test_compiled_heterogeneous_modalities_do_not_hit_default_recompile_limit(monkeypatch):
     # Regression guard: all modalities share FlowCoupling.forward.__code__, so
     # AstroPT3's heterogeneous (dim, pos_type, ragged/uniform, B=1/B>=2, train/eval)
-    # signatures must not trip Dynamo's default recompile_limit of 8.
-    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 8)
+    # signatures must not trip Dynamo's default cache_size_limit of 8.
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 8)
     torch._dynamo.reset()
     compile_calls = 0
 
@@ -414,14 +423,14 @@ def test_compiled_heterogeneous_modalities_do_not_hit_default_recompile_limit(mo
         return gm.forward
 
     flows = [
-        JetFormerFlow(16, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False).bfloat16(),
-        JetFormerFlow(16, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False).bfloat16(),
-        JetFormerFlow(12, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False).bfloat16(),
-        JetFormerFlow(16, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="continuous", max_positions=16, checkpoint_couplings=True).bfloat16(),
+        JetFormerFlow(16, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False, compile_couplings=False).bfloat16(),
+        JetFormerFlow(16, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False, compile_couplings=False).bfloat16(),
+        JetFormerFlow(12, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="index", max_positions=16, checkpoint_couplings=False, compile_couplings=False).bfloat16(),
+        JetFormerFlow(16, steps=2, hidden_dim=16, depth=1, num_heads=2, pos_type="continuous", max_positions=16, checkpoint_couplings=True, compile_couplings=False).bfloat16(),
     ]
     for flow in flows:
         flow.compile_coupling_blocks(backend=counting_backend)
-    assert torch._dynamo.config.recompile_limit >= 64
+    assert torch._dynamo.config.cache_size_limit >= 64
 
     def run_step(batch_sizes, spec_lens):
         for flow, dim in ((flows[0], 16), (flows[1], 16), (flows[2], 12)):
@@ -439,16 +448,26 @@ def test_compiled_heterogeneous_modalities_do_not_hit_default_recompile_limit(mo
     run_step((3, 5), ([6, 6, 6], [3, 5, 9], [2, 8, 10, 11]))
     assert compile_calls == warmed_train_graphs
 
-    # Eval + reverse across all signatures also fits cleanly under the bumped limit.
+    # Eval + reverse across all signatures fits cleanly under the bumped limit,
+    # and each uniform no_grad pass compiles 1 graph (block 0 shares block 1+'s graph).
     with torch.no_grad():
-        for flow, dim in ((flows[0], 16), (flows[2], 12)):
+        for flow, dim in ((flows[0], 16), (flows[1], 16), (flows[2], 12)):
             flow.eval()
             pos = torch.arange(6).repeat(2)
             ids = torch.arange(2).repeat_interleave(6)
+            expected_new = 0 if flow is flows[1] else 1
+            before = compile_calls
             z, _ = flow(torch.randn(12, dim, dtype=torch.bfloat16), pos, ids)
+            assert compile_calls - before == expected_new
+            before = compile_calls
             flow(z, pos, ids, reverse=True)
+            assert compile_calls - before == expected_new
         flows[3].eval()
         pos = torch.randn(11, 1)
         ids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1])
+        before = compile_calls
         z, _ = flows[3](torch.randn(11, 16, dtype=torch.bfloat16), pos, ids)
+        assert compile_calls - before == 1
+        before = compile_calls
         flows[3](z, pos, ids, reverse=True)
+        assert compile_calls - before == 1

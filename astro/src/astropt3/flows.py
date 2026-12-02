@@ -179,9 +179,9 @@ class JetFormerFlow(nn.Module):
         """
         # All modalities share FlowCoupling.forward.__code__; heterogeneous dims,
         # pos_types, ragged masks, B=1 specialization, and train/eval modes exceed
-        # Dynamo's default recompile_limit of 8.
-        if torch._dynamo.config.recompile_limit < _MIN_DYNAMO_RECOMPILE_LIMIT:
-            torch._dynamo.config.recompile_limit = _MIN_DYNAMO_RECOMPILE_LIMIT
+        # Dynamo's default cache_size_limit of 8.
+        if torch._dynamo.config.cache_size_limit < _MIN_DYNAMO_RECOMPILE_LIMIT:
+            torch._dynamo.config.cache_size_limit = _MIN_DYNAMO_RECOMPILE_LIMIT
         for block in self.blocks:
             block.compile(dynamic=dynamic, fullgraph=fullgraph, **compile_kwargs)
         self.compile_couplings = True
@@ -213,13 +213,18 @@ class JetFormerFlow(nn.Module):
         ids, lengths = torch.stack((unique_ids, counts)).tolist()
         if any(b <= a for a, b in pairwise(ids)):
             raise ValueError("flow object ids must follow packed row-major order")
-        work = values.float() if values.dtype in {torch.float16, torch.bfloat16} else values
         if min(lengths) == max(lengths):
-            z = work.reshape(len(lengths), lengths[0], self.dim)
+            z = values.reshape(len(lengths), lengths[0], self.dim)
+            if z.dtype in {torch.float16, torch.bfloat16}:
+                z = z.float()
+            elif self.compile_couplings and not torch.is_grad_enabled() and z._base is not None:
+                # Non-view input lets block 0 share block 1+'s compiled no_grad graph.
+                z = z.clone()
             pos = positions.reshape(len(lengths), lengths[0], *positions.shape[1:])
             valid = None
             allowed_keys = None
         else:
+            work = values.float() if values.dtype in {torch.float16, torch.bfloat16} else values
             z = pad_sequence(work.split(lengths), batch_first=True)
             pos = pad_sequence(positions.split(lengths), batch_first=True)
             valid = torch.arange(z.shape[1], device=z.device)[None, :] < counts[:, None]
