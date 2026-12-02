@@ -21,7 +21,8 @@ from astropt3.data.nanotron_loader import (
     regroup_micro_batch,
 )
 from astropt3.data.packing import ObjectSequencer, PackedCollator
-from astropt3.tokenization import unpatchify_image
+from astropt3.modalities import BOX_DIM
+from astropt3.tokenization import PHOTON_TOKEN_IDS, unpatchify_image
 
 
 def _payload():
@@ -64,11 +65,12 @@ def test_packed_south_fills_zeros_and_keeps_all_four_bands(tiny_config):
     ids = obj.input_ids.tolist()
     repeat = sequencer.build(record)
     assert ids[0] == 1 and len(ids) == 1 + 4 * 146
+    begin, placeholder, end = PHOTON_TOKEN_IDS["photon_2d"]
     planes = []
-    for band, begin in zip("griz", (169, 172, 175, 178), strict=True):
+    for band in "griz":
         name = f"legacy_south_{band}"
-        start = ids.index(begin)
-        assert ids[start:start + 146] == [begin, *([begin + 1] * 144), begin + 2]
+        start = int(obj.masks[name].nonzero()[0, 0].item()) - 1
+        assert ids[start:start + 146] == [begin, *([placeholder] * 144), end]
         tokens = obj.values[name]
         assert tokens.shape == (144, 64) and tokens.dtype == torch.float32
         assert torch.equal(tokens, repeat.values[name])
@@ -83,7 +85,7 @@ def test_packed_south_fills_zeros_and_keeps_all_four_bands(tiny_config):
     assert torch.all(pixels[expected == 0] != 0)
 
     flat = flatten_packed_batch(PackedCollator(config, len(obj))([obj]), config, len(obj))
-    assert config.vocab_size == 181 and flat["legacy_north_g_values"].shape == (0, 64)
+    assert config.vocab_size == 223 and flat["legacy_north_g_values"].shape == (0, 64)
     assert not flat["legacy_north_g_mask"].any()
     with torch.no_grad():
         out = AstroPT3Model(config).eval()(**regroup_micro_batch(flat, config.modality_registry().names()))
@@ -123,7 +125,7 @@ def test_south_conversion_and_forward_parity():
     assert flat["legacy_north_g_mask"].shape == (1, seq_len)
     assert not flat["legacy_north_g_mask"].any()
     assert flat["legacy_north_g_values"].shape == (0, 64)
-    assert flat["legacy_north_g_positions"].shape == (0,)
+    assert flat["legacy_north_g_positions"].shape == (0, BOX_DIM)
     with torch.no_grad():
         out = model(**flat)
         ref = hf(**regroup_micro_batch(flat, config.modality_names()))

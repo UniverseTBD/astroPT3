@@ -24,42 +24,62 @@ def reshuffle_spans(batch, token_ids, *, identity, seed):
         raise ValueError("Echoing requires CPU batches before device transfer")
     ids = torch.empty_like(original, pin_memory=original.is_pinned())
     ids.copy_(original)
-    by_begin = {
-        begin: (name, placeholder, end)
-        for name, (begin, placeholder, end) in token_ids.items()
-    }
-    for row_index, row in enumerate(original.tolist()):
+    by_begin = {begin: (placeholder, end) for begin, placeholder, end in token_ids.values()}
+    if len(by_begin) != len(set(token_ids.values())):
+        raise ValueError("Conflicting delimiter block for begin token")
+    active_names = [
+        name for name in token_ids
+        if (vals := batch.get(f"{name}_values")) is None or vals.shape[0] > 0
+    ]
+    owner = torch.full(original.shape, -1, dtype=torch.int16)
+    for idx, name in enumerate(active_names):
+        mask = batch[f"{name}_mask"]
+        if (owner[mask] != -1).any():
+            raise ValueError("Echo batch requires one contiguous span per modality per object")
+        owner[mask] = idx
+    owner_rows = owner.tolist()
+    echoed = {**batch, "input_ids": ids}
+    for name in token_ids:
+        mask = batch[f"{name}_mask"]
+        echoed[f"{name}_mask"] = torch.zeros_like(mask, pin_memory=mask.is_pinned())
+    for row_index, (row, owner_row) in enumerate(zip(original.tolist(), owner_rows, strict=True)):
         cursor = 0
         while cursor < len(row) and row[cursor] != PAD_ID:
             if row[cursor] != BOS_ID:
                 raise ValueError("Echo batch must contain whole packed objects")
-            start = cursor + 1
-            cursor = start
+            start = cursor = cursor + 1
             spans = {}
             while cursor < len(row) and row[cursor] not in (BOS_ID, PAD_ID):
                 if row[cursor] not in by_begin:
                     raise ValueError("Invalid modality delimiter in echo batch")
-                name, placeholder, end_id = by_begin[row[cursor]]
+                placeholder, end_id = by_begin[row[cursor]]
                 end = row.index(end_id, cursor + 1)
-                if name in spans or any(
-                    token != placeholder for token in row[cursor + 1:end]
+                idx = owner_row[cursor + 1] if end > cursor + 1 else -1
+                if idx < 0 or any(
+                    tok != placeholder or own != idx
+                    for tok, own in zip(row[cursor + 1 : end], owner_row[cursor + 1 : end], strict=True)
                 ):
-                    raise ValueError(
-                        "Echo batch requires one contiguous span per modality per object"
-                    )
-                spans[name] = row[cursor:end + 1]
+                    raise ValueError("Echo batch requires one contiguous span per modality per object")
+                name = active_names[idx]
+                if token_ids[name][0] != row[cursor] or name in spans:
+                    raise ValueError("Echo batch requires one contiguous span per modality per object")
+                spans[name] = row[cursor : end + 1]
                 cursor = end + 1
-            if len(spans) > 1:
-                # Packed batches no longer carry object IDs; use draw-local identity.
-                order = span_order(sorted(spans), f"{identity}:{row_index}:{start}", seed)
+            original_order = list(spans)
+            order = (
+                span_order(sorted(spans), f"{identity}:{row_index}:{start}", seed)
+                if len(spans) > 1
+                else original_order
+            )
+            if order != original_order:
                 ids[row_index, start:cursor] = torch.tensor(
                     [token for name in order for token in spans[name]], dtype=ids.dtype
                 )
-    echoed = {**batch, "input_ids": ids}
-    for name, (_, placeholder, _) in token_ids.items():
-        mask = batch[f"{name}_mask"]
-        echoed[f"{name}_mask"] = torch.empty_like(mask, pin_memory=mask.is_pinned())
-        torch.eq(ids, placeholder, out=echoed[f"{name}_mask"])
+            write = start
+            for name in order:
+                span_len = len(spans[name])
+                echoed[f"{name}_mask"][row_index, write + 1 : write + span_len - 1] = True
+                write += span_len
     return echoed
 
 

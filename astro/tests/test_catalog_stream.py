@@ -363,14 +363,24 @@ def test_configured_loader_preserves_alignment_across_echoes(recipe, offline):
             assert flat["input_ids"].device.type == "cpu"
             for name in NORTH_BANDS | HSC_BANDS:
                 assert flat[f"{name}_values"].shape == (144, 64)
+            by_placeholder: dict[int, torch.Tensor] = {}
             for modality in config.modalities:
                 name = modality["name"]
                 mask = flat[f"{name}_mask"]
-                assert torch.equal(mask, flat["input_ids"] == modality["token_ids"][1])
+                placeholder = modality["token_ids"][1]
+                assert (flat["input_ids"][mask] == placeholder).all()
+                prev = by_placeholder.get(placeholder)
+                if prev is not None:
+                    assert not (prev & mask).any()
+                    by_placeholder[placeholder] = prev | mask
+                else:
+                    by_placeholder[placeholder] = mask.clone()
                 assert int(mask.sum()) == len(expected.values[name])
                 torch.testing.assert_close(flat[f"{name}_values"], expected.values[name])
                 torch.testing.assert_close(flat[f"{name}_positions"], expected.positions[name])
                 assert torch.isfinite(flat[f"{name}_values"]).all()
+            for placeholder, union_mask in by_placeholder.items():
+                assert torch.equal(union_mask, flat["input_ids"] == placeholder)
     assert offline.closed == ["client", "cluster"]
 
 
@@ -407,8 +417,8 @@ def test_recipe_and_shared_builder(recipe, offline):
 def test_renamed_sdss_modality_and_padding(recipe, offline):
     spec, config = _case(recipe, 1)
     spec["anchors"][0]["record_key"] = "observed_spectrum"
-    modality = {**config.modalities[0], "name": "optical_flux", "record_keys": ["observed_spectrum"],
-                "token_ids": [35, 36, 37]}
+    modality = {**config.modalities[0], "name": "optical_flux", "record_keys": ["observed_spectrum"]}
+    modality.pop("token_ids", None)
     config = AstroPT3Config(modalities=[modality])
     dataset = loader.PackedMicroBatches(config, 1, 16, catalog_stream=spec, echo_factor=2)
     row = _row(spec)
@@ -427,7 +437,7 @@ def test_renamed_sdss_modality_and_padding(recipe, offline):
     offline.frames = lambda: [frame]
     with closing(iter(dataset)) as batches:
         batch = next(batches)
-    assert batch["input_ids"][0, :11].tolist() == [1, 35, *([36] * 8), 37]
+    assert batch["input_ids"][0, :11].tolist() == [1, 223, *([224] * 8), 225]
     assert batch["optical_flux_values"].shape == (8, 64)
     from astropt3.data.spectral import spectral_normalize
 

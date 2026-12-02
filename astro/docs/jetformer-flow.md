@@ -15,8 +15,10 @@ while growing the trunk. Ours is a convention: 8 stages, depth 4, 8 heads, and
     jetformer_flow_hidden = min(hidden_size // 4, 512)
 
 Flow parameters scale as width², like a trunk layer. The training recipes
-have one flow per image band (calibrated bands plus the 48-wide `galaxies` RGB
-display product) and one per spectrum source. `tests/test_jetformer_flow.py` enforces the
+share **two** 4D physical-coordinate photon flows (`photon_2d` across all
+calibrated 2D image bands and `photon_1d` across 1D spectra, conditioned on
+`FourSpaceEmbedder`) plus one standalone flow for the 48-wide `galaxies` RGB
+display product. `tests/test_jetformer_flow.py` enforces the
 width rule on every `configs/nanotron/*.yaml`. `scripts/count_params.py`
 reports the HF size configs' flows separately from the nominal-size check.
 

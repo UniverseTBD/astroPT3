@@ -47,6 +47,24 @@ DESI_LAMBDA_GRID = DESI_LAMBDA_MIN + DESI_LAMBDA_STEP * torch.arange(
     DESI_LAMBDA_BINS, dtype=torch.float64
 )
 
+# Static physical aperture/seeing/noise metadata for unified 4D conditioning (#119):
+# source -> (fiber_diam_arcsec, psf_fwhm_arcsec, noise_sigma in normalized token units).
+# shortcut: SDSS DR17 mixes 3" SDSS and 2" BOSS fibers and static survey seeing/noise;
+# upgrade to per-object fiber diameter, seeing, and median ivar once streamed.
+SPECTRUM_4D_METADATA: dict[str, tuple[float, float, float]] = {
+    "desi": (1.5, 1.10, 0.19),
+    "sdss": (3.0, 1.40, 0.15),
+}
+
+
+def spectrum_4d_metadata(source: str) -> tuple[float, float, float]:
+    """Return ``(fiber_diam_arcsec, psf_fwhm_arcsec, noise_sigma)`` for a spectrum source."""
+    if source not in SPECTRUM_4D_METADATA:
+        raise NotImplementedError(
+            f"4D spectrum metadata not registered for source {source!r}"
+        )
+    return SPECTRUM_4D_METADATA[source]
+
 
 def _check_desi_grid(lam: torch.Tensor) -> None:
     if lam.shape[-1] != DESI_LAMBDA_BINS or not torch.allclose(

@@ -255,13 +255,14 @@ def test_flow_width_follows_trunk_rule(recipe):
 
 
 @pytest.mark.parametrize("name,flow", [
-    ("../controls/astropt3-70m-north", 72_636_800),
-    ("astropt3-85m", 99_004_800),
-    ("astropt3-450m", 386_745_728),
+    ("../controls/astropt3-70m-north", 20_160_896),
+    ("astropt3-85m", 20_160_896),
+    ("astropt3-450m", 78_593_408),
 ])
 def test_recipe_flow_parameter_counts(name, flow):
     config = load_recipe(f"{name}.yaml")["model"]["model_config"]
     config["_attn_implementation"] = "sdpa"  # Same geometry, no CUDA imports for a CPU count gate.
     with torch.device("meta"):
         model = AstroPT3Model(AstroPT3Config(**config))
+    assert set(model.flows) == {"photon_2d", "photon_1d", "galaxies"}
     assert sum(p.numel() for p in model.flows.parameters()) == flow

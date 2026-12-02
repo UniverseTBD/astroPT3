@@ -3,7 +3,7 @@
 from transformers import AutoConfig, AutoModel
 
 from .configuration_astropt3 import DEFAULT_MODALITIES, AstroPT3Config
-from .modalities import Encoder, ModalityConfig, ModalityRegistry, PositionEmbedder
+from .modalities import Encoder, FourSpaceEmbedder, ModalityConfig, ModalityRegistry
 from .modeling_astropt3 import AstroPT3Model, AstroPT3Output
 
 AutoConfig.register("astropt3", AstroPT3Config)
@@ -15,7 +15,7 @@ __all__ = [
     "AstroPT3Model",
     "AstroPT3Output",
     "Encoder",
+    "FourSpaceEmbedder",
     "ModalityConfig",
     "ModalityRegistry",
-    "PositionEmbedder",
 ]

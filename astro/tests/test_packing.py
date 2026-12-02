@@ -3,6 +3,7 @@ import torch
 from legacy_fixture import record_stream
 
 from astropt3.data.packing import PackedCollator
+from astropt3.modalities import BOX_DIM
 from astropt3.modeling_astropt3 import left_shift_mask
 from astropt3.tokenization import BOS_ID, PAD_ID, modality_token_ids
 
@@ -23,14 +24,14 @@ def test_object_sequence_structure(sequencer, full_record):
         begin, placeholder, end = modality_token_ids(name)
         assert ids[offset] == begin and ids[offset + count + 1] == end
         assert (ids[offset + 1 : offset + count + 1] == placeholder).all()
-        assert torch.equal(obj.masks[name], ids == placeholder)
+        expected_mask = torch.zeros_like(ids, dtype=torch.bool)
+        expected_mask[offset + 1 : offset + count + 1] = True
+        assert torch.equal(obj.masks[name], expected_mask)
         assert obj.values[name].shape == (count, width)
-        if name in NORTH_BANDS:
-            assert obj.positions[name].tolist() == list(range(144))
+        assert obj.positions[name].shape == (count, BOX_DIM)
+        assert obj.positions[name].dtype == torch.float32
+        assert torch.isfinite(obj.positions[name]).all()
         offset += count + 2
-    # spectra positions are normalized wavelengths in ~[0, 1]
-    pos = obj.positions["spectra"]
-    assert pos.shape == (122, 1) and (pos > 0).all() and (pos < 1.1).all()
 
 
 def test_image_only_object(sequencer, image_only_record):
@@ -136,8 +137,10 @@ def test_begin_token_predicts_first_patch(sequencer, collator, full_record):
     batch = collator([obj])
     for name in NORTH_BANDS:
         begin, _, _ = modality_token_ids(name)
-        shifted = left_shift_mask(batch["modality_masks"][name])
-        begin_pos = (batch["input_ids"][0] == begin).nonzero()[0, 0]
+        mask = batch["modality_masks"][name]
+        shifted = left_shift_mask(mask)
+        begin_pos = mask[0].nonzero()[0, 0] - 1
+        assert batch["input_ids"][0, begin_pos] == begin
         assert shifted[0, begin_pos]  # the band's begin token predicts patch 0
 
 

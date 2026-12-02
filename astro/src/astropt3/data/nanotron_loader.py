@@ -19,6 +19,7 @@ import torch
 import torch.distributed as dist
 
 from ..configuration_astropt3 import AstroPT3Config
+from ..modalities import BOX_DIM, photon_group
 from .echo import echo_draw, validate_echo_factor
 from .hf_listing import share_hats_metadata, share_hf_listing
 from .packing import ObjectSequencer, PackedCollator
@@ -59,12 +60,11 @@ def flatten_packed_batch(batch: dict, config: AstroPT3Config, seq_len: int) -> d
             flat[f"{name}_values"] = torch.empty(
                 (0, modality.input_size), dtype=torch.float32
             )
-            if modality.pos_type == "index":
-                flat[f"{name}_positions"] = torch.empty((0,), dtype=torch.long)
-            else:
-                flat[f"{name}_positions"] = torch.empty(
-                    (0, modality.pos_input_size), dtype=torch.float32
-                )
+            flat[f"{name}_positions"] = (
+                torch.empty((0, BOX_DIM), dtype=torch.float32)
+                if photon_group(modality) is not None
+                else torch.empty((0,), dtype=torch.long)
+            )
     return flat
 
 

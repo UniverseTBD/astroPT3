@@ -36,7 +36,12 @@ def validate_resume(resume_from: Path, model_config: dict) -> int:
     # pi-lens-ignore: unchecked-throwing-call-python -- main reports invalid resume before creating outputs
     saved = json.loads((resume_from / step / "model_config.json").read_text())
     expected_registry = loader.hf_config_from_modalities(model_config["modalities"]).modality_registry()
-    saved_registry = loader.hf_config_from_modalities(saved["modalities"]).modality_registry()
+    try:
+        saved_registry = loader.hf_config_from_modalities(saved["modalities"]).modality_registry()
+    except TypeError as error:
+        raise ValueError(
+            "Checkpoint modalities differ from the selected YAML; use the matching recipe"
+        ) from error
     if expected_registry.modalities != saved_registry.modalities:
         raise ValueError("Checkpoint modalities differ from the selected YAML; use the matching recipe")
     for key, value in model_config.items():
@@ -73,7 +78,7 @@ def prepare_config(
     if "crossmatch_desi" in dataset:
         raise ValueError("crossmatch_desi is removed; use an explicit catalog_stream")
     model = config["model"]["model_config"]
-    hf_config = loader.hf_config_from_modalities(model["modalities"], vocab_size=model.get("vocab_size", 64))
+    hf_config = loader.hf_config_from_modalities(model["modalities"], vocab_size=model.get("vocab_size"))
     dataset["catalog_stream"] = CatalogStream(dataset.get("catalog_stream"), hf_config).spec
     dataset["echo_factor"] = factor
     config["general"]["run"] = output.name

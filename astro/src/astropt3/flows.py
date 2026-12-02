@@ -168,6 +168,8 @@ class JetFormerFlow(nn.Module):
         if not len(values):
             # Empty modalities must still participate in the distributed graph.
             zero = torch.stack([parameter.reshape(-1)[0] for parameter in self.parameters()]).sum() * 0
+            if self.pos_type == "continuous":
+                zero = zero + positions.sum().to(values.dtype) * 0
             return values + zero, values.new_zeros((0,)) + zero
 
         unique_ids, counts = torch.unique_consecutive(object_ids, return_counts=True)

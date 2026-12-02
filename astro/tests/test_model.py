@@ -131,12 +131,15 @@ def test_loss_matches_manual_computation(
         manual = []
         for m in ("legacy_north_g", "spectra"):
             mask = batch["modality_masks"][m]
+            key = single_band_model.module_key(m)
             hidden = out.last_hidden_state[left_shift_mask(mask)]
-            z, logdet = single_band_model.flows[m](
-                batch["modality_values"][m], batch["modality_positions"][m],
+            z, logdet = single_band_model.flow_span(
+                key,
+                batch["modality_values"][m],
+                batch["modality_positions"][m],
                 flow_object_ids(batch["position_ids"], mask),
             )
-            logits_pi, mu, log_sigma = single_band_model.decoders[m](hidden)
+            logits_pi, mu, log_sigma = single_band_model.decoders[key](hidden)
             nll = gmm_nll(z, logits_pi, mu, log_sigma)
             # patch-token NLL divided by input_size (nats per dimension)
             manual.append((nll - logdet).mean() / single_band_model.modality_input_sizes[m])

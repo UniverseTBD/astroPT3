@@ -131,7 +131,7 @@ def test_pre_flow_noise_scores_noisy_values(
     model = AstroPT3Model(config).train(training)
     # Make both the latent and the logdet depend on the flow input.
     with torch.no_grad():
-        for name, param in model.flows[modality].named_parameters():
+        for name, param in model.flows[model.module_key(modality)].named_parameters():
             if name.endswith("out_proj.weight"):
                 param.normal_(std=0.02)
     model.set_jet_noise_frac(frac)

@@ -85,6 +85,59 @@ BAND_REGISTRY: dict[str, tuple[float, float, float]] = {
     "jwst-f444w": (28.9, 0.04, 13.82),
 }
 
+# Physical bandpass and static survey-typical observing conditions for unified 4D
+# conditioning (#119): (lam_eff_A, dlam_A, psf_fwhm_arcsec, noise_sigma).
+# Filter centers/widths come from survey docs (BASS/MzLS, DECam, HSC PDR3, NIRCam);
+# noise_sigma matches the calibrated sky-noise floors in docs/jetformer-flow.md.
+# shortcut: static survey-typical seeing and sky noise; upgrade to per-object
+# psf_fwhm and psfdepth once catalog_stream projects them into image payloads.
+_SURVEY_BAND_4D_METADATA: dict[tuple[str | None, str], tuple[float, float, float, float]] = {
+    # Legacy North: BASS g/r (Bok 2.3m) + MzLS z (Mayall 4m)
+    ("legacy_north", "des-g"): (4770.0, 1480.0, 1.60, 0.21),
+    ("legacy_north", "des-r"): (6380.0, 1420.0, 1.45, 0.37),
+    ("legacy_north", "des-z"): (9180.0, 1480.0, 1.15, 1.08),
+    # Legacy South: DECam g/r/i/z (Blanco 4m)
+    ("legacy_south", "des-g"): (4810.0, 1470.0, 1.29, 0.15),
+    ("legacy_south", "des-r"): (6420.0, 1480.0, 1.18, 0.14),
+    ("legacy_south", "des-i"): (7840.0, 1470.0, 1.11, 0.45),
+    ("legacy_south", "des-z"): (9160.0, 1470.0, 1.07, 0.64),
+    # Default fallbacks keyed by band label alone
+    (None, "des-g"): (4810.0, 1470.0, 1.35, 0.18),
+    (None, "des-r"): (6420.0, 1480.0, 1.25, 0.25),
+    (None, "des-i"): (7840.0, 1470.0, 1.11, 0.45),
+    (None, "des-z"): (9160.0, 1470.0, 1.10, 0.80),
+    # HSC PDR3 (Subaru 8.2m)
+    (None, "hsc-g"): (4754.0, 1390.0, 0.77, 0.15),
+    (None, "hsc-r"): (6222.0, 1500.0, 0.76, 0.20),
+    (None, "hsc-i"): (7761.0, 1550.0, 0.61, 0.32),
+    (None, "hsc-z"): (8908.0, 780.0, 0.68, 0.49),
+    (None, "hsc-y"): (9761.0, 800.0, 0.68, 0.93),
+    # JWST NIRCam (diffraction-limited PSF FWHM)
+    (None, "jwst-f090w"): (9020.0, 1940.0, 0.033, 0.30),
+    (None, "jwst-f115w"): (11540.0, 2250.0, 0.040, 0.30),
+    (None, "jwst-f150w"): (15010.0, 3180.0, 0.050, 0.30),
+    (None, "jwst-f200w"): (19890.0, 4570.0, 0.066, 0.30),
+    (None, "jwst-f277w"): (27620.0, 6830.0, 0.092, 0.30),
+    (None, "jwst-f356w"): (35680.0, 7810.0, 0.116, 0.30),
+    (None, "jwst-f444w"): (44080.0, 10290.0, 0.145, 0.30),
+}
+
+
+def band_4d_metadata(
+    source: str | None, band: str
+) -> tuple[float, float, float, float, float]:
+    """Return ``(pixel_scale_arcsec, lam_eff_A, dlam_A, psf_fwhm_arcsec, noise_sigma)``."""
+    validate_physical_bands([band])
+    meta = _SURVEY_BAND_4D_METADATA.get((source, band)) or _SURVEY_BAND_4D_METADATA.get(
+        (None, band)
+    )
+    if meta is None:
+        raise NotImplementedError(
+            f"4D metadata not registered for source={source!r}, band={band!r}"
+        )
+    _, pixel_scale, _ = BAND_REGISTRY[band]
+    return pixel_scale, *meta
+
 
 # Display-stretched 8-bit RGB composites scaled to [0, 1] skip physical flux
 # calibration (no zeropoint rescale / clamp / arcsinh) and are multiplied by

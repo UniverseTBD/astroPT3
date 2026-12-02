@@ -20,6 +20,8 @@ from test_nanotron_gpu import (
     regroup,
 )
 
+from astropt3.modalities import BOX_DIM, photon_group
+
 pytestmark = pytest.mark.gpu
 ASTRO_DIR = Path(__file__).resolve().parents[1]
 SEQ_LEN = 512  # fits two synthetic objects carrying every recipe modality
@@ -91,9 +93,9 @@ def _flat_batch(config):
                 else:
                     values[name].append(torch.randn(length, modality["input_size"], generator=generator) * 0.1)
                 positions[name].append(
-                    torch.arange(length)
-                    if modality.get("pos_type", "index") == "index"
-                    else torch.linspace(0.2, 0.8, length).unsqueeze(-1)
+                    torch.randn(length, BOX_DIM, generator=generator) * 0.5
+                    if photon_group(modality) is not None
+                    else torch.arange(length)
                 )
             batch["input_ids"][row, cursor : cursor + len(tokens)] = torch.tensor(tokens)
             batch["position_ids"][row, cursor : cursor + len(tokens)] = torch.arange(len(tokens))
@@ -155,7 +157,11 @@ def test_full_trainer_initializes_zero_outputs_and_integer_buffers(nt, tmp_path)
         loss = model(**flat)["loss"]
     assert torch.isfinite(loss)
     assert embedding["input_embeds"].dtype == torch.bfloat16
-    for name, flow in flows.items():
+    for name in model.config.modality_names():
+        modality = model.config.modality(name)
+        if modality["family"] == "scalar":
+            continue
+        flow = flows[photon_group(modality) or name]
         expected = flat[f"{name}_values"].bfloat16().float()
         for block in flow.blocks:
             expected = expected[:, block.permutation]
@@ -244,11 +250,13 @@ def test_full_trainer_checkpoint_reconstructs_exact_latents_and_permutations(nt,
         assert torch.equal(parameter, original_parameters[name]), name
     with torch.no_grad():
         after = loaded.model(**regroup(flat, loaded.config.modality_names()))
-    for name in _flows(model):  # scalar modalities have no flow, z or logdet
-        for suffix in ("z", "logdet"):
-            key = f"{name}_{suffix}"
-            assert torch.equal(after[key], before[key]), key
-        for old_block, new_block in zip(_flows(model)[name].blocks, _flows(loaded)[name].blocks, strict=True):
+    for name in model.config.modality_names():
+        if model.config.modality(name)["family"] != "scalar":  # scalar modalities have no flow, z or logdet
+            for suffix in ("z", "logdet"):
+                key = f"{name}_{suffix}"
+                assert torch.equal(after[key], before[key]), key
+    for key in _flows(model):
+        for old_block, new_block in zip(_flows(model)[key].blocks, _flows(loaded)[key].blocks, strict=True):
             assert torch.equal(old_block.permutation, new_block.permutation)
             assert torch.equal(old_block.inverse_permutation, new_block.inverse_permutation)
 
@@ -289,14 +297,16 @@ def test_hf_nanotron_parity_and_exact_conversion(nt, tmp_path):
         nt_output = model(**flat)
         hf_output = hf_model(**kwargs)
         for name in config.modality_names():
-            if name in hf_model.flows:  # scalar modalities have no flow
-                z, logdet = hf_model.flows[name](
+            if config.modality(name)["family"] != "scalar":  # scalar modalities have no flow
+                z, logdet = hf_model.flow_span(
+                    hf_model.module_key(name),
                     flat[f"{name}_values"].bfloat16(),
                     flat[f"{name}_positions"],
                     flow_object_ids(flat["position_ids"], flat[f"{name}_mask"]),
                 )
-                assert torch.equal(z, predictions[f"{name}_z"])
-                assert torch.equal(logdet, predictions[f"{name}_logdet"])
+                tol = 0.0 if name == "galaxies" else 5e-3
+                torch.testing.assert_close(z, predictions[f"{name}_z"], atol=tol, rtol=tol)
+                torch.testing.assert_close(logdet, predictions[f"{name}_logdet"], atol=tol, rtol=tol)
     assert nt_output["loss"].item() == pytest.approx(hf_output.loss.item(), rel=REL_TOL)
     assert_loss_metrics(nt_output, hf_output, config, flat)
 

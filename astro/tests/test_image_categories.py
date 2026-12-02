@@ -13,7 +13,8 @@ from astropt3.data.nanotron_loader import (
     hf_config_from_modalities,
 )
 from astropt3.data.packing import ObjectSequencer, PackedCollator
-from astropt3.tokenization import PAD_ID
+from astropt3.modalities import BOX_DIM
+from astropt3.tokenization import BOS_ID, PAD_ID, PHOTON_TOKEN_IDS
 
 
 @pytest.fixture(scope="module")
@@ -49,13 +50,14 @@ def test_explicit_spans_follow_labels_not_channel_order(config):
         assert obj.input_ids[indices[0] - 1] == begin
         assert (obj.input_ids[indices] == placeholder).all()
         assert obj.input_ids[indices[-1] + 1] == end
-        assert torch.equal(obj.positions[name], torch.arange(144))
+        assert obj.positions[name].shape == (144, BOX_DIM)
+        assert obj.positions[name].dtype == torch.float32
         payload = north if mod.source == "legacy_north" else hsc
         channel = payload["band"].index(mod.band)
         flux = payload["flux"][channel : channel + 1, :1, :1]
         expected = physical_normalize(flux, [mod.band], divisor=config.image_norm_divisor)
         assert torch.allclose(obj.values[name], expected.reshape(1, 1).expand(144, 64))
-    assert len(set(obj.input_ids.tolist())) == 1 + 3 * len(obj.masks)
+    assert set(obj.input_ids.tolist()) == {BOS_ID, *PHOTON_TOKEN_IDS["photon_2d"]}
 
 
 @pytest.mark.parametrize("label", ["bogus", "rgb-r"])

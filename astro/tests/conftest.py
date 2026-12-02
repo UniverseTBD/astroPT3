@@ -31,7 +31,7 @@ def categorical_label(monkeypatch):
     monkeypatch.setitem(CATEGORICAL, "test_label", 4)
     return {
         "name": "test_label", "family": "scalar", "source": "legacy", "record_keys": ["test_label"],
-        "token_ids": [64, 65, 66], "input_size": 4, "patch_size": 1, "pos_type": "index",
+        "token_ids": [64, 65, 66], "input_size": 4, "patch_size": 1,
         "max_positions": 1, "categories": 4,
     }
 

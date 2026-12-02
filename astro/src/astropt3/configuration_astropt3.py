@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from transformers.models.smollm3.configuration_smollm3 import SmolLM3Config
 
-from .data.band_registry import _DIV_FACTOR
+from .data.band_registry import _DIV_FACTOR, band_4d_metadata
 from .data.spectral import _DIV_FACTOR as _SPECTRA_DIV_FACTOR
-from .modalities import ModalityRegistry
+from .data.spectral import spectrum_4d_metadata
+from .modalities import ModalityRegistry, photon_group
 from .tokenization import (
     assign_modality_token_ids,
     modality_token_ids,
@@ -25,7 +26,6 @@ def _legacy_bands(source: str, record_key: str, bands: str) -> list[dict]:
             "token_ids": list(modality_token_ids(name)),
             "input_size": 64,
             "patch_size": 8,
-            "pos_type": "index",
             "max_positions": 144,
         }
         for band in bands
@@ -41,19 +41,16 @@ DEFAULT_MODALITIES = [
         "name": "spectra",
         "input_size": 64,
         "patch_size": 64,
-        "pos_type": "continuous",
-        "pos_input_size": 1,
         "max_positions": 256,
         "family": "spectrum",
         "source": "desi",
         "record_keys": ["spectrum"],
-        "token_ids": [5, 6, 7],
+        "token_ids": list(modality_token_ids("spectra")),
     },
     {
         "name": "Z",
         "input_size": 1,
         "patch_size": 1,
-        "pos_type": "index",
         "max_positions": 1,
         "family": "scalar",
         "source": "desi",
@@ -64,7 +61,6 @@ DEFAULT_MODALITIES = [
         "name": "ebv",
         "input_size": 1,
         "patch_size": 1,
-        "pos_type": "index",
         "max_positions": 1,
         "family": "scalar",
         "source": "legacy",
@@ -77,7 +73,6 @@ DEFAULT_MODALITIES = [
         "name": "photometry",
         "input_size": 3,
         "patch_size": 1,
-        "pos_type": "index",
         "max_positions": 1,
         "family": "scalar",
         "source": "legacy",
@@ -113,7 +108,28 @@ def complete_modalities(modalities: list[dict] | None) -> list[dict]:
         completed.append(modality)
     completed = assign_modality_token_ids(completed)
     ModalityRegistry(completed)
+    validate_photon_modalities(completed)
     return completed
+
+
+def validate_photon_modalities(modalities: list[dict]) -> None:
+    """Validate that shared 4D photon groups have compatible patch dims and 4D metadata."""
+    group_shapes: dict[str, tuple[int, int]] = {}
+    for modality in modalities:
+        group = photon_group(modality)
+        if group is None:
+            continue
+        shape = (modality["input_size"], modality["patch_size"])
+        if group in group_shapes and group_shapes[group] != shape:
+            raise ValueError(
+                f"all {group!r} modalities must share (input_size, patch_size); "
+                f"got {group_shapes[group]} vs {shape} on {modality['name']!r}"
+            )
+        group_shapes[group] = shape
+        if group == "photon_2d":
+            band_4d_metadata(modality.get("source"), modality["band"])
+        elif group == "photon_1d":
+            spectrum_4d_metadata(modality["source"])
 
 
 class AstroPT3Config(SmolLM3Config):

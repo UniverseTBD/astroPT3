@@ -14,6 +14,7 @@ import torch
 
 from ..data.packing import ObjectSeq, PackedCollator
 from ..tokenization import BOS_ID, PAD_ID
+from . import move_batch
 
 
 def _float_value(value) -> float:
@@ -98,20 +99,7 @@ def embed_objects(
     features = []
     for i in range(0, len(objects), objects_per_batch):
         batch = collator(objects[i : i + objects_per_batch])
-        kwargs = {
-            k: (
-                {
-                    kk: vv.to(
-                        device=device, dtype=dtype if vv.is_floating_point() else None
-                    )
-                    for kk, vv in v.items()
-                }
-                if isinstance(v, dict)
-                else v.to(device)
-            )
-            for k, v in batch.items()
-        }
-        out = model(**kwargs, compute_loss=False, output_hidden_states=True)
+        out = model(**move_batch(batch, device, dtype), compute_loss=False, output_hidden_states=True)
         hidden = out.hidden_states[central]  # [B, T, H]
         input_ids = batch["input_ids"]
         mask = batch["modality_masks"].get(pool_modality)

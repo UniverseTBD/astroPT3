@@ -40,48 +40,44 @@ model:
     jetformer_flow_heads: 8
     modalities:
       - {name: legacy_north_g, family: image, source: legacy_north,
-         record_keys: [image], band: des-g, token_ids: [160, 161, 162],
+         record_keys: [image], band: des-g, token_ids: [220, 221, 222],
          input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: legacy_north_r, family: image, source: legacy_north,
-         record_keys: [image], band: des-r, token_ids: [163, 164, 165],
+         record_keys: [image], band: des-r, token_ids: [220, 221, 222],
          input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: legacy_north_z, family: image, source: legacy_north,
-         record_keys: [image], band: des-z, token_ids: [166, 167, 168],
+         record_keys: [image], band: des-z, token_ids: [220, 221, 222],
          input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - name: spectra
         family: spectrum
         source: desi
         record_keys: [spectrum]
-        token_ids: [5, 6, 7]
+        token_ids: [223, 224, 225]
         input_size: 64
         patch_size: 64
-        pos_type: continuous
-        pos_input_size: 1
         max_positions: 256
       - name: sdss_spectra
         family: spectrum
         source: sdss
         record_keys: [spectrum_sdss]
-        token_ids: [17, 18, 19]
+        token_ids: [223, 224, 225]
         input_size: 64
         patch_size: 64
-        pos_type: continuous
-        pos_input_size: 1
         max_positions: 256
       - {name: hsc_g, family: image, source: hsc,
-         record_keys: [hsc_image], band: hsc-g, token_ids: [181, 182, 183],
+         record_keys: [hsc_image], band: hsc-g, token_ids: [220, 221, 222],
          input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: hsc_r, family: image, source: hsc,
-         record_keys: [hsc_image], band: hsc-r, token_ids: [184, 185, 186],
+         record_keys: [hsc_image], band: hsc-r, token_ids: [220, 221, 222],
          input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: hsc_i, family: image, source: hsc,
-         record_keys: [hsc_image], band: hsc-i, token_ids: [187, 188, 189],
+         record_keys: [hsc_image], band: hsc-i, token_ids: [220, 221, 222],
          input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: hsc_z, family: image, source: hsc,
-         record_keys: [hsc_image], band: hsc-z, token_ids: [190, 191, 192],
+         record_keys: [hsc_image], band: hsc-z, token_ids: [220, 221, 222],
          input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: hsc_y, family: image, source: hsc,
-         record_keys: [hsc_image], band: hsc-y, token_ids: [193, 194, 195],
+         record_keys: [hsc_image], band: hsc-y, token_ids: [220, 221, 222],
          input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
       - {name: galaxies, family: image, source: galaxies_with_hats,
          record_keys: [galaxy_image], image_format: rgb, token_ids: [23, 24, 25],
@@ -93,7 +89,6 @@ model:
         token_ids: [8, 9, 10]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: ebv
         family: scalar
@@ -102,7 +97,6 @@ model:
         token_ids: [11, 12, 13]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: photometry
         family: scalar
@@ -111,7 +105,6 @@ model:
         token_ids: [14, 15, 16]
         input_size: 3
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_redshift
         family: scalar
@@ -120,7 +113,6 @@ model:
         token_ids: [26, 27, 28]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_mass_med_photoz
         family: scalar
@@ -129,7 +121,6 @@ model:
         token_ids: [29, 30, 31]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_total_sfr_median
         family: scalar
@@ -138,7 +129,6 @@ model:
         token_ids: [32, 33, 34]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_total_ssfr_median
         family: scalar
@@ -147,7 +137,6 @@ model:
         token_ids: [35, 36, 37]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: fiberflux
         family: scalar
@@ -156,7 +145,6 @@ model:
         token_ids: [196, 197, 198]
         input_size: 3
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: psfdepth
         family: scalar
@@ -165,7 +153,6 @@ model:
         token_ids: [199, 200, 201]
         input_size: 3
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: sdss_Z
         family: scalar
@@ -174,7 +161,6 @@ model:
         token_ids: [202, 203, 204]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: sdss_vdisp
         family: scalar
@@ -183,7 +169,6 @@ model:
         token_ids: [205, 206, 207]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: hsc_cmodel_mag
         family: scalar
@@ -192,7 +177,6 @@ model:
         token_ids: [208, 209, 210]
         input_size: 5
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: hsc_shape
         family: scalar
@@ -201,7 +185,6 @@ model:
         token_ids: [56, 57, 58]
         input_size: 3
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: hsc_psf_shape
         family: scalar
@@ -210,7 +193,6 @@ model:
         token_ids: [59, 60, 61]
         input_size: 3
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_gz_smooth-or-featured
         family: scalar
@@ -219,7 +201,6 @@ model:
         token_ids: [64, 65, 66]
         input_size: 2
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_gz_disk-edge-on
         family: scalar
@@ -228,7 +209,6 @@ model:
         token_ids: [67, 68, 69]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_gz_has-spiral-arms
         family: scalar
@@ -237,7 +217,6 @@ model:
         token_ids: [70, 71, 72]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_gz_bar
         family: scalar
@@ -246,7 +225,6 @@ model:
         token_ids: [73, 74, 75]
         input_size: 2
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_gz_bulge-size
         family: scalar
@@ -255,7 +233,6 @@ model:
         token_ids: [76, 77, 78]
         input_size: 4
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_gz_how-rounded
         family: scalar
@@ -264,7 +241,6 @@ model:
         token_ids: [79, 80, 81]
         input_size: 2
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_gz_edge-on-bulge
         family: scalar
@@ -273,7 +249,6 @@ model:
         token_ids: [82, 83, 84]
         input_size: 2
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_gz_spiral-winding
         family: scalar
@@ -282,7 +257,6 @@ model:
         token_ids: [85, 86, 87]
         input_size: 2
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_gz_spiral-arm-count
         family: scalar
@@ -291,7 +265,6 @@ model:
         token_ids: [88, 89, 90]
         input_size: 5
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_gz_merging
         family: scalar
@@ -300,7 +273,6 @@ model:
         token_ids: [91, 92, 93]
         input_size: 3
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_est_petro_th50
         family: scalar
@@ -309,7 +281,6 @@ model:
         token_ids: [94, 95, 96]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_sersic_n
         family: scalar
@@ -318,7 +289,6 @@ model:
         token_ids: [97, 98, 99]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_sersic_ba
         family: scalar
@@ -327,7 +297,6 @@ model:
         token_ids: [100, 101, 102]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_petro_radius
         family: scalar
@@ -336,7 +305,6 @@ model:
         token_ids: [103, 104, 105]
         input_size: 2
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_nsa_mag
         family: scalar
@@ -345,7 +313,6 @@ model:
         token_ids: [106, 107, 108]
         input_size: 4
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_logMH
         family: scalar
@@ -354,7 +321,6 @@ model:
         token_ids: [109, 110, 111]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_W50
         family: scalar
@@ -363,7 +329,6 @@ model:
         token_ids: [112, 113, 114]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_fibre_sfr_median
         family: scalar
@@ -372,7 +337,6 @@ model:
         token_ids: [115, 116, 117]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_fibre_ssfr_median
         family: scalar
@@ -381,7 +345,6 @@ model:
         token_ids: [118, 119, 120]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_ssfr_med_photoz
         family: scalar
@@ -390,7 +353,6 @@ model:
         token_ids: [121, 122, 123]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: provabgs_LOG_MSTAR
         family: scalar
@@ -399,7 +361,6 @@ model:
         token_ids: [124, 125, 126]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: provabgs_Z_MW
         family: scalar
@@ -408,7 +369,6 @@ model:
         token_ids: [127, 128, 129]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: provabgs_TAGE_MW
         family: scalar
@@ -417,7 +377,6 @@ model:
         token_ids: [130, 131, 132]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: provabgs_AVG_SFR
         family: scalar
@@ -426,7 +385,6 @@ model:
         token_ids: [133, 134, 135]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: provabgs_MAG_W1
         family: scalar
@@ -435,7 +393,6 @@ model:
         token_ids: [136, 137, 138]
         input_size: 1
         patch_size: 1
-        pos_type: index
         max_positions: 1
       - name: gwh_petro_ba
         family: scalar
@@ -444,7 +401,6 @@ model:
         token_ids: [139, 140, 141]
         input_size: 2
         patch_size: 1
-        pos_type: index
         max_positions: 1
     spiral: true # center-outward image patch order (ADR 0004)
     hidden_size: 512
