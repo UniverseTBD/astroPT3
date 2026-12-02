@@ -364,6 +364,37 @@ def test_best_fit_exact_fit_retires_without_evicting_open_rows(tiny_config):
         assert torch.equal(flushed[0][key], expected[key])
 
 
+def test_best_fit_prefers_fuller_newer_row_and_breaks_ties_oldest_first(tiny_config, monkeypatch):
+    def pack(lengths):
+        stream = PackedMicroBatches(tiny_config, 2, 500, catalog_stream=TINY_CATALOG_STREAM)
+        objects = [
+            ObjectSeq(
+                input_ids=torch.tensor([BOS_ID, *([2 + i] * (length - 1))], dtype=torch.long),
+                masks={}, values={}, positions={}, object_id=f"obj-{i}",
+            )
+            for i, length in enumerate(lengths)
+        ]
+        monkeypatch.setattr(stream.sequencer, "build", lambda record, *, epoch=0: objects[record["i"]])
+        batches = list(stream._pack_records(({"i": i} for i in range(len(lengths))), flush_tail=True))
+        return stream, objects, batches
+
+    # 100 fits both row 0 (200) and row 1 (350); best-fit picks row 1 so 300 exact-fills row 0.
+    stream, objs, batches = pack([200, 350, 100, 300])
+    assert len(batches) == 1
+    expected = nanotron_loader.flatten_packed_batch(
+        stream.collator.collate_rows([[objs[0], objs[3]], [objs[1], objs[2]]]), tiny_config, 500
+    )
+    assert torch.equal(batches[0]["input_ids"], expected["input_ids"])
+
+    # Equal-fill tie (both at 300) goes to the oldest open row (row 0).
+    stream, objs, batches = pack([300, 300, 100])
+    assert len(batches) == 1
+    expected = nanotron_loader.flatten_packed_batch(
+        stream.collator.collate_rows([[objs[0], objs[2]], [objs[1]]]), tiny_config, 500
+    )
+    assert torch.equal(batches[0]["input_ids"], expected["input_ids"])
+
+
 def test_best_fit_packing_utilization_and_anchor_accounting(tiny_config, monkeypatch, tmp_path):
     import random
 
