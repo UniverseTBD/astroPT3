@@ -23,10 +23,13 @@ from astropt3.generation import generate, reconstruct
 from astropt3.modalities import (
     BOX_DIM,
     build_modality_inputs,
+    compute_modality_losses,
     embed_modalities,
     gmm_nll,
     left_shift_mask,
     make_4d_boxes,
+    modality_plan,
+    unpack_gmm_params,
 )
 from astropt3.tokenization import (
     antispiralise,
@@ -356,6 +359,21 @@ def test_eval_preserves_float32_4d_boxes_under_bfloat16():
     assert np.isfinite(evaluate(model, batches=[batch])["loss"])
     assert all(dt == torch.float32 for dt in seen_dtypes["pos"].values())
     assert all(dt == torch.bfloat16 for dt in seen_dtypes["val"].values())
+
+
+def test_bfloat16_gmm_loss_matches_nanotron_fp32():
+    torch.manual_seed(0)
+    cfg = _tiny_4d_config({"legacy_north_g"})
+    plan = modality_plan(cfg.modalities)
+    k, d = cfg.jetformer_gmm_k, plan.input_sizes["legacy_north_g"]
+    raw = torch.randn(16, k * (1 + 2 * d), dtype=torch.bfloat16)
+    targets = {"legacy_north_g": torch.randn(16, d, dtype=torch.float32)}
+    logdets = {"legacy_north_g": torch.full((16,), 180.0, dtype=torch.float32)}
+    hf = compute_modality_losses(plan, {"legacy_north_g": unpack_gmm_params(raw, k, d)}, targets, logdets)
+    nt = compute_modality_losses(plan, {"legacy_north_g": raw}, targets, logdets, gmm_k=k)
+    assert hf["modality_losses"]["legacy_north_g"].dtype == torch.float32
+    assert torch.equal(hf["loss"], nt["loss"])
+    assert torch.equal(hf["modality_losses"]["legacy_north_g"], nt["modality_losses"]["legacy_north_g"])
 
 
 def test_echo_rejects_overlapping_masks_and_preserves_empty_4d_positions():

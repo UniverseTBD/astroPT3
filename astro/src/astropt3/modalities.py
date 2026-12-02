@@ -618,19 +618,17 @@ def compute_modality_losses(
                 predictions[name] = torch.softmax(logits, dim=-1)
         else:
             if isinstance(pred, tuple):
-                logits_pi, mu, log_sigma = pred
-                target = targets[name].to(mu.dtype)
+                logits_pi, mu, log_sigma = (t.float() for t in pred)
             else:
                 k = scalar_gmm_k if is_scalar else gmm_k
                 logits_pi, mu, log_sigma = unpack_gmm_params(pred.float(), k, plan.input_sizes[name])
-                target = targets[name].float()
-            token_loss = gmm_nll(target, logits_pi, mu, log_sigma)
+            token_loss = gmm_nll(targets[name].float(), logits_pi, mu, log_sigma)
             if not is_scalar:
-                token_loss = token_loss - logdets[name].to(token_loss.dtype)
+                token_loss = token_loss - logdets[name].float()
             if return_predictions:
                 predictions[name] = (torch.softmax(logits_pi, dim=-1).unsqueeze(-1) * mu).sum(dim=-2)
 
-        token_sum = token_loss.float().sum()
+        token_sum = token_loss.sum()
         sums.append(token_sum.detach())
         modality_losses[name] = token_loss.mean()
         family = family_map[name]
