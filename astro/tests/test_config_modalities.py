@@ -124,5 +124,5 @@ def test_recipes_share_alpha_noise_and_validation_panel(path):
         for m in model["modalities"]
         if "pre_flow_noise_max" in m
     } == {"galaxies": 0.20}
-    assert raw["tokens"]["validation_objects"] == 256
+    assert raw["tokens"]["validation_objects"] == 1024
     assert raw["tokens"]["val_check_interval"] == 100

@@ -169,7 +169,7 @@ reconstruct `lm_loss`; exact-likelihood losses can be negative.
 
 ## 6. Held-out validation and checkpoint evaluation
 
-Every shipped training recipe scores a fixed panel of 256 unique held-out objects every 100
+Every shipped training recipe scores a fixed panel of 1024 unique held-out objects every 100
 completed optimizer steps, including on resume. Set `tokens.validation_objects: 0`
 to disable it. The panel has its own
 [pinned catalog spec](../src/astropt3/data/validation_catalogs.yaml), fixed seed,

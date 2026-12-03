@@ -14,7 +14,7 @@ from .packing import ObjectSequencer, PackedCollator
 
 PANEL_FILENAME = "validation-panel.json"
 PANEL_SEED = 76
-_ROWS_PER_DRAW = 32
+_ROWS_PER_DRAW = 128
 # Few full replays: the other ranks wait at most 30 minutes for rank zero.
 _RETRIES = 2
 
