@@ -364,6 +364,24 @@ def test_best_fit_exact_fit_retires_without_evicting_open_rows(tiny_config):
         assert torch.equal(flushed[0][key], expected[key])
 
 
+def test_best_fit_emits_old_rows_even_when_newer_rows_keep_filling(tiny_config, monkeypatch):
+    stream = PackedMicroBatches(tiny_config, 2, 542, catalog_stream=TINY_CATALOG_STREAM)
+    lengths = [147, 147] + [271] * 10
+
+    def build(record, *, epoch=0):
+        index = record["index"]
+        ids = torch.full((lengths[index],), 1000 + index, dtype=torch.long)
+        ids[0] = BOS_ID
+        return ObjectSeq(input_ids=ids, masks={}, values={}, positions={}, object_id=str(index))
+
+    monkeypatch.setattr(stream.sequencer, "build", build)
+    monkeypatch.setattr(stream, "_open_records", lambda worker: ({"index": i} for i in range(len(lengths))))
+    batches = [batch["input_ids"][batch["position_ids"] == 1].tolist() for batch in stream]
+    # The 271-token objects never fit the first row but fill newer rows in pairs.
+    assert {1000, 1001} <= set(batches[0] + batches[1])
+    assert sorted(obj for batch in batches for obj in batch) == list(range(1000, 1000 + len(lengths)))
+
+
 def test_best_fit_prefers_fuller_newer_row_and_breaks_ties_oldest_first(tiny_config, monkeypatch):
     def pack(lengths):
         stream = PackedMicroBatches(tiny_config, 2, 500, catalog_stream=TINY_CATALOG_STREAM)

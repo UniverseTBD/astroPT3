@@ -279,6 +279,7 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         # flushing all `micro_batch_size` rows together when one large object arrives.
         open_rows: list[tuple[list, int, dict[str, dict[str, int]]]] = []
         ready_rows: list[tuple[list, int, dict[str, dict[str, int]]]] = []
+        waiting_rows = 0  # Oldest open rows passed over at the last emission.
         track_anchors = telemetry_dir() is not None
         expected_shape = (self.micro_batch_size, self.seq_len)
 
@@ -339,15 +340,23 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
                     if new_used == self.seq_len:
                         ready_rows.append((row_objs, new_used, row_anchors))
                         open_rows.pop(best_index)
+                        if best_index < waiting_rows:
+                            waiting_rows -= 1
                     else:
                         open_rows[best_index] = (row_objs, new_used, row_anchors)
                 else:
                     if len(open_rows) == self.micro_batch_size:
                         ready_rows.append(open_rows.pop(0))
+                        waiting_rows = max(0, waiting_rows - 1)
                     row_anchors = {}
                     record_anchor(row_anchors, anchor, length)
                     open_rows.append(([obj], length, row_anchors))
             while len(ready_rows) >= self.micro_batch_size:
+                if waiting_rows:
+                    ready_rows[:0] = open_rows[:waiting_rows]
+                    del open_rows[:waiting_rows]
+                # Finite draws already retire all rows at their boundary.
+                waiting_rows = 0 if flush_tail else len(open_rows)
                 yield emit(ready_rows[: self.micro_batch_size])
                 del ready_rows[: self.micro_batch_size]
 
