@@ -5,7 +5,7 @@ This file provides guidance to Agents when working with code in this repository.
 ## What this repo is
 
 AstroPTv3: a from-scratch suite of multimodal astronomical foundation models
-(70M–12B, Pythia-mirrored) — a SmolLM3 decoder body fed continuous image/
+(15M–12B, alpha-2 ladder with Pythia-style checkpointing) — a SmolLM3 decoder body fed continuous image/
 spectra patch tokens with per-modality regression heads, pretrained on the
 Multimodal Universe. The repo is a fork of `huggingface/smollm`: `text/`,
 `vision/`, `tools/` are **read-only upstream reference**; all project code

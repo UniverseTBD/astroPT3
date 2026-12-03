@@ -250,6 +250,6 @@ Pythia-style, adapted to a smaller corpus:
 
 ## Roadmap context
 
-Current work is on the 70M multimodal pilot, ahead of full size-ladder
+Current work is on the 85M multimodal pilot, ahead of full size-ladder
 scale-up. See [`../EXPERIMENTS.md`](../EXPERIMENTS.md) for experiment results and
 loader measurements.

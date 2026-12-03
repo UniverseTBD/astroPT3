@@ -1,6 +1,6 @@
 """Train YAML-configured MMU modalities on one GPU.
 
---config-file selects a complete Nanotron YAML; the default is the 70M recipe.
+--config-file selects a complete Nanotron YAML; the default is the 85M recipe.
 Ladder recipes run at DP=1 here (same per-GPU workload, smaller global batch). --output must be a new directory. --max-steps bounds a startup
 check without changing the configured schedule. --resume-from restores model,
 optimizer, scheduler and RNG, not a data cursor; use the same model recipe.

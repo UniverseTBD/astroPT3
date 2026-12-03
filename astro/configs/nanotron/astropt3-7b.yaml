@@ -647,6 +647,7 @@ tokens:
   micro_batch_size: 4
   batch_accumulation_per_replica: 4
   val_check_interval: 100
+  validation_objects: 1024
   limit_val_batches: 0 # eval never runs in the trainer (ADR 0015 defers
   limit_test_batches: 0 # source-backed val/probe sweeps)
 checkpoints:

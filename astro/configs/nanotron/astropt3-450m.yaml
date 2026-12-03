@@ -463,7 +463,7 @@ parallelism:
   pp_engine: 1f1b
   tp_mode: ALL_REDUCE # required: modality modules are TP-replicated
   tp_linear_async_communication: false
-  recompute_layer: true # the 410M flows only fit one GPU's per-rank workload with it
+  recompute_layer: true # the 450M flows only fit one GPU's per-rank workload with it
 data_stages:
   - name: multimodal
     start_training_step: 1
@@ -647,6 +647,7 @@ tokens:
   micro_batch_size: 16
   batch_accumulation_per_replica: 1
   val_check_interval: 100
+  validation_objects: 1024
   limit_val_batches: 0 # eval never runs in the trainer (ADR 0015 defers
   limit_test_batches: 0 # source-backed val/probe sweeps)
 checkpoints:
