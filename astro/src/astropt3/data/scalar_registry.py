@@ -8,8 +8,9 @@ trained on. Unknown scalar names raise.
 - ``Z``          -> ``log(1 + z)``: the standard photometric-redshift working
                     variable; errors become naturally fractional, so a
                     predicted sigma reads as the literature's ``dz/(1+z)``.
-- ``ebv``        -> ``ebv / 0.1``: fixed knee putting typical Galactic
-                    extinction at O(1) (band-registry philosophy).
+- ``ebv``        -> ``arcsinh(ebv / 0.1)``: fixed knee putting typical Galactic
+                    extinction at O(1) while compressing high-extinction
+                    Galactic-plane tails logarithmically.
 - ``photometry`` -> ``arcsinh(f / 0.01 nMgy)`` per band: literally the band
                     registry's image transform, so aperture photometry and
                     image pixels live in the same units.
@@ -55,6 +56,14 @@ def _photometry_inv(x: torch.Tensor) -> torch.Tensor:
     return torch.sinh(x) * _DIV_FACTOR
 
 
+def _ebv_fwd(x: torch.Tensor) -> torch.Tensor:
+    return torch.arcsinh(x / _EBV_DIV)
+
+
+def _ebv_inv(x: torch.Tensor) -> torch.Tensor:
+    return torch.sinh(x) * _EBV_DIV
+
+
 # name -> (forward, inverse); both operate elementwise on tensors
 SCALAR_TRANSFORMS = {
     "Z": (torch.log1p, torch.expm1),
@@ -67,10 +76,10 @@ SCALAR_TRANSFORMS = {
     ),
     "provabgs_TAGE_MW": (lambda x: x / 10.0, lambda x: x * 10.0),
     "provabgs_AVG_SFR": (torch.asinh, torch.sinh),
-    "ebv": (lambda x: x / _EBV_DIV, lambda x: x * _EBV_DIV),
+    "ebv": (_ebv_fwd, _ebv_inv),
     "photometry": (_photometry_fwd, _photometry_inv),
     # DR10 South Tractor columns: the same SFD map and nMgy, plus the i band
-    "legacy_south_ebv": (lambda x: x / _EBV_DIV, lambda x: x * _EBV_DIV),
+    "legacy_south_ebv": (_ebv_fwd, _ebv_inv),
     "legacy_south_photometry": (_photometry_fwd, _photometry_inv),
     # ADR 0014 A8 — free scalars from rows already on the wire. Knees are
     # published units, never corpus fits; the percentiles in A8 are shown only
