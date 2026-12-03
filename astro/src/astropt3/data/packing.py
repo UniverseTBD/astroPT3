@@ -393,7 +393,7 @@ class PackedCollator:
     def collate_rows(self, rows: list[list[ObjectSeq]]) -> dict:
         """Collate rows the caller has already formed.
 
-        The streaming loader fills the emptiest row first, unlike the
+        The streaming loader packs rows best-fit across an open pool, unlike the
         sequential greedy packing in __call__, so it supplies rows directly.
         """
         for row in rows:
