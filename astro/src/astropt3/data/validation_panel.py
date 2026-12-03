@@ -19,6 +19,16 @@ _ROWS_PER_DRAW = 128
 _RETRIES = 2
 
 
+def _hsc_anchor_spec(spec):
+    """Derive an HSC-anchored spec from ``validation_catalogs.yaml`` keeping all partners."""
+    hsc = next((c for c in spec["catalogs"] if c["name"] == "hsc"), None)
+    if hsc is None:
+        return None
+    anchors = [{k: v for k, v in a.items() if k != "draw_weight"} for a in spec["anchors"]]
+    partners = [c for c in spec["catalogs"] if c["name"] != "hsc"]
+    return {**spec, "anchors": [{**hsc, "draw_weight": 1}], "catalogs": [*anchors, *partners]}
+
+
 def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
     """Load one fixed sample and pack all rows, including the last partial batch."""
     config = hf_config_from_modalities(
@@ -28,22 +38,42 @@ def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
         spectra_norm_divisor=model_config.spectra_norm_divisor,
     )
     spec = yaml.safe_load(Path(__file__).with_name("validation_catalogs.yaml").read_text())
-    stream = CatalogStream(spec, config)
+    registry = config.modality_registry()
+    has_hsc = any(registry.get_config(name).source == "hsc" for name in registry.names())
+    hsc_objects = min(_ROWS_PER_DRAW, objects // 8) if has_hsc else 0
+    if hsc_objects and (hsc_spec := _hsc_anchor_spec(spec)) is not None:
+        streams = [
+            (CatalogStream(spec, config), objects - hsc_objects, _ROWS_PER_DRAW, None),
+            # Outer joins emit unmatched partner rows inside HSC pixels; keep only rows with HSC imagery.
+            (CatalogStream(hsc_spec, config), objects, _ROWS_PER_DRAW * 4, hsc_spec["anchors"][0]["record_key"]),
+        ]
+    else:
+        streams = [(CatalogStream(spec, config), objects, _ROWS_PER_DRAW, None)]
     sequencer = ObjectSequencer(config)
     for attempt in range(_RETRIES + 1):
         panel = {}
+        seen_sources = set()
         try:
-            # Bound the scan if the footprint is sparse or objects repeat across draws.
-            with closing(stream.draws(seed=PANEL_SEED, rank=0, worker_id=0, rows_per_draw=_ROWS_PER_DRAW)) as draws:
-                for _, records in islice(draws, objects):
-                    for record in records:
-                        object_id = record["object_id"]
-                        if object_id not in panel:
+            for stream, target, draw_rows, require_key in streams:
+                # Bound the scan if the footprint is sparse or objects repeat across draws.
+                limit = max(target - len(panel), 1)
+                with closing(stream.draws(seed=PANEL_SEED, rank=0, worker_id=0, rows_per_draw=draw_rows)) as draws:
+                    for _, records in islice(draws, limit):
+                        for record in records:
+                            if require_key and record.get(require_key) is None:
+                                continue
+                            object_id = record["object_id"]
+                            source_keys = set((record.get("source_ids") or {}).items())
+                            if object_id in panel or (source_keys & seen_sources):
+                                continue
                             panel[object_id] = sequencer.build(record, epoch=PANEL_SEED)
-                        if len(panel) == objects:
+                            seen_sources.update(source_keys)
+                            if len(panel) == target:
+                                break
+                        if len(panel) == target:
                             break
-                    if len(panel) == objects:
-                        break
+                if len(panel) != target:
+                    break
             break
         except Exception as error:
             # A fresh stream replays the same draws from the start; the manifest catches drift.

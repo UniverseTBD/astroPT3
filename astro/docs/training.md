@@ -174,6 +174,9 @@ completed optimizer steps, including on resume. Set `tokens.validation_objects: 
 to disable it. The panel has its own
 [pinned catalog spec](../src/astropt3/data/validation_catalogs.yaml), fixed seed,
 and `split: validation`; it does not use the training seed, stream, or echo mix.
+When the model includes HSC modalities, `load_validation_panel` reserves one
+HSC-anchored draw (`min(128, objects // 8)` objects, joined with `legacy_south`
+and all partners) so HSC bands and scalars are always covered.
 Use the same modalities and tokenization when comparing curves.
 
 Rank zero streams the panel from HF once at startup, replaying the whole load
