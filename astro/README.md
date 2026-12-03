@@ -9,8 +9,8 @@
 # AstroPTv3
 
 AstroPTv3 is a from-scratch suite of astronomical foundation
-model configurations spanning 70M–12B parameters. Its Pythia-mirrored sizes
-and checkpoint schedule support a research question: **how does learning from
+model configurations spanning 15M–12B parameters. Its scaling ladder
+and Pythia-style checkpoint schedule support a research question: **how does learning from
 continuous sky-survey measurements change as model size and training progress
 increase?** The size ladder is an experimental design, not a claim that every
 size has been trained or evaluated.
@@ -30,13 +30,13 @@ are hosted in the
 
 ## Astronomy pilot
 
-The [default 70M recipe](configs/nanotron/astropt3-70m.yaml) streams
+The [default 85M recipe](configs/nanotron/astropt3-85m.yaml) streams
 [Multimodal Universe](https://huggingface.co/collections/UniverseTBD/multimodal-universe-hats)
 Legacy Survey North, DR10 South and HSC Wide image bands, DESI and SDSS spectra,
 [galaxies-with-hats](https://huggingface.co/datasets/Smith42/galaxies-with-hats)
 RGB images, and 42 scalar modalities including PROVABGS and Galaxy Zoo vote
-fractions. Every rung of the Pythia ladder
-(`astropt3-{70m…12b}.yaml`) trains the same modalities. All training recipes use YAML-configured catalog streams and
+fractions. Every rung of the scaling ladder
+(`astropt3-{15m…12b}.yaml`) trains the same modalities. All training recipes use YAML-configured catalog streams and
 modality lists; N-modal training is the normal path. New physical survey
 calibrations still require code.
 

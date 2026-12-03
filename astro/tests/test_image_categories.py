@@ -18,7 +18,7 @@ from astropt3.tokenization import PAD_ID
 
 @pytest.fixture(scope="module")
 def config():
-    path = Path(__file__).resolve().parents[1] / "configs/nanotron/astropt3-70m.yaml"
+    path = Path(__file__).resolve().parents[1] / "configs/nanotron/astropt3-85m.yaml"
     model = yaml.safe_load(path.read_text())["model"]["model_config"]
     return hf_config_from_modalities(model["modalities"], vocab_size=model["vocab_size"])
 

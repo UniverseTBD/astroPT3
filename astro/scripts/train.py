@@ -1,6 +1,6 @@
 """Train YAML-configured MMU modalities on one GPU.
 
---config-file selects a complete Nanotron YAML; the default is the 70M recipe.
+--config-file selects a complete Nanotron YAML; the default is the 85M recipe.
 Ladder recipes run at DP=1 here (same per-GPU workload, smaller global batch). --output must be a new directory. --max-steps bounds a startup
 check without changing the configured schedule. --resume-from restores model,
 optimizer, scheduler and RNG, not a data cursor; use the same model recipe.
@@ -28,7 +28,7 @@ from astropt3.data.catalog_stream import CatalogStream
 from astropt3.data.echo import validate_echo_factor
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG = REPO / "astro/configs/nanotron/astropt3-70m.yaml"
+DEFAULT_CONFIG = REPO / "astro/configs/nanotron/astropt3-85m.yaml"
 
 
 def validate_resume(resume_from: Path, model_config: dict) -> int:

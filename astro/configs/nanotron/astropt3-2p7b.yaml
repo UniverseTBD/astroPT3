@@ -1,17 +1,17 @@
-# AstroPT3 160M multimodal pretraining (Pythia-mirrored size; recipe: 32 GPUs,
-# TP=1, DP=32, ZeRO-1 — see astro/EXPERIMENTS.md Part I parallelism table).
+# AstroPT3 2.7B multimodal pretraining (alpha-2 ladder #113; recipe: 64 GPUs,
+# TP=2, DP=32, ZeRO-1 — see astro/EXPERIMENTS.md Part I parallelism table).
 #
-#   sbatch --nodes=4 astro/scripts/launch_slurm.sbatch \
-#       astro/configs/nanotron/astropt3-160m.yaml
+#   sbatch --nodes=8 astro/scripts/launch_slurm.sbatch \
+#       astro/configs/nanotron/astropt3-2p7b.yaml
 #
-# GBS = dp(32) x mbs(16) x acc(1) x seq(4096) = 2.10M tokens/step.
+# GBS = dp(32) x mbs(8) x acc(2) x seq(4096) = 2.10M tokens/step.
 # Dry-run 100 steps at the target topology first (see the sbatch header).
 # For a smaller box, scale `parallelism.dp` down and
 # `batch_accumulation_per_replica` up to keep GBS.
 # TP=1 sizes also run on one GPU: astro/scripts/run_train.bash sets DP=1.
 general:
   project: astropt3
-  run: astropt3-160m
+  run: astropt3-2p7b
   seed: 42
   step: null
   consumed_train_samples: null
@@ -33,7 +33,7 @@ model:
     is_astropt3_config: true
     # JetFormer flow; width = min(hidden_size // 4, 512) (docs/jetformer-flow.md)
     jetformer_flow_steps: 8
-    jetformer_flow_hidden: 192
+    jetformer_flow_hidden: 512
     jetformer_flow_depth: 4
     jetformer_flow_heads: 8
     modalities:
@@ -475,11 +475,11 @@ model:
         pos_type: index
         max_positions: 1
     spiral: true # center-outward image patch order (ADR 0004)
-    hidden_size: 768
-    num_hidden_layers: 25
-    num_attention_heads: 12
-    num_key_value_heads: 4
-    intermediate_size: 2048
+    hidden_size: 2048
+    num_hidden_layers: 24
+    num_attention_heads: 16
+    num_key_value_heads: 8
+    intermediate_size: 16384
     max_position_embeddings: 4096
     rope_theta: 100000.0
     no_rope_layer: 4
@@ -503,13 +503,13 @@ model:
 parallelism:
   dp: 32
   pp: 1 # PP=1 everywhere by design
-  tp: 1
+  tp: 2 # inside the NVLink node only
   context_parallel_size: 1
   expert_parallel_size: 1
   pp_engine: 1f1b
   tp_mode: ALL_REDUCE # required: modality modules are TP-replicated
   tp_linear_async_communication: false
-  recompute_layer: false
+  recompute_layer: true
 data_stages:
   - name: multimodal
     start_training_step: 1
@@ -666,13 +666,14 @@ optimizer:
   accumulate_grad_in_fp32: true
   clip_grad: 1.0
   learning_rate_scheduler:
-    learning_rate: 0.0006 # Pythia 160M peak LR
-    lr_warmup_steps: 2000 # min(2000, 1% of train_steps)
+    learning_rate: 0.00016 # alpha-2 (#113): WSD 80/20 linear-to-zero
+    lr_warmup_steps: 2000
     lr_warmup_style: linear
-    lr_decay_style: cosine # cosine to 0.1x peak
-    lr_decay_steps: null # defaults to train_steps - warmup
-    lr_decay_starting_step: null
-    min_decay_lr: 0.00006
+    lr_decay_style: linear
+    # explicit: nanotron helpers.py subtracts both warmup and decay_starting_step when null
+    lr_decay_steps: 2000
+    lr_decay_starting_step: 8000
+    min_decay_lr: 0.0
   optimizer_factory:
     adam_beta1: 0.9
     adam_beta2: 0.95
@@ -689,13 +690,14 @@ tokens:
   train_steps:
     10000 # placeholder ~21B tokens (~4 pilot epochs);
     # token budget finalized at launch (Phase 5)
-  micro_batch_size: 16
-  batch_accumulation_per_replica: 1
+  micro_batch_size: 8
+  batch_accumulation_per_replica: 2
   val_check_interval: 100
+  validation_objects: 1024
   limit_val_batches: 0 # eval never runs in the trainer (ADR 0015 defers
   limit_test_batches: 0 # source-backed val/probe sweeps)
 checkpoints:
-  checkpoints_path: ../astroPTv3_checkpoints/astropt3-160m-dual-anchor
+  checkpoints_path: ../astroPTv3_checkpoints/astropt3-2p7b-dual-anchor
   checkpoint_schedule: pythia # steps 1,2,4,...,512 + every interval
   checkpoint_interval: 1000
   save_initial_state: false

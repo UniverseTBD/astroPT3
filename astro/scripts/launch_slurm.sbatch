@@ -3,12 +3,12 @@
 #
 # Usage, from the REPO ROOT (paths in the configs are cwd-relative):
 #
-#   sbatch --nodes=4  astro/scripts/launch_slurm.sbatch astro/configs/nanotron/astropt3-70m.yaml
-#   sbatch --nodes=4  astro/scripts/launch_slurm.sbatch astro/configs/nanotron/astropt3-160m.yaml
+#   sbatch --nodes=4  astro/scripts/launch_slurm.sbatch astro/configs/nanotron/astropt3-85m.yaml
+#   sbatch --nodes=4  astro/scripts/launch_slurm.sbatch astro/configs/nanotron/astropt3-190m.yaml
 #   sbatch --nodes=8  astro/scripts/launch_slurm.sbatch astro/configs/nanotron/astropt3-1b.yaml
 #
 # Node counts per size (recipe table in EXPERIMENTS.md Part I / docs/training.md, 8 GPUs/node):
-#   70M/160M/410M: 4   |   1B/1.4B/2.8B: 8   |   6.9B: 16   |   12B: 32
+#   85M/190M/450M: 4   |   1B/2.7B: 8   |   7B: 16   |   12B: 32
 # The config's parallelism must satisfy dp*tp == nodes*8; to run on fewer
 # GPUs scale `parallelism.dp` down and `batch_accumulation_per_replica` up.
 #

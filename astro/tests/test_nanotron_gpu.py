@@ -184,7 +184,7 @@ def tiny_nt_config(nt, modalities=None, vocab_size=None, **overrides):
 
 def smoke_config(nt, workdir):
     """Shrink the current recipe without maintaining a second training YAML."""
-    config = _load_yaml(ASTRO_DIR / "configs/nanotron/astropt3-70m.yaml")
+    config = _load_yaml(ASTRO_DIR / "configs/nanotron/astropt3-85m.yaml")
     config["general"]["run"] = "test-tiny"
     model = config["model"]["model_config"]
     model.update(asdict(tiny_nt_config(
@@ -198,7 +198,9 @@ def smoke_config(nt, workdir):
     stage["data"]["dataset"]["is_astropt3_streaming"] = False  # Loader dispatch, not this flag, sets the ledger.
     config["parallelism"]["dp"] = 1  # the recipe's cluster DP; the smoke run uses one GPU
     config["optimizer"]["zero_stage"] = 0
-    config["optimizer"]["learning_rate_scheduler"].update(lr_warmup_steps=10, lr_decay_steps=40)
+    config["optimizer"]["learning_rate_scheduler"].update(
+        lr_warmup_steps=10, lr_decay_starting_step=40, lr_decay_steps=10
+    )
     config["tokens"].update(train_steps=50, micro_batch_size=4)
     config["checkpoints"].update(
         checkpoints_path=str(workdir / "checkpoints"), checkpoint_interval=50,

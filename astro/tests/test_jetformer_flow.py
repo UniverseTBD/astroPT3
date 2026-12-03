@@ -256,8 +256,8 @@ def test_flow_width_follows_trunk_rule(recipe):
 
 @pytest.mark.parametrize("name,flow", [
     ("../controls/astropt3-70m-north", 72_636_800),
-    ("astropt3-70m", 99_004_800),
-    ("astropt3-410m", 386_745_728),
+    ("astropt3-85m", 99_004_800),
+    ("astropt3-450m", 386_745_728),
 ])
 def test_recipe_flow_parameter_counts(name, flow):
     config = load_recipe(f"{name}.yaml")["model"]["model_config"]

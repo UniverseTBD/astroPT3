@@ -264,7 +264,7 @@ def test_recipe_galaxy_zoo_spans_match_registry_questions():
 
     from astropt3.data.scalar_registry import GZ_QUESTIONS
 
-    recipe = Path(__file__).resolve().parents[1] / "configs/nanotron/astropt3-70m.yaml"
+    recipe = Path(__file__).resolve().parents[1] / "configs/nanotron/astropt3-85m.yaml"
     modalities = yaml.safe_load(recipe.read_text())["model"]["model_config"]["modalities"]
     spans = {m["name"]: m for m in modalities if m["name"].startswith("gwh_gz_")}
     assert set(spans) == {f"gwh_gz_{question}" for question in GZ_QUESTIONS}

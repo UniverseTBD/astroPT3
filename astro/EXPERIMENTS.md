@@ -879,6 +879,87 @@ top-level field. Plain pyarrow skips the unused `ivar` (152 → 84 MB). Of
 the bytes read, unused `ivar` is ~49% of DESI and ~47% of HSC; South uses
 `ivar` only as a validity test (~34% of its bytes).
 
+## 16. astroPT-alpha-2: Olmicro geometry + WSD ablation and ladder promotion (2026-12-01/02)
+
+**Setup.** Issue #113 / PR #114. Replayed against the `astroPT-alpha-1`
+(`prealpha7`) 19k-step DP=4 × mbs=32 baselines (`1785` 160M, `1786` 10M; ~10B
+tokens, peak LR 3e-4, 2k warmup, cosine to 3e-5, `head_dim=64`, ~2.7–3× FFN)
+using identical data/modalities/seed (`bc6a015` / nanotron `c3dfb40` on 4× H200
+NVL per run). The ablation tested two combined changes inspired by Olmicro:
+
+1. **Shallower, wider-FFN geometry**: `head_dim=128` (`d_h` doubled from 64)
+   and exact `8× d_model` SwiGLU FFN (`intermediate_size = 8 * hidden_size`),
+   halving layer count at matched parameter budget (`160M`: 25L → 10L,
+   `I=2048 → 6144`, `6Q/2KV`; `10M`: 12L → 6L, `I=768 → 2048`, `2Q/1KV`).
+2. **WSD 80/20 schedule**: 2,000-step linear warmup, constant 3e-4 plateau
+   through step 15,200, then 3,800-step linear decay to `min_decay_lr = 0.0`
+   (with explicit `lr_decay_steps = train_steps - lr_decay_starting_step`;
+   nanotron's `lr_scheduler_builder` subtracts both warmup and
+   `lr_decay_starting_step` when `lr_decay_steps` is null).
+
+| Slurm | arm | body (`L × H`, `Q/KV`, `I`) | schedule | wall time | W&B |
+|---:|---|---|---|---|---|
+| 1785 | `alpha-1` 160M baseline | `25 × 768`, `12/4`, `2048` | cosine `3e-4 → 3e-5` | 12:38:38 | `r7vr8lfa` |
+| 1795 | `alpha-2` Arm 3 (160M) | `10 × 768`, `6/2`, `6144` | WSD `3e-4 → 0` | 11:32:44 (−8.7%) | `qfs4lbeb` |
+| 1786 | `alpha-1` 10M baseline | `12 × 256`, `4/1`, `768` | cosine `3e-4 → 3e-5` | 09:30:07 | `94w5beaz` |
+| 1796 | `alpha-2` Arm 4 (10M) | `6 × 256`, `2/1`, `2048` | WSD `3e-4 → 0` | 09:14:58 (−2.7%) | `wc8o1pvc` |
+
+**Validation metrics (held-out val panel, step 19k / median of last 10 evals 18.1k–19k):**
+
+| metric | 160M `alpha-1` | 160M `alpha-2` | Δ (160M) | 10M `alpha-1` | 10M `alpha-2` | Δ (10M) |
+|---|---:|---:|---:|---:|---:|---:|
+| `val/image_family_loss` | −0.198 / −0.198 | **−0.263 / −0.258** | **−0.065 / −0.060** | −0.144 / −0.142 | **−0.193 / −0.189** | **−0.049 / −0.047** |
+| `val/spectrum_family_loss` | −0.658 / −0.660 | **−0.673 / −0.670** | **−0.015 / −0.010** | −0.617 / −0.618 | **−0.629 / −0.628** | **−0.012 / −0.011** |
+| `val/galaxies_loss` | −74.1 / −74.1 | **−79.3 / −78.8** | **−5.2 / −4.7** | −66.5 / −66.4 | **−73.8 / −73.3** | **−7.3 / −7.0** |
+| `val/legacy_north_g_loss` | −110.0 / −110.0 | **−122.0 / −120.5** | **−12.0 / −10.5** | −104.0 / −103.5 | **−112.0 / −111.5** | **−8.0 / −8.0** |
+| `val/sdss_spectra_loss` | −63.9 / −64.2 | **−67.8 / −67.0** | **−3.9 / −2.8** | −53.1 / −53.0 | **−56.3 / −56.2** | **−3.2 / −3.1** |
+| `val/Z_loss` | **−2.25 / −2.25** | −1.75 / −1.72 | +0.50 / +0.53 | −1.31 / −1.41 | **−2.05 / −1.97** | **−0.74 / −0.56** |
+| `val/scalar_family_loss` | **−0.84 / −0.03** | +1.11 / +1.80 | +1.95 / +1.82 | +2.74 / +3.22 | **+1.40 / +2.27** | **−1.34 / −0.95** |
+| `grad_norm` med / p95 / >10 (2k–19k) | 6.39 / 27.3 / 5,060 | **4.58 / 11.4 / 1,160** | 4.4× fewer >10 | **3.71 / 8.34 / 387** | 4.13 / 15.0 / 2,050 | 5.3× more >10 |
+
+- **Consistent image and spectrum gains at both scales.** Arm 3 (`160M`) won on
+  25/45 val metrics (100% of image and spectrum modalities, with large wins on
+  Legacy North g/r/z, `galaxies` RGB, and `sdss_spectra`), and Arm 4 (`10M`)
+  won on 26/45 val metrics including `val/Z_loss` and `val/scalar_family_loss`.
+  At 160M, the raw `val/scalar_family_loss` regression is dominated by noisy
+  `val/legacy_south_ebv_loss` (+13.3 med10) plus `val/Z_loss` (+0.53); other
+  redshifts (`sdss_Z`, `gwh_redshift`) improved or held level. The 10M → 160M
+  scaling gap widened on both images (−0.070 vs −0.054) and spectra (−0.044 vs
+  −0.041).
+- **Stability and speed.** At 160M, `alpha-2` ran 8.7% faster wall-to-wall with
+  0 errors and 4.4× fewer `grad_norm > 10` spikes (1,160 vs 5,060; max 41.3 vs
+  84.6). At 10M, `grad_norm > 10` spikes were more frequent (2,050 vs 387, max
+  54.8 vs 25.6, zero NaNs), still finishing 2.7% faster and beating `alpha-1`
+  on every family.
+- **Step-19,000 visual inspection (imagery and spectra).** Converted final
+  checkpoints (`samples/hf-19000`, bit-checked against the `alpha-1` converter)
+  and rendered all 62 panels per run (`unconditional`, `image-to-spectra`,
+  `spectra-to-images`, `n=4, T=1.0, seed=0`) on `alpha-1`'s exact 4-object
+  `templates.pkl` (`legacy:84981`, `legacy:80252`, `legacy_south:0063p005-9550`,
+  `legacy_south:0066p002-5671`):
+  - *`galaxies` RGB*: biggest qualitative jump. `alpha-1` showed obvious
+    concentric spiral-box 4×4 patch seams (4/4 samples at 10M, 3/4 on
+    `legacy:80252` at 160M); `alpha-2` removed the spiral-box artifact at both
+    10M and 160M, yielding smooth centered galaxies (with occasional noisy
+    draws on 1–2/4 samples, matching `alpha-1`).
+  - *Calibrated image bands (`hsc_g`, `legacy_south_g`, `legacy_north_g`)*:
+    4/4 crisp, centered, seam-free galaxies at 160M (`hsc_g` improved visibly
+    over `alpha-1`'s 2/4 smeared/noisy draws); 10M matched or improved on
+    `alpha-1` with fewer 8×8 patch edges.
+  - *Spectra (`spectra` DESI DR1, `sdss_spectra`)*: clean continuum, 4000 Å
+    break, and Mg b / Na D absorption troughs on `image-to-spectra` (e.g.,
+    `legacy:84981` jumping from faint ~1–2 unconditional flux to truth-matched
+    ~20–35 flux), matching `alpha-1` with no red-end collapse.
+- **Decision and ladder promotion.** Because both combined arms beat `alpha-1`
+  decisively on images, spectra, visual quality, and 160M stability/speed, the
+  planned factor-isolation arms (Arms 1 & 2, Slurm `1797`/`1798`) were
+  cancelled to save ~22 node-hours, and the recipe was promoted across the full
+  scaling ladder using clean `L % 4 == 0` (`NoPE/4` integer cycles),
+  `head_dim = 128`, `8× d_model` FFN, WSD 80/20 linear-to-zero, and dropping
+  the redundant `1.4B` rung: `15M` (8L×256), `85M` (12L×512), `190M`
+  (12L×768), `450M` (16L×1024), `1B` (16L×1536), `2.7B` (24L×2048), `7B`
+  (28L×3072), and `12B` (28L×4096).
+
 ## Open items / not pursued
 
 - **Paired-object echo weighting**: echo paired objects more often than

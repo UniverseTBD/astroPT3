@@ -15,7 +15,7 @@ AstroPT3StreamingDatasetsArgs = pytest.importorskip(
 
 @pytest.mark.parametrize("factor", [1, 4])
 def test_echo_factor_round_trips_nanotron_yaml(tmp_path, factor):
-    baseline = Path(__file__).resolve().parents[1] / "configs/nanotron/astropt3-70m.yaml"
+    baseline = Path(__file__).resolve().parents[1] / "configs/nanotron/astropt3-85m.yaml"
     raw = yaml.safe_load(baseline.read_text())
     raw["data_stages"][0]["data"]["dataset"]["echo_factor"] = factor
     config = nanotron_config.get_config_from_dict(raw)
@@ -55,7 +55,7 @@ def test_nanotron_rejects_retired_crossmatch_option(selected):
 
 
 def test_default_recipe_round_trips_catalog_stream(tmp_path):
-    baseline = Path(__file__).resolve().parents[1] / "configs/nanotron/astropt3-70m.yaml"
+    baseline = Path(__file__).resolve().parents[1] / "configs/nanotron/astropt3-85m.yaml"
     raw = yaml.safe_load(baseline.read_text())
     config = nanotron_config.get_config_from_dict(raw)
     path = tmp_path / "config.yaml"
@@ -80,7 +80,11 @@ def test_derived_gpu_smoke_keeps_tiny_training_contract(tmp_path):
     assert data.num_loading_workers == 0 and data.dataset.echo_factor == 1
     assert (config.tokens.train_steps, config.tokens.micro_batch_size, config.tokens.sequence_length) == (50, 4, 4096)
     scheduler = config.optimizer.learning_rate_scheduler
-    assert (scheduler.lr_warmup_steps, scheduler.lr_decay_steps) == (10, 40)
+    assert (
+        scheduler.lr_warmup_steps,
+        scheduler.lr_decay_starting_step,
+        scheduler.lr_decay_steps,
+    ) == (10, 40, 10)
     assert config.optimizer.zero_stage == 0
     assert config.parallelism.dp == 1
     assert config.checkpoints.checkpoint_interval == 50

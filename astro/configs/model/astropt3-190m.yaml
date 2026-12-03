@@ -1,11 +1,11 @@
-# AstroPT3 160m — Pythia-mirrored size, SmolLM3 architecture (GQA, NoPE/4)
-name: astropt3-160m
-nominal_params: 160000000
+# AstroPT3 190m — alpha-2 ladder (#113): head_dim=128, 8x FFN, NoPE/4 cycles
+name: astropt3-190m
+nominal_params: 190000000
 hidden_size: 768
-num_hidden_layers: 25
-num_attention_heads: 12
-num_key_value_heads: 4
-intermediate_size: 2048
+num_hidden_layers: 12
+num_attention_heads: 6
+num_key_value_heads: 2
+intermediate_size: 6144
 max_position_embeddings: 4096
 rope_theta: 100000.0
 no_rope_layer_interval: 4

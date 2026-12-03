@@ -57,13 +57,13 @@ errors fail immediately.
 
 ## 3. Configs
 
-Full nanotron run configs live in `astro/configs/nanotron/`: the Pythia ladder
-`astropt3-{70m,160m,410m,1b,1p4b,2p8b,6p9b,12b}.yaml` plus single-GPU smoke
-recipes `astropt3-{1m,10m}.yaml`. Every rung trains the same 57 modalities from
+Full nanotron run configs live in `astro/configs/nanotron/`: the `alpha-2`
+ladder `astropt3-{15m,85m,190m,450m,1b,2p7b,7b,12b}.yaml` plus the single-GPU
+smoke recipe `astropt3-1m.yaml`. Every rung trains the same 57 modalities from
 the same dual-anchor stream: 12 calibrated image bands, one display RGB
 product (`galaxies`), two spectra and 42 scalars. Rungs differ in model size, cluster
 topology, batch and LR. The convenience launcher's default is
-**`astropt3-70m.yaml`**, run at DP=1 with at most 4 loader workers (TP=1 rungs
+**`astropt3-85m.yaml`**, run at DP=1 with at most 4 loader workers (TP=1 rungs
 only). Every ladder rung echoes each draw 4 times.
 Model, catalog list, join policy, worker count and schedule are explicit YAML,
 not injected by the script (see §9).
@@ -169,10 +169,9 @@ reconstruct `lm_loss`; exact-likelihood losses can be negative.
 
 ## 6. Held-out validation and checkpoint evaluation
 
-The 70M recipe scores a pilot panel of 256 unique held-out objects every 100
+Every shipped training recipe scores a fixed panel of 1024 unique held-out objects every 100
 completed optimizer steps, including on resume. Set `tokens.validation_objects: 0`
-to disable it. To enable it on another ladder size, use the same object count
-and a positive `tokens.val_check_interval`. The panel has its own
+to disable it. The panel has its own
 [pinned catalog spec](../src/astropt3/data/validation_catalogs.yaml), fixed seed,
 and `split: validation`; it does not use the training seed, stream, or echo mix.
 Use the same modalities and tokenization when comparing curves.
@@ -193,8 +192,8 @@ turns off the training-time flow noise; span order, missing-value fills and
 RGB dequantization are fixed. `val/seconds` measures the validation pass on the
 logging rank, excluding panel startup and checkpoint I/O.
 
-**70M calibration (#76):** The panel size and per-family tolerances are not yet
-calibrated. Run one 70M recipe with two training seeds, using the same panel
+**85M calibration (#76):** The panel size and per-family tolerances are not yet
+calibrated. Run one 85M recipe with two training seeds, using the same panel
 manifest and comparing checkpoint steps at the same training budget. Check
 coverage via the family counts. Record `abs(NLL_seed1 - NLL_seed2)` for each
 family at the comparison steps in `astro/EXPERIMENTS.md` and use the observed
@@ -298,7 +297,7 @@ checks without changing the configured learning-rate schedule.
 
 ### Catalogs and modalities
 
-Copy the [default YAML](../configs/nanotron/astropt3-70m.yaml).
+Copy the [default YAML](../configs/nanotron/astropt3-85m.yaml).
 `model.model_config.modalities` and
 the `catalog_stream` source lists (`anchors` and their shared `catalogs`) are independent;
 modality `record_keys` match catalog outputs. A catalog supplies `record_key`
@@ -330,7 +329,7 @@ CLI > checkpoint factor on resume > recipe/default. It is saved in checkpoint YA
 - **Factor N > 1:** each worker packs and caches one finite LSDB/HEALPix draw,
   including its padded tail, then shuffles exactly N references to each batch.
   Every exposure is a separate optimizer update, including single-modality
-  batches. With gradient accumulation (2.8B–12B), exposures of one batch can share
+  batches. With gradient accumulation (2.7B–12B), exposures of one batch can share
   an optimizer update, and the logged per-step `echo_index` is the step's last
   micro-batch's; fresh/replayed totals stay exact. Under DP each rank echoes
   its own draws with a rank-seeded shuffle; telemetry records echo counters per

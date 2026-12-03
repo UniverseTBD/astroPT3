@@ -13,7 +13,7 @@ from legacy_fixture import make_record
 
 @pytest.fixture
 def panel_config():
-    config_path = Path(__file__).parents[1] / "configs/nanotron/astropt3-70m.yaml"
+    config_path = Path(__file__).parents[1] / "configs/nanotron/astropt3-85m.yaml"
     recipe = yaml.safe_load(config_path.read_text())
     return hf_config_from_modalities(recipe["model"]["model_config"]["modalities"])
 
