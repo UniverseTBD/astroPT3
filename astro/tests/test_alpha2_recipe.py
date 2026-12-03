@@ -70,14 +70,20 @@ def test_alpha2_ladder_monotone_width_and_depth():
     assert not (NANOTRON_DIR / "astropt3-1p4b.yaml").exists()
 
 
-@pytest.mark.parametrize("path", sorted(NANOTRON_DIR.glob("*.yaml")), ids=lambda p: p.stem)
+ALL_TRAINING_YAMLS = [
+    *sorted(NANOTRON_DIR.glob("*.yaml")),
+    *sorted((ASTRO_DIR / "configs/controls").glob("*.yaml")),
+    ASTRO_DIR / "tests/fixtures/astropt3-test-tiny.yaml",
+]
+
+
+@pytest.mark.parametrize("path", ALL_TRAINING_YAMLS, ids=lambda p: p.stem)
 def test_wsd_configs_set_explicit_decay_steps(path):
     raw = yaml.safe_load(path.read_text())
     sched = raw["optimizer"]["learning_rate_scheduler"]
-    if sched.get("lr_decay_starting_step") is None:
-        return
     train_steps = raw["tokens"]["train_steps"]
     start = sched["lr_decay_starting_step"]
+    assert start is not None
     # Nanotron's lr_scheduler_builder subtracts both warmup and decay_starting_step when lr_decay_steps is null.
     assert sched["lr_decay_steps"] == train_steps - start
     assert start >= sched["lr_warmup_steps"]
