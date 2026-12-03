@@ -339,14 +339,36 @@ def test_multiband_and_zeroshot_heldout_band_generate_reconstruct_and_loss():
         torch.testing.assert_close(h_raw, h_lat, atol=1e-5, rtol=1e-5)
 
 
-def test_eval_preserves_float32_4d_boxes_under_bfloat16():
+def test_eval_preserves_float32_4d_boxes_and_flow_values_under_bfloat16():
     from astropt3.eval.val_loss import evaluate
 
-    cfg = _tiny_4d_config({"legacy_north_g", "spectra"})
-    model = _activate_flows(AstroPT3Model(cfg)).to(dtype=torch.bfloat16).eval()
+    cfg = _tiny_4d_config({"legacy_north_g", "spectra", "galaxies"})
+    model = AstroPT3Model(cfg).to(dtype=torch.bfloat16).eval()
     obj = ObjectSequencer(cfg).build(_make_multiband_record(6))
     batch = PackedCollator(cfg, seq_len=len(obj))([obj])
 
+    # Zero-initialized identity flows must preserve fp32 patch precision (1.003 rounds to 1.0 in bf16).
+    sentinel = {
+        name: torch.full_like(val, 1.003) if name in ("legacy_north_g", "spectra", "galaxies") else val
+        for name, val in batch["modality_values"].items()
+    }
+    with torch.no_grad():
+        embeds, targets, logdets = embed_modalities(
+            model,
+            model.model.embed_tokens(batch["input_ids"]),
+            batch["input_ids"],
+            batch["position_ids"],
+            sentinel,
+            batch["modality_masks"],
+            batch["modality_positions"],
+        )
+    assert embeds.dtype == torch.bfloat16
+    for name in ("legacy_north_g", "spectra", "galaxies"):
+        assert targets[name].dtype == torch.float32
+        assert torch.equal(targets[name], sentinel[name])
+        assert logdets[name].dtype == torch.float32
+
+    _activate_flows(model)
     seen_dtypes = {}
     orig_forward = model.forward
 
@@ -357,8 +379,12 @@ def test_eval_preserves_float32_4d_boxes_under_bfloat16():
 
     model.forward = spy_forward  # type: ignore[method-assign]
     assert np.isfinite(evaluate(model, batches=[batch])["loss"])
-    assert all(dt == torch.float32 for dt in seen_dtypes["pos"].values())
-    assert all(dt == torch.bfloat16 for dt in seen_dtypes["val"].values())
+    assert seen_dtypes["pos"] == {
+        "legacy_north_g": torch.float32,
+        "spectra": torch.float32,
+        "galaxies": torch.long,
+    }
+    assert all(dt == torch.float32 for dt in seen_dtypes["val"].values())
 
 
 def test_bfloat16_gmm_loss_matches_nanotron_fp32():
@@ -374,6 +400,31 @@ def test_bfloat16_gmm_loss_matches_nanotron_fp32():
     assert hf["modality_losses"]["legacy_north_g"].dtype == torch.float32
     assert torch.equal(hf["loss"], nt["loss"])
     assert torch.equal(hf["modality_losses"]["legacy_north_g"], nt["modality_losses"]["legacy_north_g"])
+
+
+def test_bfloat16_flow_span_roundtrip_preserves_fp32_latents():
+    torch.manual_seed(0)
+    cfg = _tiny_4d_config({"legacy_north_g", "galaxies"}, jetformer_flow_steps=8)
+    model = _activate_flows(AstroPT3Model(cfg)).to(dtype=torch.bfloat16).eval()
+    obj = ObjectSequencer(cfg).build(_make_multiband_record(1))
+    with torch.no_grad():
+        for name in ("legacy_north_g", "galaxies"):
+            key = model.module_key(name)
+            x, pos = obj.values[name], obj.positions[name]
+            oids = torch.zeros(len(x), dtype=torch.long)
+            z, ld = model.flow_span(key, x, pos, oids, reverse=False)
+            rec, inv_ld = model.flow_span(key, z, pos, oids, reverse=True)
+            flow_pos = model.box_embedder.encode_flow(pos) if key == "photon_2d" else pos
+            direct_rec, direct_ld = model.flows[key](z, flow_pos, oids, reverse=True)
+            trunc_rec, _ = model.flow_span(key, z.bfloat16(), pos, oids, reverse=True)
+            assert z.dtype == rec.dtype == torch.float32
+            assert torch.equal(rec, direct_rec)
+            assert torch.equal(inv_ld, direct_ld)
+            target = x.float()
+            mean_err = (rec - target).abs().mean().item()
+            trunc_mean_err = (trunc_rec - target).abs().mean().item()
+            assert mean_err < 1e-5 and mean_err < trunc_mean_err / 100
+            torch.testing.assert_close(inv_ld, -ld, atol=2e-3, rtol=2e-3)
 
 
 def test_echo_rejects_overlapping_masks_and_preserves_empty_4d_positions():
@@ -405,7 +456,8 @@ def test_keep_empty_in_graph_connects_all_params_on_partial_and_empty_photon_gro
 
     rgb_only = {k: v for k, v in _make_multiband_record(3).items() if k in ("object_id", "galaxy_image", "Z", "ZWARN")}
     img_only = {k: v for k, v in _make_multiband_record(4).items() if k not in ("spectrum", "spectrum_sdss")}
-    for rec in (rgb_only, img_only):
+    spec_only = {k: v for k, v in _make_multiband_record(5).items() if k in ("object_id", "spectrum")}
+    for rec in (rgb_only, img_only, spec_only):
         flat = flatten_packed_batch(collator.collate_rows([[seq.build(rec)]]), cfg, 3200)
         model.zero_grad(set_to_none=True)
         out, _, _ = embed_modalities(
@@ -476,7 +528,8 @@ def test_unified_4d_nanotron_absent_groups_and_flops():
     collator = PackedCollator(hf_config, seq_len=3072)
     rgb_only = {k: v for k, v in _make_multiband_record(3).items() if k in ("object_id", "galaxy_image", "Z", "ZWARN")}
     img_only = {k: v for k, v in _make_multiband_record(4).items() if k not in ("spectrum", "spectrum_sdss")}
-    for rec in (rgb_only, img_only):
+    spec_only = {k: v for k, v in _make_multiband_record(5).items() if k in ("object_id", "spectrum")}
+    for rec in (rgb_only, img_only, spec_only):
         flat = {k: v.cuda() for k, v in flatten_packed_batch(collator.collate_rows([[seq.build(rec)]]), hf_config, 3072).items()}
         nt_model.zero_grad(set_to_none=True)
         loss = nt_model(**flat)["loss"]

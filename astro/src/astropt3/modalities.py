@@ -547,7 +547,8 @@ def embed_modalities(
                 ids_g = torch.cat(ids_list, dim=0)
             else:
                 ids_g = vals_g.new_empty((0,), dtype=torch.long)
-            z_g, logdet_g = flows[group](vals_g.to(dtype), flow_cond_g, ids_g)
+            # Keep observations/latents fp32 through the flow and loss; cast only the embedded copy.
+            z_g, logdet_g = flows[group](vals_g, flow_cond_g, ids_g)
             embed_z_g = add_noise(z_g, latent_sigma)
             for name, z_m, ld_m in zip(active, z_g.split(lengths), logdet_g.split(lengths), strict=True):
                 flow_targets[name], flow_logdets[name] = z_m, ld_m
@@ -564,7 +565,7 @@ def embed_modalities(
         if name not in plan.scalar_names and not values_are_latents:
             values = add_noise(values, plan.pre_flow_noise_max.get(name, 0.0) * pre_flow_scale)
             ids = span_object_ids(modality_masks[name]) if values.shape[0] else values.new_empty((0,), dtype=torch.long)
-            z, logdet = flows[name](values.to(dtype), modality_positions[name], ids)
+            z, logdet = flows[name](values, modality_positions[name], ids)
             flow_targets[name], flow_logdets[name] = z, logdet
             values = add_noise(z, latent_sigma)
         content = encoders[name](values.to(dtype))

@@ -150,7 +150,7 @@ class AstroPT3Model(SmolLM3PreTrainedModel):
         else:
             flow_pos = positions
         return flow(
-            values.to(next(flow.parameters()).dtype),
+            values,
             flow_pos,
             object_ids,
             reverse=reverse,

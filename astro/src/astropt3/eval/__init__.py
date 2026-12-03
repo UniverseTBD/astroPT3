@@ -7,13 +7,15 @@ evaluation seam reconnects here.
 
 
 def move_batch(batch: dict, device, dtype) -> dict:
-    """Move a packed HF batch to ``device``/``dtype``, keeping 4D coordinate boxes float32."""
+    """Move a packed HF batch to ``device``, keeping float32 observations and 4D boxes."""
     return {
         k: (
             {
                 kk: vv.to(
                     device=device,
-                    dtype=dtype if k != "modality_positions" and vv.is_floating_point() else None,
+                    dtype=dtype
+                    if k not in ("modality_positions", "modality_values") and vv.is_floating_point()
+                    else None,
                 )
                 for kk, vv in v.items()
             }

@@ -162,7 +162,7 @@ def test_full_trainer_initializes_zero_outputs_and_integer_buffers(nt, tmp_path)
         if modality["family"] == "scalar":
             continue
         flow = flows[photon_group(modality) or name]
-        expected = flat[f"{name}_values"].bfloat16().float()
+        expected = flat[f"{name}_values"].float()
         for block in flow.blocks:
             expected = expected[:, block.permutation]
         assert torch.equal(embedding[f"{name}_z"], expected)
@@ -300,7 +300,7 @@ def test_hf_nanotron_parity_and_exact_conversion(nt, tmp_path):
             if config.modality(name)["family"] != "scalar":  # scalar modalities have no flow
                 z, logdet = hf_model.flow_span(
                     hf_model.module_key(name),
-                    flat[f"{name}_values"].bfloat16(),
+                    flat[f"{name}_values"],
                     flat[f"{name}_positions"],
                     flow_object_ids(flat["position_ids"], flat[f"{name}_mask"]),
                 )
