@@ -27,6 +27,7 @@ def test_scalar_registry_roundtrip_and_unknown_raises():
         "sdss_vdisp",
         "provabgs_MAG_W1",
         "ebv",
+        "legacy_south_ebv",
         "photometry",
         # ADR 0014 A8 free scalars
         "fiberflux",
@@ -39,6 +40,15 @@ def test_scalar_registry_roundtrip_and_unknown_raises():
     for unknown in ("sSFR", "gwh_smooth-or-featured_smooth_fraction", "gwh_gz_undocumented"):
         with pytest.raises(NotImplementedError):
             scalar_normalize(unknown, x)
+
+
+def test_ebv_uses_arcsinh_on_north_and_south():
+    ebv = torch.tensor([0.0, 0.03, 0.1, 2.0, 10.0])
+    expected = torch.arcsinh(ebv / 0.1)
+    for name in ("ebv", "legacy_south_ebv"):
+        out = scalar_normalize(name, ebv)
+        assert torch.allclose(out, expected, atol=1e-6), name
+        assert torch.allclose(scalar_inverse(name, out), ebv, atol=1e-5), name
 
 
 def test_a8_transforms_land_o1_on_measured_ranges():
