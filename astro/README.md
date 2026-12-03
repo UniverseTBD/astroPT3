@@ -50,18 +50,21 @@ and echoing constraints.
 ## From measurements to predictions
 
 Legacy Survey North images are 3×152×152 flux cubes; DR10 South images are
-4×160×160. The sequencer crops calibrated images to 96×96 and creates
-one independently addressable span per source and filter, with 144 patch
-tokens of 64 values per span. Display composites such as galaxies-with-hats
-stay RGB in one span. DESI spectra are normalized onto an AB-flux scale and form
-31 patches of 256 bins with wavelength positions. There is **no per-patch
-standardization**: the flow-based likelihood needs the record-to-token
-mapping to retain patch information. Optional catalog scalars can become
-one-token spans when included in the config.
+4×160×160. The sequencer crops calibrated images to 96×96 and emits
+one span per source and filter, with 144 patch tokens of 64 values paired with
+8-D physical 4D coordinate boxes (`photon_2d`, markers `220–222`). Display
+composites such as galaxies-with-hats stay standalone RGB in one span. DESI
+and SDSS spectra are normalized onto an AB-flux scale and form 64-bin patches
+with physical 4D wavelength/aperture boxes (`photon_1d`, markers `223–225`).
+There is **no per-patch standardization**: the flow-based likelihood needs the
+record-to-token mapping to retain patch information. Optional catalog scalars
+can become one-token spans when included in the config.
 
 The training recipes use a 256-entry vocabulary for modality markers; it is
-**not** a text vocabulary. The SmolLM3 decoder predicts the next continuous patch using a
-per-modality JetFormer flow and Gaussian-mixture likelihood head. Whole
+**not** a text vocabulary. The SmolLM3 decoder predicts the next continuous
+patch using shared `photon_2d`/`photon_1d` JetFormer flows conditioned on
+`FourSpaceEmbedder` (plus a standalone RGB flow and scalar heads) and
+Gaussian-mixture likelihood heads. Whole
 astronomical sources are packed into training sequences without splitting an
 object. The nanotron fork (`../nanotron`) runs pretraining; the transformers
 implementation in `src/astropt3/` supports checkpoint conversion, generation,

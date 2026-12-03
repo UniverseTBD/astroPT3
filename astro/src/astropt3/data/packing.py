@@ -43,18 +43,22 @@ import torch
 import torch.nn.functional as F
 
 from ..configuration_astropt3 import AstroPT3Config
-from ..modalities import ModalityConfig
+from ..modalities import ModalityConfig, make_4d_boxes
 from ..tokenization import (
     BOS_ID,
     PAD_ID,
-    normalize_wavelength,
     patchify_image,
     patchify_spectrum,
     spiralise,
 )
-from .band_registry import RGB_CHANNELS, physical_normalize, validate_physical_bands
+from .band_registry import (
+    RGB_CHANNELS,
+    band_4d_metadata,
+    physical_normalize,
+    validate_physical_bands,
+)
 from .scalar_registry import scalar_normalize, scalar_valid
-from .spectral import spectral_normalize
+from .spectral import spectral_normalize, spectrum_4d_metadata
 
 # side of the central image crop applied before patchify, in pixels
 IMAGE_CROP = ModalityConfig.image_crop
@@ -131,11 +135,58 @@ class ObjectSeq:
     input_ids: torch.Tensor  # int64 [L]
     masks: dict  # name -> bool [L]
     values: dict  # name -> [n_m, input_size]
-    positions: dict  # name -> long [n_m] or float [n_m, pos_input_size]
+    positions: dict  # name -> long [n_m] or float [n_m, BOX_DIM]
     object_id: str = ""
 
     def __len__(self) -> int:
         return len(self.input_ids)
+
+
+def image_patch_boxes(
+    height: int,
+    width: int,
+    patch_size: int,
+    source: str | None,
+    band: str,
+    *,
+    scale_factor: float | tuple[float, float] = 1.0,
+    spiral: bool = False,
+) -> torch.Tensor:
+    """Build physical 4D ``[n_patches, 8]`` boxes for one calibrated image band."""
+    pixel_scale, lam_eff, dlam, psf_fwhm, noise_sigma = band_4d_metadata(source, band)
+    scale_x, scale_y = (
+        scale_factor if isinstance(scale_factor, tuple) else (scale_factor, scale_factor)
+    )
+    dx = patch_size * pixel_scale * scale_x
+    dy = patch_size * pixel_scale * scale_y
+    nh, nw = height // patch_size, width // patch_size
+    xs = (torch.arange(nw, dtype=torch.float32) - (nw - 1) / 2.0) * dx
+    ys = ((nh - 1) / 2.0 - torch.arange(nh, dtype=torch.float32)) * dy
+    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+    boxes = make_4d_boxes(
+        grid_x.reshape(-1), grid_y.reshape(-1), dx, dy, lam_eff, dlam, psf_fwhm, noise_sigma
+    )
+    return spiralise(boxes) if spiral else boxes
+
+
+def spectrum_patch_boxes(
+    lam: torch.Tensor,
+    lam_mean: torch.Tensor,
+    patch_size: int,
+    source: str,
+) -> torch.Tensor:
+    """Build physical 4D ``[n_patches, 8]`` boxes for one 1D spectrum."""
+    fiber_diam, psf_fwhm, noise_sigma = spectrum_4d_metadata(source)
+    w = lam.numel()
+    pad_w = (patch_size - w % patch_size) % patch_size
+    diffs = torch.diff(lam.float())
+    bin_step = torch.cat((diffs, diffs[-1:])) if diffs.numel() else torch.ones_like(lam.float())
+    padded_step = F.pad(bin_step, (0, pad_w)).reshape(-1, patch_size)
+    counts = F.pad(torch.ones(w, dtype=torch.float32), (0, pad_w)).reshape(-1, patch_size).sum(dim=1)
+    dlam = (padded_step.sum(dim=1) / counts.clamp(min=1)) * patch_size
+    return make_4d_boxes(
+        0.0, 0.0, fiber_diam, fiber_diam, lam_mean.float(), dlam, psf_fwhm, noise_sigma
+    )
 
 
 class ObjectSequencer:
@@ -197,6 +248,7 @@ class ObjectSequencer:
             if fill is not None:
                 fill = fill[region]
         resize = mod.image_resize  # 0 keeps the native/cropped size
+        scale_factor: float | tuple[float, float] = 1.0
         if resize:
             h, w = flux.shape[-2:]
             if h < resize or w < resize:
@@ -204,6 +256,7 @@ class ObjectSequencer:
                     f"image modality {name!r} input size {(h, w)} is smaller than image_resize {resize}"
                 )
             if (h, w) != (resize, resize):
+                scale_factor = (w / resize, h / resize)
                 flux = F.interpolate(flux.unsqueeze(0), size=(resize, resize), mode="area").squeeze(0)
                 if fill is not None:
                     # Any invalid source pixel invalidates the averaged output pixel.
@@ -211,10 +264,18 @@ class ObjectSequencer:
         flux = physical_normalize(flux, bands[selected], divisor=self.image_norm_divisor)
         # Use the published pixel validity when available; do not erase measured zeros.
         flux = noise_fill(flux, flux == 0 if fill is None else fill, seed)
+        out_h, out_w = flux.shape[-2:]
         patches = patchify_image(flux, mod.patch_size)
         if self.spiral:
             patches = spiralise(patches)
-        positions = torch.arange(len(patches), dtype=torch.long)
+        if mod.image_format == "physical":
+            assert mod.band is not None
+            positions = image_patch_boxes(
+                out_h, out_w, mod.patch_size, mod.source, mod.band,
+                scale_factor=scale_factor, spiral=self.spiral,
+            )
+        else:
+            positions = torch.arange(len(patches), dtype=torch.long)
         return patches, positions
 
     def _spectrum_tokens(self, name: str, record: dict, seed: int = 0):
@@ -251,7 +312,7 @@ class ObjectSequencer:
             ).astype(np.float32)
             center = torch.from_numpy(interp).unsqueeze(0)
         patches = noise_fill(flat.unsqueeze(0), fill.unsqueeze(0), seed, center=center).view_as(patches)
-        positions = normalize_wavelength(lam_mean).unsqueeze(-1)
+        positions = spectrum_patch_boxes(lam, lam_mean, mod.patch_size, mod.source or "")
         return patches, positions
 
     def _scalar_value(self, name: str, record: dict):
@@ -401,12 +462,20 @@ class PackedCollator:
             if used > self.seq_len:
                 raise ValueError(f"row of length {used} exceeds seq_len {self.seq_len}")
 
+        names = list(
+            dict.fromkeys(
+                [
+                    *self.modality_names,
+                    *(m for row in rows for obj in row for m in obj.masks),
+                ]
+            )
+        )
         B, T = len(rows), self.seq_len
         input_ids = torch.full((B, T), PAD_ID, dtype=torch.long)
         position_ids = torch.zeros((B, T), dtype=torch.long)
-        masks = {m: torch.zeros((B, T), dtype=torch.bool) for m in self.modality_names}
-        values = {m: [] for m in self.modality_names}
-        positions = {m: [] for m in self.modality_names}
+        masks = {m: torch.zeros((B, T), dtype=torch.bool) for m in names}
+        values = {m: [] for m in names}
+        positions = {m: [] for m in names}
 
         for b, row in enumerate(rows):
             t = 0
@@ -427,7 +496,7 @@ class PackedCollator:
             "modality_values": {},
             "modality_positions": {},
         }
-        for m in self.modality_names:
+        for m in names:
             if values[m]:
                 batch["modality_masks"][m] = masks[m]
                 batch["modality_values"][m] = torch.cat(values[m], dim=0)

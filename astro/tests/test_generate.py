@@ -382,7 +382,7 @@ def test_spectra_to_images_probes_spectra_directly_before_each_image_survey(jet_
         **next(m for m in jet_config.modalities if m["name"] == "legacy_north_g"),
         "name": "legacy_north_r",
         "band": "des-r",
-        "token_ids": [163, 164, 165],
+        "token_ids": [220, 221, 222],
     }
     galaxies = {
         "name": "galaxies",

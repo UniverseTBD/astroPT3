@@ -60,6 +60,7 @@ SEQ_LEN = 896
 
 # nanotron parameter prefixes of the TP-replicated modality modules
 REPLICATED_PREFIXES = (
+    "model.token_position_embeddings.pp_block.box_embedder.",
     "model.token_position_embeddings.pp_block.encoders.",
     "model.token_position_embeddings.pp_block.pos_embeds.",
     "model.token_position_embeddings.pp_block.flows.",
@@ -155,9 +156,10 @@ def main():
         for name, param in model.named_parameters()
         if name.startswith(REPLICATED_PREFIXES)
     }
-    assert replicated, (
-        "no replicated modality parameters found — did the naming change?"
-    )
+    assert any(
+        name.startswith("model.token_position_embeddings.pp_block.box_embedder.")
+        for name in replicated
+    ), "expected FourSpaceEmbedder parameters in TP-replicated set"
 
     # replicated weights identical across TP after deterministic init
     for name, param in sorted(replicated.items()):

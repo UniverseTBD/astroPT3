@@ -14,6 +14,7 @@ import torch
 
 from ..data.packing import ObjectSeq, PackedCollator
 from ..tokenization import BOS_ID, PAD_ID
+from . import move_batch
 
 
 def _float_value(value) -> float:
@@ -92,26 +93,12 @@ def embed_objects(
     if model.training:
         raise ValueError("Call model.eval() before extracting probe embeddings")
     device = next(model.parameters()).device
-    dtype = next(model.parameters()).dtype
     collator = PackedCollator(config, seq_len=seq_len)
     central = config.num_hidden_layers // 2
     features = []
     for i in range(0, len(objects), objects_per_batch):
         batch = collator(objects[i : i + objects_per_batch])
-        kwargs = {
-            k: (
-                {
-                    kk: vv.to(
-                        device=device, dtype=dtype if vv.is_floating_point() else None
-                    )
-                    for kk, vv in v.items()
-                }
-                if isinstance(v, dict)
-                else v.to(device)
-            )
-            for k, v in batch.items()
-        }
-        out = model(**kwargs, compute_loss=False, output_hidden_states=True)
+        out = model(**move_batch(batch, device), compute_loss=False, output_hidden_states=True)
         hidden = out.hidden_states[central]  # [B, T, H]
         input_ids = batch["input_ids"]
         mask = batch["modality_masks"].get(pool_modality)

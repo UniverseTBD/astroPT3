@@ -19,10 +19,10 @@ from astropt3.tokenization import (
 def test_special_token_ids_frozen():
     assert PAD_ID == 0 and BOS_ID == 1
     expected_blocks = {
-        "legacy_north_g": (160, 161, 162),
-        "legacy_north_r": (163, 164, 165),
-        "legacy_north_z": (166, 167, 168),
-        "spectra": (5, 6, 7),
+        "legacy_north_g": (220, 221, 222),
+        "legacy_north_r": (220, 221, 222),
+        "legacy_north_z": (220, 221, 222),
+        "spectra": (223, 224, 225),
         "Z": (8, 9, 10),
         "ebv": (11, 12, 13),
         "photometry": (14, 15, 16),
@@ -31,14 +31,14 @@ def test_special_token_ids_frozen():
         name: modality_token_ids(name) for name in expected_blocks
     } == expected_blocks
     config = AstroPT3Config()
-    assert config.vocab_size == 169
+    assert config.vocab_size == 226
     assert all(
         {"family", "source", "record_keys", "token_ids"} <= set(modality)
         for modality in config.modalities
     )
     assert {m["name"]: tuple(m["token_ids"]) for m in config.modalities} == expected_blocks
     active_tokens = special_token_map(config.modalities)
-    assert len(set(active_tokens.values())) == 23
+    assert len(set(active_tokens.values())) == 17  # pad, bos, photon_2d, photon_1d, Z, ebv, photometry
     frozen_tokens = special_token_map()
     assert all(frozen_tokens[name] == token_id for name, token_id in active_tokens.items())
     assert modality_token_ids("galaxies") == (23, 24, 25)
@@ -47,7 +47,7 @@ def test_special_token_ids_frozen():
 
 
 def test_new_token_blocks_fill_reservation_then_enlarge_vocab():
-    modalities = [m for m in AstroPT3Config().modalities if m["family"] != "image"] + [
+    modalities = [m for m in AstroPT3Config().modalities if m["family"] == "scalar"] + [
         {
             "name": f"extra_{index}",
             "input_size": 1,

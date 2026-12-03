@@ -24,39 +24,73 @@ VOCAB_SIZE = 64
 PAD_ID = 0
 BOS_ID = 1
 
-# Survey-wide image blocks must not acquire new meanings.
-_RESERVED_IMAGE_BASES = (2, 20, 53)
-# name -> (source, payload band or None for display RGB, first marker ID)
+# Survey-wide and retired per-band image/spectrum bases stay reserved so
+# auto-allocated scalars never collide with historical frozen blocks.
+_RESERVED_BASES = (2, 5, 20, 53, *range(160, 196, 3))
+# name -> (source, payload band or None for display RGB)
 FIXED_IMAGE_CATEGORIES = {
-    "galaxies": ("galaxies_with_hats", None, 23),
-    "legacy_north_g": ("legacy_north", "des-g", 160),
-    "legacy_north_r": ("legacy_north", "des-r", 163),
-    "legacy_north_z": ("legacy_north", "des-z", 166),
-    "legacy_south_g": ("legacy_south", "des-g", 169),
-    "legacy_south_r": ("legacy_south", "des-r", 172),
-    "legacy_south_i": ("legacy_south", "des-i", 175),
-    "legacy_south_z": ("legacy_south", "des-z", 178),
-    "hsc_g": ("hsc", "hsc-g", 181),
-    "hsc_r": ("hsc", "hsc-r", 184),
-    "hsc_i": ("hsc", "hsc-i", 187),
-    "hsc_z": ("hsc", "hsc-z", 190),
-    "hsc_y": ("hsc", "hsc-y", 193),
+    "galaxies": ("galaxies_with_hats", None),
+    "legacy_north_g": ("legacy_north", "des-g"),
+    "legacy_north_r": ("legacy_north", "des-r"),
+    "legacy_north_z": ("legacy_north", "des-z"),
+    "legacy_south_g": ("legacy_south", "des-g"),
+    "legacy_south_r": ("legacy_south", "des-r"),
+    "legacy_south_i": ("legacy_south", "des-i"),
+    "legacy_south_z": ("legacy_south", "des-z"),
+    "hsc_g": ("hsc", "hsc-g"),
+    "hsc_r": ("hsc", "hsc-r"),
+    "hsc_i": ("hsc", "hsc-i"),
+    "hsc_z": ("hsc", "hsc-z"),
+    "hsc_y": ("hsc", "hsc-y"),
+}
+# Frozen shared-interface blocks for unified 4D physical-coordinate flows (#119).
+# Placed above the 160-216 per-band/scalar range and inside the 256-row ladder vocab.
+PHOTON_GROUPS = ("photon_2d", "photon_1d")
+PHOTON_TOKEN_IDS: dict[str, tuple[int, int, int]] = {
+    "photon_2d": (220, 221, 222),
+    "photon_1d": (223, 224, 225),
+}
+PHOTON_PLACEHOLDER_TO_GROUP: dict[int, str] = {
+    ids[1]: group for group, ids in PHOTON_TOKEN_IDS.items()
 }
 _MODALITY_ID_BLOCKS = {
-    "spectra": 5,  # begin=5, placeholder=6, end=7
-    # ADR 0008 scalar modalities (one-token spans, GMM heads)
+    # ADR 0008 scalar modalities (one-token spans, GMM heads) and display RGB
     "Z": 8,  # begin=8, placeholder=9, end=10
     "ebv": 11,  # begin=11, placeholder=12, end=13
     "photometry": 14,  # begin=14, placeholder=15, end=16
-    **{name: base for name, (_, _, base) in FIXED_IMAGE_CATEGORIES.items()},
+    "galaxies": 23,  # begin=23, placeholder=24, end=25
+    # Calibrated 2D bands and 1D spectra share the frozen photon delimiter blocks.
+    "spectra": PHOTON_TOKEN_IDS["photon_1d"][0],
+    "sdss_spectra": PHOTON_TOKEN_IDS["photon_1d"][0],
+    **{
+        name: PHOTON_TOKEN_IDS["photon_2d"][0]
+        for name, (_, band) in FIXED_IMAGE_CATEGORIES.items()
+        if band is not None
+    },
 }
 
 
-def assign_modality_token_ids(modalities: list[dict]) -> list[dict]:
-    """Return config dicts with stable, non-overlapping three-id blocks.
+def photon_group(modality) -> str | None:
+    """Return the shared 4D photon interface name for a modality, or None if standalone."""
+    if isinstance(modality, dict):
+        family = modality.get("family")
+        image_format = modality.get("image_format", "physical")
+    else:
+        family = modality.family
+        image_format = modality.image_format
+    if family == "image" and image_format == "physical":
+        return "photon_2d"
+    if family == "spectrum":
+        return "photon_1d"
+    return None
 
-    Fixed blocks are reserved regardless of which modalities are enabled.
-    Other modalities consume free blocks in declaration order.
+
+def assign_modality_token_ids(modalities: list[dict]) -> list[dict]:
+    """Return config dicts with stable three-id blocks.
+
+    Calibrated 2D image bands and 1D spectra share the frozen ``PHOTON_TOKEN_IDS``
+    blocks; standalone modalities own non-overlapping blocks, with built-ins and
+    retired bases reserved regardless of which modalities are enabled.
     """
     if not modalities:
         raise ValueError("at least one modality is required")
@@ -67,7 +101,11 @@ def assign_modality_token_ids(modalities: list[dict]) -> list[dict]:
     used = {PAD_ID, BOS_ID}
     used.update(
         token_id
-        for base in (*_RESERVED_IMAGE_BASES, *_MODALITY_ID_BLOCKS.values())
+        for base in (
+            *_RESERVED_BASES,
+            *_MODALITY_ID_BLOCKS.values(),
+            *(ids[0] for ids in PHOTON_TOKEN_IDS.values()),
+        )
         for token_id in range(base, base + 3)
     )
     out = []
@@ -76,6 +114,18 @@ def assign_modality_token_ids(modalities: list[dict]) -> list[dict]:
         modality = dict(raw)
         name = str(modality["name"])
         raw_ids = modality.get("token_ids")
+        if (group := photon_group(modality)) is not None:
+            expected = PHOTON_TOKEN_IDS[group]
+            if raw_ids is not None:
+                try:
+                    parsed = tuple(int(token_id) for token_id in raw_ids)
+                except (TypeError, ValueError) as error:
+                    raise ValueError(f"modality {name!r} has invalid token_ids") from error
+                if parsed != expected:
+                    raise ValueError(f"modality {name!r} must use {group} token_ids {expected}")
+            modality["token_ids"] = list(expected)
+            out.append(modality)
+            continue
         if raw_ids is None and name in _MODALITY_ID_BLOCKS:
             base = _MODALITY_ID_BLOCKS[name]
             token_ids = (base, base + 1, base + 2)
@@ -137,14 +187,22 @@ def modality_token_ids(name: str) -> tuple[int, int, int]:
 def special_token_map(modalities: list[dict] | None = None) -> dict[str, int]:
     """Human-readable token map for built-in or config-carried modalities."""
     tokens = {"<|pad|>": PAD_ID, "<|bos|>": BOS_ID}
-    blocks = (
-        {name: (base, base + 1, base + 2) for name, base in _MODALITY_ID_BLOCKS.items()}
-        if modalities is None
-        else {
-            str(modality["name"]): tuple(modality["token_ids"])
-            for modality in modalities
+    if modalities is None:
+        blocks = {
+            **PHOTON_TOKEN_IDS,
+            **{
+                name: (base, base + 1, base + 2)
+                for name, base in _MODALITY_ID_BLOCKS.items()
+                if (base, base + 1, base + 2) not in PHOTON_TOKEN_IDS.values()
+            },
         }
-    )
+    else:
+        blocks = {}
+        for modality in modalities:
+            if (group := photon_group(modality)) is not None:
+                blocks[group] = PHOTON_TOKEN_IDS[group]
+            else:
+                blocks[str(modality["name"])] = tuple(modality["token_ids"])
     for name, (begin, placeholder, end) in blocks.items():
         tokens[f"<|begin_{name}|>"] = begin
         tokens[f"<|{name}|>"] = placeholder
@@ -205,11 +263,6 @@ def patchify_spectrum(
 def unpatchify_spectrum(patches: torch.Tensor, length: int) -> torch.Tensor:
     """Inverse of :func:`patchify_spectrum` (drops the zero padding)."""
     return einops.rearrange(patches, "n p -> (n p)")[:length]
-
-
-def normalize_wavelength(lam: torch.Tensor) -> torch.Tensor:
-    """Normalize wavelength in Angstroms to ~[0, 1] (astroPT convention)."""
-    return (lam - 3000.0) / 7000.0
 
 
 def spiral_index(n: int) -> np.ndarray:

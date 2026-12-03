@@ -23,6 +23,7 @@ from astropt3.data.nanotron_loader import (
 from astropt3.data.nanotron_loader import (
     regroup_micro_batch as regroup,
 )
+from astropt3.modalities import BOX_DIM
 from astropt3.tokenization import BOS_ID, modality_token_ids
 
 MBS = 2
@@ -86,6 +87,7 @@ def test_micro_batch_contract(tiny_config):
             assert flat["input_ids"].shape == (MBS, SEQ_LEN)
             assert flat["position_ids"].shape == (MBS, SEQ_LEN)
             assert flat["input_ids"].dtype == torch.long
+            by_placeholder: dict[int, torch.Tensor] = {}
             for name in registry.names():
                 mod = registry.get_config(name)
                 mask = flat[f"{name}_mask"]
@@ -98,8 +100,13 @@ def test_micro_batch_contract(tiny_config):
                 assert torch.isfinite(values).all()
                 assert len(positions) == len(values)
                 _, placeholder_id, _ = modality_token_ids(name)
-                assert torch.equal(mask, flat["input_ids"] == placeholder_id)
+                assert (flat["input_ids"][mask] == placeholder_id).all()
+                prev = by_placeholder.get(placeholder_id)
+                by_placeholder[placeholder_id] = mask.int() if prev is None else prev + mask.int()
                 assert not mask[:, 0].any()
+            for placeholder_id, counts in by_placeholder.items():
+                assert int(counts.max()) == 1
+                assert torch.equal(counts.bool(), flat["input_ids"] == placeholder_id)
             assert (flat["position_ids"][:, 0] == 0).all()
             assert (flat["input_ids"][:, 0] == BOS_ID).all()
 
@@ -121,7 +128,7 @@ def test_image_only_records_ship_empty_spectra_tensors(tiny_config, tiny_model, 
     assert not flat["spectra_mask"].any()
     assert flat["spectra_values"].shape == (0, 64)
     assert flat["spectra_values"].dtype == torch.float32
-    assert flat["spectra_positions"].shape == (0, 1)
+    assert flat["spectra_positions"].shape == (0, BOX_DIM)
     assert flat["Z_values"].shape == (0, 1)
     assert flat["Z_positions"].dtype == torch.long
     with torch.no_grad():

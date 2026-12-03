@@ -17,6 +17,7 @@ import torch
 
 from ..data.packing import PackedCollator
 from ..data.scalar_registry import scalar_inverse
+from . import move_batch
 
 OUTLIER_THRESHOLD = 0.15  # |d log(1+z)| — the standard photo-z outlier cut
 
@@ -31,19 +32,10 @@ def scalar_head_metrics(
     if target in model.categorical_names:
         raise ValueError(f"{target!r} is categorical; score it by accuracy, not regression metrics")
     device = next(model.parameters()).device
-    dtype = next(model.parameters()).dtype
     collator = PackedCollator(model.config, seq_len=seq_len)
     preds, sigmas = [], []
     for i in range(0, len(objects), objects_per_batch):
-        batch = collator(objects[i : i + objects_per_batch])
-        kwargs = {
-            k: (
-                {kk: vv.to(device=device, dtype=dtype if vv.is_floating_point() else None) for kk, vv in v.items()}
-                if isinstance(v, dict)
-                else v.to(device)
-            )
-            for k, v in batch.items()
-        }
+        kwargs = move_batch(collator(objects[i : i + objects_per_batch]), device)
         out = model(**kwargs, compute_loss=False)
         from ..modeling_astropt3 import left_shift_mask
 

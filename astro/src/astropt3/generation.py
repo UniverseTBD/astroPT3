@@ -24,13 +24,16 @@ import torch.nn.functional as F
 
 from .data.packing import ObjectSeq, PackedCollator
 from .data.scalar_registry import constrain_scalar_sample
+from .eval import move_batch
 from .flows import flow_object_ids
+from .modalities import PHOTON_GROUPS
 
 
 def sample_gmm(
     logits_pi, mu, log_sigma, *, temperature=1.0, argmax=False, generator=None
 ):
     """One draw per row from a diagonal GMM ([n, K], [n, K, D] -> [n, D])."""
+    logits_pi, mu, log_sigma = logits_pi.float(), mu.float(), log_sigma.float()
     pi = torch.softmax(logits_pi, dim=-1)
     if argmax:
         return (pi.unsqueeze(-1) * mu).sum(dim=-2)
@@ -73,6 +76,7 @@ def generate(
     ids = template.input_ids.to(device)
     masks = {m: mask.to(device) for m, mask in template.masks.items()}
     positions = {m: pos.to(device) for m, pos in template.positions.items()}
+    module_keys = {m: model.module_key(m, ids, masks[m]) for m in masks}
     # latent (flowed) tokens so far, [n, count_m, D]; generated spans start empty
     values = {}
     for m in masks:
@@ -81,12 +85,15 @@ def generate(
             values[m] = v.new_empty(n, 0, v.shape[-1])
         else:
             if m not in model.scalar_names:
-                v, _ = model.flows[m](
-                    v, positions[m], torch.zeros(len(v), device=device, dtype=torch.long)
+                v, _ = model.flow_span(
+                    module_keys[m],
+                    v,
+                    positions[m],
+                    torch.zeros(len(v), device=device, dtype=torch.long),
                 )
             values[m] = v.unsqueeze(0).expand(n, -1, -1)
 
-    def prefix_kwargs(t):
+    def prefix_kwargs(t, m_t):
         kw = {
             "input_ids": ids[:t].unsqueeze(0).expand(n, -1),
             "position_ids": torch.arange(t, device=device).unsqueeze(0).expand(n, -1),
@@ -106,14 +113,20 @@ def generate(
             kw["modality_positions"][m] = (
                 pos.repeat(n) if pos.dim() == 1 else pos.repeat(n, 1)
             )
+        if module_keys[m_t] in PHOTON_GROUPS:
+            # Position t-1 predicts token t; inject the target 4D box into the trunk.
+            target_idx = int(masks[m_t][:t].sum().item())
+            kw["next_query_box"] = (
+                positions[m_t][target_idx].unsqueeze(0).expand(n, -1)
+            )
         return kw
 
     for t in range(1, len(ids)):
         m_t = next((m for m in masks if masks[m][t]), None)
         if m_t is None or m_t not in generate_modalities:
             continue
-        out = model(**prefix_kwargs(t), compute_loss=False, values_are_latents=True)
-        head = model.decoders[m_t](out.last_hidden_state[:, -1])
+        out = model(**prefix_kwargs(t, m_t), compute_loss=False, values_are_latents=True)
+        head = model.decoders[module_keys[m_t]](out.last_hidden_state[:, -1])
         if m_t in model.categorical_names:
             # categorical scalar: draw a class, embed it back as its one-hot
             if argmax or temperature <= 0:  # temperature 0 is the mode
@@ -142,9 +155,11 @@ def generate(
     for m in generate_modalities - model.scalar_names:
         length = values[m].shape[1]
         pos = positions[m]
-        decoded, _ = model.flows[m](
+        pos_rep = pos.repeat(n) if pos.ndim == 1 else pos.repeat(n, 1)
+        decoded, _ = model.flow_span(
+            module_keys[m],
             values[m].reshape(n * length, -1),
-            pos.repeat(n) if pos.ndim == 1 else pos.repeat(n, 1),
+            pos_rep,
             torch.arange(n, device=device).repeat_interleave(length),
             reverse=True,
         )
@@ -162,21 +177,15 @@ def reconstruct(model, template: ObjectSeq) -> dict:
     """
     model.eval()
     device = next(model.parameters()).device
-    batch = PackedCollator(model.config, seq_len=len(template))([template])
-    batch = {
-        k: (
-            {kk: vv.to(device) for kk, vv in v.items()}
-            if isinstance(v, dict)
-            else v.to(device)
-        )
-        for k, v in batch.items()
-    }
+    batch = move_batch(PackedCollator(model.config, seq_len=len(template))([template]), device)
     out = model(**batch)
     preds = {}
     for m, pred in out.predictions.items():
         if m not in model.scalar_names:
-            pred, _ = model.flows[m](
-                pred, batch["modality_positions"][m],
+            pred, _ = model.flow_span(
+                model.module_key(m, batch["input_ids"], batch["modality_masks"][m]),
+                pred,
+                batch["modality_positions"][m],
                 flow_object_ids(batch["position_ids"], batch["modality_masks"][m]),
                 reverse=True,
             )

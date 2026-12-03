@@ -83,11 +83,13 @@ survey data to model input (using LegacySurvey and DESI as examples):
    each patch's mean and variance would break the flow's likelihood in patch
    space. Present modality spans are wrapped in frozen special tokens and
    shuffled in a deterministic order based on the source id and stream draw.
-   Each calibrated band is a span with its own begin, placeholder and end IDs.
-   `legacy_north_g`, `legacy_south_g` and `hsc_g` are separate categories
-   regardless of patch index or span order. Absent sources contribute no spans;
-   a present cube must contain each configured band exactly once. A DESI
-   spectrum contributes 122 patches and an optional scalar contributes one token.
+   Calibrated 2D image bands share the frozen `photon_2d` markers (`220–222`)
+   and 1D spectra share `photon_1d` (`223–225`), distinguished purely by their
+   continuous 8-D physical 4D coordinate boxes (`FourSpaceEmbedder`) while
+   retaining per-modality masks, `pre_flow_noise_max`, and loss logging.
+   Absent sources contribute no spans; a present cube must contain each
+   configured band exactly once. A DESI spectrum contributes 122 patches and an
+   optional scalar contributes one token.
    See [image categories](#image-categories-and-checkpoints) for the token budget.
 
 5. **Packing** (`PackedCollator`): whole objects (never split) are packed
@@ -105,22 +107,23 @@ survey data to model input (using LegacySurvey and DESI as examples):
 
 ### Image categories and checkpoints
 
-| Source | Categories, in ID-block order | Marker IDs | Tokens with BOS, image only |
+| Source | Categories | Marker IDs | Tokens with BOS, image only |
 |---|---|---|---:|
-| Legacy North | `legacy_north_{g,r,z}` | 160–168 | 439 |
-| Legacy South | `legacy_south_{g,r,i,z}` | 169–180 | 585 |
-| HSC | `hsc_{g,r,i,z,y}` | 181–195 | 731 |
+| Legacy North | `legacy_north_{g,r,z}` | 220–222 (`photon_2d`) | 439 |
+| Legacy South | `legacy_south_{g,r,i,z}` | 220–222 (`photon_2d`) | 585 |
+| HSC | `hsc_{g,r,i,z,y}` | 220–222 (`photon_2d`) | 731 |
 | Galaxies-with-hats | `galaxies` (display RGB) | 23–25 | 579 |
 
-Each row's IDs are assigned in consecutive triplets per category. Training
-recipes use a 256-row vocabulary; there is no text vocabulary. The
-survey-wide image blocks at 2–4, 20–22, and 53–55 stay reserved. The ladder
-leaves 38–52 unassigned and uses 196–216 for its seven additional survey
-scalar blocks, preserving marker meanings across recipes. HF and
-Nanotron checkpoints carry the same modality definitions, including `band`
-and `image_format` where applicable. Each band has its own encoder, position
-embedding, flow and head. Train the band models from scratch; resume requires
-a checkpoint with the same modality definitions.
+Calibrated 2D image bands share `photon_2d` (`220–222`) and 1D spectra share
+`photon_1d` (`223–225`); standalone display RGB (`galaxies`) and ADR 0008
+scalars keep unique consecutive triplets. Training recipes use a 256-row
+vocabulary; there is no text vocabulary. Historical survey/band bases (`2–4`,
+`5–7`, `20–22`, `53–55`, `160–195`) stay reserved so auto-allocated scalars
+never collide with them. HF and Nanotron checkpoints carry the same modality
+definitions, including `band` and `image_format` where applicable. Calibrated
+bands share one `photon_2d` encoder, flow, and GMM head (and spectra share one
+`photon_1d` trio) conditioned on `FourSpaceEmbedder`; resume requires a
+checkpoint with matching modality definitions.
 
 The offline packing test puts each Legacy anchor on a separate object, with
 HSC and RGB partners. The two image-only objects use 3640 of 4096 slots when
@@ -132,20 +135,20 @@ or throughput of the live training stream.
 Both implementations share this spec (`modeling_astropt3.py` is the readable
 reference):
 
-- **Input assembly**: `embed_tokens(input_ids)` over the modality vocabulary, plus an
-  *additive* delta at each modality-placeholder slot:
-  `embed(<|m|>) + encoder_m(value) + pos_embed_m(position)`. The placeholder
-  embedding acts as a learned modality-type embedding; nothing is overwritten
-  in place.
-- **Encoders** are a single per-modality `nn.Linear` (data space -> embedding
-  space). Image positions go through an `nn.Embedding` (index type), spectra
-  positions through a small affine layer (continuous type). Each patch
-  modality also has a per-modality normalizing flow (`JetFormerFlow`, ViT
-  conditioners over each object's modality span; `docs/jetformer-flow.md`)
-  that maps its raw patch values to latents z — z is both what gets embedded and what
-  the `GMMHead` decoder predicts. Scalars bypass the flow: continuous values
-  use a `GMMHead` on the normalized value; categorical values are one-hot on
-  input and use a `CategoricalHead` with cross-entropy.
+- **Input assembly**: `embed_tokens(input_ids)` over the modality vocabulary, plus
+  *additive* deltas built by `astropt3.modalities.embed_modalities`:
+  - Calibrated 2D image bands (`photon_2d`) and 1D spectra (`photon_1d`) add
+    `encoder_g(z) + obs_embed(box)` at `mask` and target-box `query_embed(box)`
+    at `left_shift_mask(mask)` via the shared `FourSpaceEmbedder`, so every
+    transformer layer sees the next token's 4D physical box.
+  - Standalone display RGB (`galaxies`) adds `encoder_m(z) + pos_embeds[m](pos)`;
+    scalars add `encoder_m(value)` directly onto their unique token embedding.
+- **Flows and heads**: shared `JetFormerFlow` + `Encoder` + `GMMHead` for
+  `photon_2d` and `photon_1d` (span-independent batched flows conditioned on
+  `FourSpaceEmbedder`), plus one standalone flow/head for display RGB
+  (`galaxies`). Scalars bypass flows: continuous scalars use a `GMMHead` on
+  raw normalized values; categorical scalars are one-hot on input and use a
+  `CategoricalHead` with cross-entropy.
 - **Body**: the stock SmolLM3 decoder stack, consuming `inputs_embeds`.
   RoPE θ=100k, **NoPE every 4th layer** (`no_rope_layer: 4` /
   `no_rope_layer_interval: 4`), GQA, RMSNorm ε=1e-6, SwiGLU, bf16 training.

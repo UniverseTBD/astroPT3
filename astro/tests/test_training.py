@@ -67,8 +67,8 @@ def test_default_recipe_keeps_reserved_modality_tokens(default_recipe):
     model = default_recipe["model"]["model_config"]
     modalities = {m["name"]: m for m in model["modalities"]}
     assert model["vocab_size"] == 256
-    assert modalities["spectra"]["token_ids"] == [5, 6, 7]
-    assert modalities["sdss_spectra"]["token_ids"] == [17, 18, 19]
+    assert modalities["spectra"]["token_ids"] == [223, 224, 225]
+    assert modalities["sdss_spectra"]["token_ids"] == [223, 224, 225]
     rgb = modalities["galaxies"]
     assert rgb["image_format"] == "rgb" and "band" not in rgb
     assert rgb["token_ids"] == [23, 24, 25]
@@ -78,15 +78,14 @@ def test_default_recipe_keeps_reserved_modality_tokens(default_recipe):
     used_ids = {i for m in modalities.values() for i in m["token_ids"]}
     assert used_ids.isdisjoint(range(38, 56))
     assert used_ids.isdisjoint(range(142, 148))
-    for source, key, prefix, bands, first_id in (
-        ("legacy_north", "image", "des", "grz", 160),
-        ("legacy_south", "legacy_south_image", "des", "griz", 169),
-        ("hsc", "hsc_image", "hsc", "grizy", 181),
+    for source, key, prefix, bands in (
+        ("legacy_north", "image", "des", "grz"),
+        ("legacy_south", "legacy_south_image", "des", "griz"),
+        ("hsc", "hsc_image", "hsc", "grizy"),
     ):
-        for index, band in enumerate(bands):
+        for band in bands:
             modality = modalities[f"{source}_{band}"]
-            begin = first_id + 3 * index
-            assert modality["token_ids"] == [begin, begin + 1, begin + 2]
+            assert modality["token_ids"] == [220, 221, 222]
             assert modality["source"] == source and modality["record_keys"] == [key]
             assert modality["band"] == f"{prefix}-{band}"
             assert (modality["input_size"], modality["patch_size"], modality["max_positions"]) == (64, 8, 144)
@@ -238,9 +237,11 @@ def test_spawned_worker_includes_hsc(monkeypatch, default_recipe):
     try:
         batch = next(iterator)
         assert batch["input_ids"].shape == (1, 1536)
-        for band, token in zip("grizy", range(182, 195, 3), strict=True):
+        for band in "grizy":
+            mask = batch[f"hsc_{band}_mask"]
             assert batch[f"hsc_{band}_values"].shape == (144, 64)
-            assert int((batch["input_ids"] == token).sum()) == 144
+            assert int(mask.sum()) == 144
+            assert (batch["input_ids"][mask] == 221).all()
         assert all(
             torch.isfinite(value).all()
             for key, value in batch.items()
@@ -324,7 +325,8 @@ def test_resume_normalizes_modalities_and_preserves_legacy_checkpoint(
 ):
     model = default_recipe["model"]["model_config"]
     model["modalities"] = model["modalities"][:count]
-    model["modalities"][0].update(name="legacy_patches", token_ids=[56, 57, 58])
+    model["modalities"][0].update(name="legacy_patches")
+    model["modalities"][0].pop("token_ids", None)
     saved = copy.deepcopy(model)
     registry = run.loader.hf_config_from_modalities(model["modalities"]).modality_registry()
     saved["modalities"] = list(reversed(registry.to_list()))
@@ -343,19 +345,25 @@ def test_resume_normalizes_modalities_and_preserves_legacy_checkpoint(
 
 @pytest.mark.parametrize("field,value", [
     ("missing", None), ("name", "renamed"), ("token_ids", [148, 149, 150]),
-    ("source", "different-survey"), ("input_size", 384), ("pos_input_size", 2), ("band", "des-r"),
+    ("source", "desi"), ("input_size", 3), ("max_positions", 512), ("band", "des-r"),
+    ("pos_type", "index"),
 ])
 def test_resume_rejects_generic_modality_mismatches(tmp_path, default_recipe, field, value):
     model = default_recipe["model"]["model_config"]
     if field == "band":
         # Exercise a valid config mismatch, not rejection of a fixed marker's identity.
-        model["modalities"][0].update(name="custom_band", token_ids=[148, 149, 150])
+        model["modalities"][0].update(name="custom_band")
     saved = copy.deepcopy(model)
     if field == "missing":
         saved["modalities"].pop(0)
     else:
-        name = "custom_band" if field == "band" else "sdss_spectra"
-        next(m for m in saved["modalities"] if m["name"] == name)[field] = value
+        target_name = {
+            "band": "custom_band",
+            "token_ids": "gwh_redshift",
+            "input_size": "gwh_redshift",
+            "pos_type": "gwh_redshift",
+        }.get(field, "sdss_spectra")
+        next(m for m in saved["modalities"] if m["name"] == target_name)[field] = value
     write_resume(tmp_path, saved)
     with pytest.raises(ValueError, match="Checkpoint modalities differ"):
         run.validate_resume(tmp_path, model)
@@ -582,22 +590,34 @@ def test_echo_shuffle_preserves_multi_object_rows_and_patch_alignment(echo_batch
     before = {key: value.clone() for key, value in batch.items()}
     changed = False
     for echoed in echo_loader([batch], config, echo_factor=3, seed=42):
+        by_placeholder: dict[int, torch.Tensor] = {}
         for name in config.modality_registry().names():
-            begin, placeholder, end = config.modality_registry().get_config(name).token_ids
-            assert torch.equal(echoed[f"{name}_mask"], echoed["input_ids"] == placeholder)
+            _, placeholder, _ = config.modality_registry().get_config(name).token_ids
+            mask = echoed[f"{name}_mask"]
+            assert (echoed["input_ids"][mask] == placeholder).all()
+            prev = by_placeholder.get(placeholder)
+            if prev is not None:
+                assert not (prev & mask).any()
+                by_placeholder[placeholder] = prev | mask
+            else:
+                by_placeholder[placeholder] = mask.clone()
             assert echoed[f"{name}_values"] is batch[f"{name}_values"]
             assert echoed[f"{name}_positions"] is batch[f"{name}_positions"]
+        for placeholder, union_mask in by_placeholder.items():
+            assert torch.equal(union_mask, echoed["input_ids"] == placeholder)
         assert echoed["position_ids"] is batch["position_ids"]
-        for old_row, new_row in zip(batch["input_ids"].tolist(), echoed["input_ids"].tolist(), strict=True):
+        for r_idx, (old_row, new_row) in enumerate(
+            zip(batch["input_ids"].tolist(), echoed["input_ids"].tolist(), strict=True)
+        ):
             starts = [i for i, token in enumerate(old_row) if token == BOS_ID]
             ends = starts[1:] + [old_row.index(PAD_ID)] if starts else []
             for start, end in zip(starts, ends, strict=True):
                 old_spans, new_spans = {}, {}
                 for name in config.modality_registry().names():
-                    begin, _, finish = config.modality_registry().get_config(name).token_ids
-                    for row, spans in ((old_row, old_spans), (new_row, new_spans)):
-                        if begin in row[start:end]:
-                            a, b = row.index(begin, start, end), row.index(finish, start, end)
+                    for src, row, spans in ((batch, old_row, old_spans), (echoed, new_row, new_spans)):
+                        positions = src[f"{name}_mask"][r_idx, start:end].nonzero(as_tuple=True)[0]
+                        if len(positions):
+                            a, b = start + int(positions[0]) - 1, start + int(positions[-1]) + 1
                             spans[name] = row[a:b + 1]
                 assert old_spans == new_spans
                 assert new_row[start] == BOS_ID
@@ -638,7 +658,7 @@ def test_echo_runs_independent_model_optimizer_updates(echo_batch, tiny_config, 
         torch.testing.assert_close(result.loss, sum(weights[f] * families[f] for f in families)
                                    / sum(weights[f] for f in families))
         result.loss.backward()
-        for module in (model.flows["hsc_g"], model.decoders["hsc_g"]):
+        for module in (model.flows["photon_2d"], model.decoders["photon_2d"]):
             assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in module.parameters())
         optimizer.step()
         snapshots.append(next(model.parameters()).detach().clone())
@@ -721,7 +741,8 @@ def test_main_wires_echo_accounting_and_restarts_mid_group(
         modalities = default_recipe["model"]["model_config"]["modalities"]
         modalities = [m for m in modalities if m["name"] in {"legacy_north_g", "spectra"}]
         for index, name in enumerate(("legacy_patches", "desi_flux")):
-            modalities[index].update(name=name, token_ids=list(range(56 + 3 * index, 59 + 3 * index)))
+            modalities[index].update(name=name)
+            modalities[index].pop("token_ids", None)
         default_recipe["model"]["model_config"]["modalities"] = modalities
         default_recipe["tokens"]["train_steps"] = 123
         default_recipe["logging"]["iteration_step_info_interval"] = 10

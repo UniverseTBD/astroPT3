@@ -1,12 +1,10 @@
 """Modality registry and the modules that move data in and out of embedding space.
 
-Ported from astroPT (src/astropt/model.py). Each modality contributes:
-
-- ``Encoder``:   data space  -> embedding space (one token per patch)
-- ``PositionEmbedder``: per-modality positional information, added to the
-  input embeddings (SmolLM3's RoPE/NoPE over the flat sequence is unchanged).
-- a per-modality flow (``flows.JetFormerFlow``) + ``GMMHead`` (embedding space -> data
-  space, the jetformer regression head; see below).
+Calibrated 2D image bands and 1D spectra share ``FourSpaceEmbedder``,
+``Encoder``, ``JetFormerFlow``, and ``GMMHead`` under ``photon_2d`` and
+``photon_1d``. Display RGB keeps its own flow, ``Encoder``, ``nn.Embedding``
+position table, and ``GMMHead``; ADR 0008 scalars bypass flows and use their
+unique special-token embedding directly with a ``GMMHead`` or ``CategoricalHead``.
 """
 
 from __future__ import annotations
@@ -18,50 +16,121 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .tokenization import FIXED_IMAGE_CATEGORIES
+from .tokenization import (
+    FIXED_IMAGE_CATEGORIES,
+    PHOTON_GROUPS,
+    PHOTON_PLACEHOLDER_TO_GROUP,
+    photon_group,
+)
+
+BOX_DIM = 8
+_FOURIER_SCALES = (0.25 * math.pi, 0.5 * math.pi, 1.0 * math.pi, 2.0 * math.pi)
+FOURIER_DIM = BOX_DIM * (1 + 2 * len(_FOURIER_SCALES))
+
+
+def left_shift_mask(mask: torch.Tensor) -> torch.Tensor:
+    """Positions whose NEXT token is a masked-True position (``starts-1`` alignment)."""
+    shifted = torch.zeros_like(mask)
+    shifted[:, :-1] = mask[:, 1:]
+    return shifted
+
+
+def make_4d_boxes(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    dx: torch.Tensor,
+    dy: torch.Tensor,
+    lam: torch.Tensor,
+    dlam: torch.Tensor,
+    psf_fwhm: torch.Tensor,
+    noise_sigma: torch.Tensor,
+) -> torch.Tensor:
+    """Pack physical patch coordinates into O(1) float32 ``[N, 8]`` 4D boxes.
+
+    Layout: ``[arcsinh(x"), arcsinh(y"), ln(dx"), ln(dy"), ln(lam/5000A),
+    ln(dlam/lam), ln(psf_fwhm"), ln(noise_sigma)]``.
+    """
+    x, y, dx, dy, lam, dlam, psf_fwhm, noise_sigma = torch.broadcast_tensors(
+        *(torch.as_tensor(v, dtype=torch.float32) for v in (x, y, dx, dy, lam, dlam, psf_fwhm, noise_sigma))
+    )
+    for name, tensor in (
+        ("dx", dx), ("dy", dy), ("lam", lam), ("dlam", dlam),
+        ("psf_fwhm", psf_fwhm), ("noise_sigma", noise_sigma),
+    ):
+        if not bool((tensor > 0).all()):
+            raise ValueError(f"4D box coordinate {name!r} must be strictly positive")
+    boxes = torch.stack(
+        (
+            torch.arcsinh(x),
+            torch.arcsinh(y),
+            torch.log(dx),
+            torch.log(dy),
+            torch.log(lam / 5000.0),
+            torch.log(dlam / lam),
+            torch.log(psf_fwhm),
+            torch.log(noise_sigma),
+        ),
+        dim=-1,
+    )
+    if not bool(torch.isfinite(boxes).all()):
+        raise ValueError("4D box coordinates must be finite")
+    return boxes
+
+
+class FourSpaceEmbedder(nn.Module):
+    """Shared 4D physical-box embedder for observation, next-token query, and flow conditioning.
+
+    Uses fixed smooth multi-scale sinusoidal features (regularized bandwidth avoids
+    lookup-table memorization on sparse filter wavelengths) followed by plain
+    ``nn.Linear`` layers so Nanotron's init/TP replication and HF<->Nanotron
+    weight conversion work without custom parameter hooks.
+    """
+
+    def __init__(self, hidden_size: int, flow_hidden: int):
+        super().__init__()
+        self.fc1 = nn.Linear(FOURIER_DIM, hidden_size)
+        self.obs_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.query_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.flow_proj = nn.Linear(hidden_size, flow_hidden, bias=False)
+
+    def _featurize(self, boxes: torch.Tensor) -> torch.Tensor:
+        if boxes.ndim < 1 or boxes.shape[-1] != BOX_DIM:
+            raise ValueError(f"expected boxes[..., {BOX_DIM}], got {tuple(boxes.shape)}")
+        x = boxes.float()
+        parts = [x]
+        for scale in _FOURIER_SCALES:
+            scaled = x * scale
+            parts.append(torch.sin(scaled))
+            parts.append(torch.cos(scaled))
+        feats = torch.cat(parts, dim=-1)
+        return F.silu(self.fc1(feats.to(self.fc1.weight.dtype)))
+
+    def forward(
+        self, boxes: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        base = self._featurize(boxes)
+        return self.obs_proj(base), self.query_proj(base), self.flow_proj(base)
+
+    def encode_flow(self, boxes: torch.Tensor) -> torch.Tensor:
+        return self.flow_proj(self._featurize(boxes))
+
+    def encode_obs_query(
+        self, boxes: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        base = self._featurize(boxes)
+        return self.obs_proj(base), self.query_proj(base)
+
+    def encode_query(self, boxes: torch.Tensor) -> torch.Tensor:
+        return self.query_proj(self._featurize(boxes))
 
 
 @dataclass
 class ModalityConfig:
-    """Configuration for a single modality.
-
-    Attributes:
-        name: modality name, source-and-band qualified for physical images.
-        input_size: flattened patch vector length (e.g. 8*8 = 64 for images).
-        patch_size: patch side length (images) or window length (1-D data).
-        pos_type: "index" for learned integer-position embeddings,
-            "continuous" for a projected float position (e.g. wavelength).
-        pos_input_size: dimensionality of the continuous position vector.
-        max_positions: number of learned positions when pos_type == "index".
-        family: objective family: image, spectrum, or scalar.
-        source: source survey/product name used for provenance and dispatch.
-        record_keys: record field(s) carrying this modality.
-        token_ids: frozen (begin, placeholder, end) special-token block.
-        band: physical image channel label in the source payload, e.g. ``des-g``.
-        image_format: ``physical`` for one calibrated band, ``rgb`` for a display composite.
-        image_crop: central crop side in pixels before patchify (0 keeps the
-            whole image); 96 turns 152x152 survey cutouts into 144 patch-8 tokens.
-        image_resize: target square side in pixels after optional crop via area
-            downsampling (0 keeps the native/cropped size).
-        pre_flow_noise_max: initial Gaussian sigma in normalized patch units,
-            cosine-annealed to zero during training. Zero disables it.
-        ADR 0008 scalar modality (``family == "scalar"``) — a one-token span holding a
-            physical quantity (Z, ebv, photometry). Scalars bypass the
-            jetformer flow (their dims are odd and a flow buys nothing on a
-            scalar) and are predicted by a ``GMMHead`` directly, with
-            ``gmm_nll`` on the raw normalized value as the loss.
-        categories: class count of a categorical scalar (0 = continuous). Its
-            one record key holds a class index, the token value is the one-hot
-            vector (``input_size == categories``), and a ``CategoricalHead``
-            replaces the GMM: softmax over classes, cross-entropy loss, because a
-            density over class indices would invent an ordering.
-    """
+    """Configuration for a single modality."""
 
     name: str
     input_size: int
     patch_size: int
-    pos_type: str = "index"
-    pos_input_size: int = 1
     max_positions: int = 1024
     family: str | None = None
     source: str | None = None
@@ -99,7 +168,7 @@ class ModalityConfig:
                 f"modality {self.name!r} may only declare band, image_format, or image_resize for images"
             )
         if fixed := FIXED_IMAGE_CATEGORIES.get(self.name):
-            source, band, _ = fixed
+            source, band = fixed
             image_format = "rgb" if band is None else "physical"
             if (self.family, self.source, self.band, self.image_format) != ("image", source, band, image_format):
                 raise ValueError(f"modality {self.name!r} must use source {source!r} and "
@@ -132,12 +201,8 @@ class ModalityConfig:
     def _validate_patch_modality(self):
         if self.input_size % 2:
             raise ValueError("jetformer flows require an even input_size for patch modalities")
-        if self.pos_type not in ("index", "continuous"):
-            raise ValueError(f"unknown pos_type {self.pos_type!r}")
-        for field in ("max_positions", "pos_input_size"):
-            value = getattr(self, field)
-            if type(value) is not int or value < 1:
-                raise ValueError(f"modality {self.name!r} {field} must be a positive integer")
+        if type(self.max_positions) is not int or self.max_positions < 1:
+            raise ValueError(f"modality {self.name!r} max_positions must be a positive integer")
 
     def _validate_image(self):
         if self.image_format == "rgb":
@@ -175,8 +240,6 @@ class ModalityConfig:
             "name": self.name,
             "input_size": self.input_size,
             "patch_size": self.patch_size,
-            "pos_type": self.pos_type,
-            "pos_input_size": self.pos_input_size,
             "max_positions": self.max_positions,
             "family": self.family,
             "source": self.source,
@@ -215,12 +278,7 @@ class ModalityRegistry:
 
 
 class Encoder(nn.Module):
-    """Data space -> embedding space: a single linear projection.
-
-    The flow that precedes jetformer's latent space lives on the model
-    (``AstroPT3Model.flows``); this just projects the (possibly flowed)
-    patch value into embedding space.
-    """
+    """Data space -> embedding space: a single linear projection."""
 
     def __init__(self, hidden_size: int, in_size: int, bias: bool = False):
         super().__init__()
@@ -230,64 +288,30 @@ class Encoder(nn.Module):
         return self.c_fc(x)
 
 
-class PositionEmbedder(nn.Module):
-    """Per-modality positional embedding, added to the input embeddings.
-
-    pos_type "index": learned nn.Embedding over integer patch indices.
-    pos_type "continuous": affine projection of a float position vector
-    (e.g. normalized wavelength), so positions off the training grid embed
-    sensibly.
-    """
-
-    def __init__(self, hidden_size: int, modality: ModalityConfig, bias: bool = False):
-        super().__init__()
-        self.pos_type = modality.pos_type
-        if modality.pos_type == "index":
-            self.embed = nn.Embedding(modality.max_positions, hidden_size)
-        elif modality.pos_type == "continuous":
-            self.embed = nn.Linear(modality.pos_input_size, hidden_size, bias=bias)
-        else:
-            raise ValueError(f"unknown pos_type {modality.pos_type!r}")
-
-    def forward(self, pos):
-        if self.pos_type == "index":
-            return self.embed(pos)
-        return self.embed(pos.to(self.embed.weight.dtype))
-
-
-# --- "jetformer" tokeniser: normalizing flow + GMM head ---------------------
-#
-# Ported from astroPT v2's jetformer (src/astropt/jetformer.py), which
-# follows JetFormer (Tschannen et al. 2024) / GIVT (Tschannen et al. 2023).
-# v2 flowed on raw image space (TinyFlow2D); here the flow
-# (``flows.JetFormerFlow``) runs on patch tokens, with a ViT conditioner
-# attending across each object's modality span, because the packed collator
-# only ever hands the model flat (N, D) token values — this is also what makes
-# the flow modality-generic (images and spectra alike). Per-modality loss is
-# ``mean_tokens(NLL_GMM(z) - logdet)``: exact likelihood in (standardized)
-# patch space, so it can be negative. The v2 noise curriculum lives on the
-# model (``AstroPT3Model.set_jet_noise_frac``), not here.
+def unpack_gmm_params(pred: torch.Tensor, k: int, d: int):
+    """[n, K*(1+2D)] raw projection -> ``(logits_pi, mu, log_sigma)``."""
+    out = pred.view(*pred.shape[:-1], k, 1 + 2 * d)
+    logits_pi = out[..., 0]
+    mu = out[..., 1 : 1 + d]
+    log_sigma = out[..., 1 + d :].clamp(-7.0, 2.0)
+    return logits_pi, mu, log_sigma
 
 
 class GMMHead(nn.Module):
-    """Embedding space -> diagonal Gaussian-mixture parameters per token.
+    """Embedding space -> diagonal Gaussian-mixture parameters per token."""
 
-    One linear layer emitting K mixture logits + K*(mu, log_sigma) pairs,
-    as in GIVT/JetFormer.
-    """
-
-    def __init__(self, hidden_size: int, out_size: int, k: int, bias: bool = False):
+    def __init__(
+        self, hidden_size: int, out_size: int, k: int, bias: bool = False, unpack: bool = True
+    ):
         super().__init__()
         self.k = k
         self.d = out_size
+        self.unpack = unpack
         self.proj = nn.Linear(hidden_size, k * (1 + 2 * out_size), bias=bias)
 
     def forward(self, h):
-        out = self.proj(h).view(*h.shape[:-1], self.k, 1 + 2 * self.d)
-        logits_pi = out[..., 0]
-        mu = out[..., 1 : 1 + self.d]
-        log_sigma = out[..., 1 + self.d :].clamp(-7.0, 2.0)
-        return logits_pi, mu, log_sigma
+        raw = self.proj(h)
+        return unpack_gmm_params(raw, self.k, self.d) if self.unpack else raw
 
 
 class CategoricalHead(nn.Module):
@@ -313,3 +337,324 @@ def gmm_nll(y, logits_pi, mu, log_sigma):
         - 0.5 * mu.size(-1) * math.log(2 * math.pi)
     )
     return -torch.logsumexp(F.log_softmax(logits_pi, dim=-1) + logp, dim=-1)
+
+
+FAMILY_WEIGHTS = {"image": 1.0, "spectrum": 1.0, "scalar": 0.1}
+
+
+@dataclass
+class ModalityPlan:
+    """Normalized modality partition shared by HF, Nanotron, and weight conversion."""
+
+    names: list[str]
+    groups: dict[str, str | None]
+    group_members: dict[str, list[str]]
+    standalone_names: list[str]
+    families: dict[str, str]
+    input_sizes: dict[str, int]
+    scalar_names: set[str]
+    categorical_names: set[str]
+    pre_flow_noise_max: dict[str, float]
+    module_specs: list[tuple[str, dict, bool]]
+
+
+def modality_plan(modalities: list[dict] | tuple[dict, ...] | None) -> ModalityPlan:
+    """Partition config modalities into shared 4D photon groups and standalone specs."""
+    by_name = {m["name"]: m for m in (modalities or ())}
+    names = sorted(by_name)
+    groups = {n: photon_group(by_name[n]) for n in names}
+    group_members = {g: m for g in PHOTON_GROUPS if (m := [n for n in names if groups[n] == g])}
+    standalone = [n for n in names if groups[n] is None]
+    families = {n: by_name[n]["family"] for n in names}
+    scalars = {n for n, fam in families.items() if fam == "scalar"}
+    specs = [
+        *((g, by_name[m[0]], True) for g, m in group_members.items()),
+        *((n, by_name[n], False) for n in standalone),
+    ]
+    return ModalityPlan(
+        names,
+        groups,
+        group_members,
+        standalone,
+        families,
+        {n: by_name[n]["input_size"] for n in names},
+        scalars,
+        {n for n in scalars if by_name[n].get("categories", 0)},
+        {n: by_name[n].get("pre_flow_noise_max", 0.0) for n in names if n not in scalars},
+        specs,
+    )
+
+
+def noise_sigmas(frac: float, noise_max: float, noise_min: float, training: bool) -> tuple[float, float]:
+    """Return ``(pre_flow_scale, latent_sigma)`` for the current curriculum position."""
+    if not training:
+        return 0.0, 0.0
+    from .flows import pre_flow_noise_scale
+
+    return pre_flow_noise_scale(frac), noise_max + (noise_min - noise_max) * frac
+
+
+def resolve_module_key(
+    name: str,
+    modality_groups: dict[str, str | None],
+    flows: nn.ModuleDict,
+    input_ids: torch.Tensor | None = None,
+    mask: torch.Tensor | None = None,
+) -> str:
+    """Resolve a configured modality (or zero-shot held-out photon span) to its module key."""
+    if name in modality_groups:
+        return modality_groups[name] or name
+    if input_ids is not None and mask is not None and mask.any():
+        if (group := PHOTON_PLACEHOLDER_TO_GROUP.get(int(input_ids[mask][0].item()))) in flows:
+            return group
+    raise KeyError(name)
+
+
+def build_modality_inputs(
+    config, *, checkpoint_couplings: bool = True
+) -> tuple[FourSpaceEmbedder | None, nn.ModuleDict, nn.ModuleDict, nn.ModuleDict]:
+    """Build ``(box_embedder, encoders, flows, pos_embeds)`` for HF, Nanotron, or meta conversion."""
+    from .flows import JetFormerFlow
+
+    plan = modality_plan(config.modalities)
+    box_embedder = (
+        FourSpaceEmbedder(config.hidden_size, config.jetformer_flow_hidden)
+        if plan.group_members
+        else None
+    )
+    encoders, flows, pos_embeds = nn.ModuleDict(), nn.ModuleDict(), nn.ModuleDict()
+    for key, mod, is_photon in plan.module_specs:
+        encoders[key] = Encoder(config.hidden_size, mod["input_size"])
+        if mod["family"] == "scalar":
+            continue
+        max_pos = mod.get("max_positions", 1024)
+        flows[key] = JetFormerFlow(
+            mod["input_size"],
+            steps=config.jetformer_flow_steps,
+            hidden_dim=config.jetformer_flow_hidden,
+            depth=config.jetformer_flow_depth,
+            num_heads=config.jetformer_flow_heads,
+            pos_type="continuous" if is_photon else "index",
+            max_positions=max_pos,
+            pos_input_size=config.jetformer_flow_hidden if is_photon else 1,
+            checkpoint_couplings=checkpoint_couplings,
+        )
+        if not is_photon:
+            pos_embeds[key] = nn.Embedding(max_pos, config.hidden_size)
+    return box_embedder, encoders, flows, pos_embeds
+
+
+def build_modality_decoders(config, *, unpack: bool = True) -> nn.ModuleDict:
+    """Build shared photon + standalone regression/categorical heads."""
+    return nn.ModuleDict(
+        {
+            key: (
+                CategoricalHead(config.hidden_size, cats)
+                if (cats := mod.get("categories", 0))
+                else GMMHead(
+                    config.hidden_size,
+                    mod["input_size"],
+                    config.scalar_gmm_k if mod["family"] == "scalar" else config.jetformer_gmm_k,
+                    unpack=unpack,
+                )
+            )
+            for key, mod, _ in modality_plan(config.modalities).module_specs
+        }
+    )
+
+
+def embed_modalities(
+    owner,
+    embeds: torch.Tensor,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor | None,
+    modality_values: dict[str, torch.Tensor],
+    modality_masks: dict[str, torch.Tensor],
+    modality_positions: dict[str, torch.Tensor],
+    *,
+    pre_flow_scale: float = 0.0,
+    latent_sigma: float = 0.0,
+    add_noise=None,
+    values_are_latents: bool = False,
+    keep_empty_in_graph: bool = False,
+    check_col0: bool = False,
+    next_query_box: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """Flow patch values, encode 4D boxes / standalone positions, and scatter-add onto ``embeds``."""
+    plan: ModalityPlan = owner.modality_plan
+    box_embedder, encoders, flows, pos_embeds = owner.box_embedder, owner.encoders, owner.flows, owner.pos_embeds
+    if add_noise is None:
+        add_noise = lambda v, s: v + s * torch.randn_like(v) if s > 0 and v.numel() else v  # noqa: E731
+
+    dtype = embeds.dtype
+    flat_embeds = embeds.reshape(-1, embeds.shape[-1])
+    delta = torch.zeros_like(flat_embeds)
+    flow_targets: dict[str, torch.Tensor] = {}
+    flow_logdets: dict[str, torch.Tensor] = {}
+    doc_ids = (position_ids.reshape(-1) == 0).cumsum(0) if not values_are_latents and position_ids is not None else None
+
+    def span_object_ids(mask: torch.Tensor) -> torch.Tensor:
+        if doc_ids is None or position_ids is None or position_ids.shape != mask.shape:
+            raise ValueError("JetFormer flows require packed position_ids matching the modality mask")
+        return doc_ids[mask.reshape(-1)]
+
+    # Include zero-shot held-out photon spans so they flow and embed identically to configured bands.
+    extra_by_group: dict[str, list[str]] = {}
+    for name, mask in modality_masks.items():
+        if name not in plan.groups and name in modality_values and modality_values[name].shape[0] > 0:
+            extra_by_group.setdefault(resolve_module_key(name, plan.groups, flows, input_ids, mask), []).append(name)
+
+    for group, members in plan.group_members.items():
+        active = [n for n in members if n in modality_values and modality_values[n].shape[0] > 0] + extra_by_group.get(group, [])
+        if keep_empty_in_graph:
+            for name in members:
+                if modality_values[name].shape[0] == 0:
+                    flow_targets[name] = modality_values[name]
+                    flow_logdets[name] = modality_values[name].new_empty((0,))
+        if not active:
+            if not keep_empty_in_graph:
+                continue
+            active = [members[0]]
+        assert box_embedder is not None
+        lengths = [modality_values[n].shape[0] for n in active]
+        has_tokens = lengths[0] > 0
+        if has_tokens and check_col0 and torch.stack([modality_masks[n][:, 0] for n in active]).any():
+            raise ValueError(
+                f"photon group '{group}' token at sequence position 0 has no "
+                "preceding token to query it from (missing <|bos|>?)"
+            )
+        boxes_g = torch.cat([modality_positions[n] for n in active], dim=0)
+        vals_g = torch.cat(
+            [
+                modality_values[n] if values_are_latents
+                else add_noise(modality_values[n], plan.pre_flow_noise_max.get(n, 0.0) * pre_flow_scale)
+                for n in active
+            ],
+            dim=0,
+        )
+        if values_are_latents:
+            obs_g, query_g = box_embedder.encode_obs_query(boxes_g)
+            embed_z_g = vals_g
+        else:
+            obs_g, query_g, flow_cond_g = box_embedder(boxes_g)
+            if has_tokens:
+                ids_list, offset = [], None
+                for name in active:
+                    span_ids = span_object_ids(modality_masks[name])
+                    span_ids = span_ids if offset is None else span_ids + offset
+                    ids_list.append(span_ids)
+                    offset = span_ids[-1] + 1
+                ids_g = torch.cat(ids_list, dim=0)
+            else:
+                ids_g = vals_g.new_empty((0,), dtype=torch.long)
+            # Keep observations/latents fp32 through the flow and loss; cast only the embedded copy.
+            z_g, logdet_g = flows[group](vals_g, flow_cond_g, ids_g)
+            embed_z_g = add_noise(z_g, latent_sigma)
+            for name, z_m, ld_m in zip(active, z_g.split(lengths), logdet_g.split(lengths), strict=True):
+                flow_targets[name], flow_logdets[name] = z_m, ld_m
+        enc_g = encoders[group](embed_z_g.to(dtype)) + obs_g.to(dtype)
+        for name, enc_m, qry_m in zip(active, enc_g.split(lengths), query_g.split(lengths), strict=True):
+            mask = modality_masks[name]
+            delta = delta.index_put((mask.reshape(-1),), enc_m.to(dtype), accumulate=True)
+            delta = delta.index_put((left_shift_mask(mask).reshape(-1),), qry_m.to(dtype), accumulate=True)
+
+    for name in plan.standalone_names:
+        if not keep_empty_in_graph and (name not in modality_values or modality_values[name].shape[0] == 0):
+            continue
+        values = modality_values[name]
+        if name not in plan.scalar_names and not values_are_latents:
+            values = add_noise(values, plan.pre_flow_noise_max.get(name, 0.0) * pre_flow_scale)
+            ids = span_object_ids(modality_masks[name]) if values.shape[0] else values.new_empty((0,), dtype=torch.long)
+            z, logdet = flows[name](values, modality_positions[name], ids)
+            flow_targets[name], flow_logdets[name] = z, logdet
+            values = add_noise(z, latent_sigma)
+        content = encoders[name](values.to(dtype))
+        if name in pos_embeds:
+            content = content + pos_embeds[name](modality_positions[name]).to(dtype)
+        delta = delta.index_put((modality_masks[name].reshape(-1),), content.to(dtype), accumulate=True)
+
+    out = (flat_embeds + delta).view_as(embeds)
+    if next_query_box is not None:
+        assert box_embedder is not None
+        q = box_embedder.encode_query(next_query_box).to(dtype)
+        out = torch.cat((out[:, :-1], (out[:, -1] + q).unsqueeze(1)), dim=1)
+    return out, flow_targets, flow_logdets
+
+
+def compute_modality_losses(
+    plan: ModalityPlan,
+    preds: dict[str, torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    targets: dict[str, torch.Tensor],
+    logdets: dict[str, torch.Tensor],
+    *,
+    gmm_k: int = 0,
+    scalar_gmm_k: int = 0,
+    families: dict[str, str] | None = None,
+    return_predictions: bool = False,
+    keep_empty_in_graph: bool = False,
+    zero_template: torch.Tensor | None = None,
+) -> dict:
+    """Per-modality token losses and family-balanced total shared by HF and Nanotron."""
+    family_map = plan.families if families is None else families
+    graph_zero, sums, counts = None, [], []
+    modality_losses, predictions, family_sums, family_losses = {}, {}, {}, {}
+    family_counts = dict.fromkeys(FAMILY_WEIGHTS, 0)
+
+    for name, pred in preds.items():
+        count = pred[0].shape[0] if isinstance(pred, tuple) else pred.shape[0]
+        counts.append(count)
+        if not count:
+            if keep_empty_in_graph:
+                assert isinstance(pred, torch.Tensor)
+                mod_loss = pred.sum().float()
+                graph_zero = mod_loss if graph_zero is None else graph_zero + mod_loss
+                sums.append(mod_loss.detach())
+            continue
+        is_scalar = name in plan.scalar_names
+        if name in plan.categorical_names:
+            assert isinstance(pred, torch.Tensor)
+            logits = pred.float()
+            token_loss = F.cross_entropy(logits, targets[name].argmax(dim=-1), reduction="none")
+            if return_predictions:
+                predictions[name] = torch.softmax(logits, dim=-1)
+        else:
+            if isinstance(pred, tuple):
+                logits_pi, mu, log_sigma = (t.float() for t in pred)
+            else:
+                k = scalar_gmm_k if is_scalar else gmm_k
+                logits_pi, mu, log_sigma = unpack_gmm_params(pred.float(), k, plan.input_sizes[name])
+            token_loss = gmm_nll(targets[name].float(), logits_pi, mu, log_sigma)
+            if not is_scalar:
+                token_loss = token_loss - logdets[name].float()
+            if return_predictions:
+                predictions[name] = (torch.softmax(logits_pi, dim=-1).unsqueeze(-1) * mu).sum(dim=-2)
+
+        token_sum = token_loss.sum()
+        sums.append(token_sum.detach())
+        modality_losses[name] = token_loss.mean()
+        family = family_map[name]
+        pooled = token_sum if family == "scalar" else token_sum / plan.input_sizes.get(name, targets[name].shape[-1])
+        family_sums[family] = pooled if family not in family_sums else family_sums[family] + pooled
+        family_counts[family] += count
+
+    total, weight_sum = graph_zero, 0.0
+    for family, weight in FAMILY_WEIGHTS.items():
+        if family in family_sums:
+            family_losses[family] = family_sums[family] / family_counts[family]
+            weighted = weight * family_losses[family]
+            total = weighted if total is None else total + weighted
+            weight_sum += weight
+    if total is None:
+        if zero_template is None:
+            raise ValueError("AstroPT3 loss received no modality predictions")
+        total = zero_template.new_zeros(())
+    return {
+        "loss": total / weight_sum if weight_sum else total,
+        "modality_losses": modality_losses,
+        "family_losses": family_losses,
+        "predictions": predictions,
+        "sums": sums,
+        "counts": counts,
+        "family_sums": family_sums,
+        "family_counts": family_counts,
+    }
