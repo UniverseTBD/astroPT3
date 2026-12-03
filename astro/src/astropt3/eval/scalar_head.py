@@ -32,11 +32,10 @@ def scalar_head_metrics(
     if target in model.categorical_names:
         raise ValueError(f"{target!r} is categorical; score it by accuracy, not regression metrics")
     device = next(model.parameters()).device
-    dtype = next(model.parameters()).dtype
     collator = PackedCollator(model.config, seq_len=seq_len)
     preds, sigmas = [], []
     for i in range(0, len(objects), objects_per_batch):
-        kwargs = move_batch(collator(objects[i : i + objects_per_batch]), device, dtype)
+        kwargs = move_batch(collator(objects[i : i + objects_per_batch]), device)
         out = model(**kwargs, compute_loss=False)
         from ..modeling_astropt3 import left_shift_mask
 

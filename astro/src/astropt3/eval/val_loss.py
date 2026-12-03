@@ -19,12 +19,11 @@ def evaluate(model, *, batches):
     if model.training:
         raise ValueError("Call model.eval() before evaluating loss")
     device = next(model.parameters()).device
-    dtype = next(model.parameters()).dtype
     total, per_key, per_key_n = 0.0, {}, {}
     per_family, per_family_n = {}, {}
     n = 0
     for kwargs in batches:
-        out = model(**move_batch(kwargs, device, dtype))
+        out = model(**move_batch(kwargs, device))
         total += out.loss.item()
         for key, value in out.modality_losses.items():
             per_key[key] = per_key.get(key, 0.0) + value.item()

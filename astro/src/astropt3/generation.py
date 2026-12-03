@@ -24,6 +24,7 @@ import torch.nn.functional as F
 
 from .data.packing import ObjectSeq, PackedCollator
 from .data.scalar_registry import constrain_scalar_sample
+from .eval import move_batch
 from .flows import flow_object_ids
 from .modalities import PHOTON_GROUPS
 
@@ -32,6 +33,7 @@ def sample_gmm(
     logits_pi, mu, log_sigma, *, temperature=1.0, argmax=False, generator=None
 ):
     """One draw per row from a diagonal GMM ([n, K], [n, K, D] -> [n, D])."""
+    logits_pi, mu, log_sigma = logits_pi.float(), mu.float(), log_sigma.float()
     pi = torch.softmax(logits_pi, dim=-1)
     if argmax:
         return (pi.unsqueeze(-1) * mu).sum(dim=-2)
@@ -175,15 +177,7 @@ def reconstruct(model, template: ObjectSeq) -> dict:
     """
     model.eval()
     device = next(model.parameters()).device
-    batch = PackedCollator(model.config, seq_len=len(template))([template])
-    batch = {
-        k: (
-            {kk: vv.to(device) for kk, vv in v.items()}
-            if isinstance(v, dict)
-            else v.to(device)
-        )
-        for k, v in batch.items()
-    }
+    batch = move_batch(PackedCollator(model.config, seq_len=len(template))([template]), device)
     out = model(**batch)
     preds = {}
     for m, pred in out.predictions.items():

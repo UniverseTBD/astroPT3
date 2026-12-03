@@ -19,7 +19,7 @@ from astropt3.data.packing import (
     spectrum_patch_boxes,
 )
 from astropt3.flows import flow_object_ids
-from astropt3.generation import generate, reconstruct
+from astropt3.generation import generate, reconstruct, sample_gmm
 from astropt3.modalities import (
     BOX_DIM,
     build_modality_inputs,
@@ -401,6 +401,15 @@ def test_bfloat16_gmm_loss_matches_nanotron_fp32():
     assert torch.equal(hf["loss"], nt["loss"])
     assert torch.equal(hf["modality_losses"]["legacy_north_g"], nt["modality_losses"]["legacy_north_g"])
 
+    logits_pi, mu, log_sigma = unpack_gmm_params(raw, k, d)
+    log_sigma = torch.full_like(log_sigma, -5.0)
+    z_from_bf16 = sample_gmm(logits_pi, mu, log_sigma, generator=torch.Generator().manual_seed(7))
+    z_from_fp32 = sample_gmm(
+        logits_pi.float(), mu.float(), log_sigma.float(), generator=torch.Generator().manual_seed(7)
+    )
+    assert z_from_bf16.dtype == torch.float32
+    assert torch.equal(z_from_bf16, z_from_fp32)
+
 
 def test_bfloat16_flow_span_roundtrip_preserves_fp32_latents():
     torch.manual_seed(0)
@@ -482,7 +491,10 @@ def test_keep_empty_in_graph_connects_all_params_on_partial_and_empty_photon_gro
 
 
 def test_nanotron_config_and_weight_map_cpu():
+    import importlib.util
+
     nt_config_mod = pytest.importorskip("nanotron.config.astropt3_config")
+    nt_model_mod = pytest.importorskip("nanotron.models.astropt3")
     raw = yaml.safe_load((NANOTRON_DIR / "astropt3-15m.yaml").read_text())["model"]["model_config"]
     nt_cfg = nt_config_mod.AstroPT3Config(**{k: v for k, v in raw.items() if k != "is_astropt3_config"})
     assert nt_cfg.vocab_size == 256
@@ -491,6 +503,29 @@ def test_nanotron_config_and_weight_map_cpu():
             **{k: v for k, v in raw.items() if k not in ("is_astropt3_config", "vocab_size")},
             vocab_size=200,
         )
+
+    tools_dir = ASTRO_DIR.parent / "nanotron" / "tools" / "astropt3"
+    spec = importlib.util.spec_from_file_location("astropt3_convert_weights", tools_dir / "convert_weights.py")
+    assert spec is not None and spec.loader is not None
+    convert_weights = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(convert_weights)
+
+    hf_kwargs = {
+        hf_key: getattr(nt_cfg, nt_key)
+        for hf_key, nt_key in convert_weights.get_config_mapping(nt_to_hf=False).items()
+    }
+    hf_kwargs["_attn_implementation"] = "sdpa"
+    with torch.device("meta"):
+        hf_model = AstroPT3Model(AstroPT3Config(**hf_kwargs))
+    mapping = convert_weights.get_weight_mapping(nt_cfg, nt_to_hf=False)
+    assert set(mapping) == set(dict(hf_model.named_parameters()))
+    assert mapping["box_embedder.fc1.weight"] == "model.token_position_embeddings.pp_block.box_embedder.fc1.weight"
+    assert any(k.startswith("flows.photon_2d.") for k in mapping)
+    assert any(k.startswith("flows.photon_1d.") for k in mapping)
+
+    flops = nt_model_mod.modality_flops_per_token(nt_cfg)
+    assert set(flops) == set(nt_cfg.modality_names())
+    assert all(v > 0 and np.isfinite(v) for v in flops.values())
 
 
 @pytest.mark.gpu

@@ -93,13 +93,12 @@ def embed_objects(
     if model.training:
         raise ValueError("Call model.eval() before extracting probe embeddings")
     device = next(model.parameters()).device
-    dtype = next(model.parameters()).dtype
     collator = PackedCollator(config, seq_len=seq_len)
     central = config.num_hidden_layers // 2
     features = []
     for i in range(0, len(objects), objects_per_batch):
         batch = collator(objects[i : i + objects_per_batch])
-        out = model(**move_batch(batch, device, dtype), compute_loss=False, output_hidden_states=True)
+        out = model(**move_batch(batch, device), compute_loss=False, output_hidden_states=True)
         hidden = out.hidden_states[central]  # [B, T, H]
         input_ids = batch["input_ids"]
         mask = batch["modality_masks"].get(pool_modality)
