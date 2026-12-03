@@ -86,3 +86,44 @@ def test_validation_panel_fails_if_too_few_unique_objects(monkeypatch, panel_con
     monkeypatch.setattr(panel.CatalogStream, "draws", draws)
     with pytest.raises(ValueError, match="only 1 of 2 unique objects"):
         panel.load_validation_panel(panel_config, 2, 640, 1, 1)
+
+
+@pytest.mark.parametrize("with_hsc", [True, False])
+def test_validation_panel_hsc_quota(monkeypatch, panel_config, with_hsc):
+    seen_anchors = []
+
+    def record(i, source="legacy", **partner_ids):
+        row = make_record(i, image_only_fraction=1.0)
+        row.update(object_id=f"{source}:{i}", source_ids={source: str(i), **partner_ids})
+        if source == "hsc":
+            flux = torch.as_tensor(row["image"]["flux"][:1]).expand(5, -1, -1)
+            row["hsc_image"] = {"flux": flux, "band": [f"hsc-{band}" for band in "grizy"]}
+        return row
+
+    primary = [record(i, desi="shared") for i in range(8)]
+    primary[6]["source_ids"]["hsc"] = "6"
+
+    def draws(self, *, seed, rank, worker_id, rows_per_draw):
+        anchors = [a["name"] for a in self.spec["anchors"]]
+        seen_anchors.append(anchors)
+        assert self.spec["split"] == "validation"
+        assert (seed, rank, worker_id) == (panel.PANEL_SEED, 0, 0)
+        if anchors == ["hsc"]:
+            assert rows_per_draw == 512
+            assert {c["name"] for c in self.spec["catalogs"]} == {
+                "legacy", "legacy_south", "desi", "sdss", "galaxies", "provabgs",
+            }
+            # Skip the partner-only row and the repeat, but not the shared DESI match.
+            yield 0, [record(8), record(6, "hsc"), record(9, "hsc", desi="shared")]
+        else:
+            yield 0, primary
+
+    monkeypatch.setattr(panel.CatalogStream, "draws", draws)
+    if not with_hsc:
+        panel_config = hf_config_from_modalities([m for m in panel_config.modalities if m.get("source") != "hsc"])
+    ids, shards = panel.load_validation_panel(panel_config, 8, 2048, 2, 1)
+    primary_ids = [row["object_id"] for row in primary]
+    assert ids == (primary_ids[:7] + ["hsc:9"] if with_hsc else primary_ids)
+    assert seen_anchors == ([["legacy", "legacy_south"], ["hsc"]] if with_hsc else [["legacy", "legacy_south"]])
+    if with_hsc:
+        assert sum(batch["hsc_g_values"].shape[0] for batch in shards[0]) == 144
