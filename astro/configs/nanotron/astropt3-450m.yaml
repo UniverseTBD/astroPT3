@@ -509,7 +509,7 @@ parallelism:
   pp_engine: 1f1b
   tp_mode: ALL_REDUCE # required: modality modules are TP-replicated
   tp_linear_async_communication: false
-  recompute_layer: true # the 410M flows only fit one GPU's per-rank workload with it
+  recompute_layer: true # the 450M flows only fit one GPU's per-rank workload with it
 data_stages:
   - name: multimodal
     start_training_step: 1

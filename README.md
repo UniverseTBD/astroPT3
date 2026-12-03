@@ -28,10 +28,10 @@ Summary:
 - Run efficiently on-device
 
 ## 🔭 AstroPTv3 (Astronomical Foundation Model)
-[AstroPTv3](astro/README.md) is an experimental suite of 70M–12B models that adapts the SmolLM3 decoder to continuous astronomical measurements. It can:
+[AstroPTv3](astro/README.md) is an experimental suite of 15M–12B models that adapts the SmolLM3 decoder to continuous astronomical measurements. It can:
 - Process optical images, spectra, and optional catalog measurements
 - Predict continuous patches with modality-specific flow and Gaussian-mixture heads
-- Mirror Pythia model sizes and checkpoints for astronomical scaling studies
+- Follow a clean scaling ladder and Pythia-style checkpoint schedule for astronomical scaling studies
 
 ## Repository Structure
 ```

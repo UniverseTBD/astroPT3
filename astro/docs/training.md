@@ -169,7 +169,7 @@ reconstruct `lm_loss`; exact-likelihood losses can be negative.
 
 ## 6. Held-out validation and checkpoint evaluation
 
-The 70M recipe scores a pilot panel of 256 unique held-out objects every 100
+The 85M recipe scores a pilot panel of 256 unique held-out objects every 100
 completed optimizer steps, including on resume. Set `tokens.validation_objects: 0`
 to disable it. To enable it on another ladder size, use the same object count
 and a positive `tokens.val_check_interval`. The panel has its own
@@ -193,8 +193,8 @@ turns off the training-time flow noise; span order, missing-value fills and
 RGB dequantization are fixed. `val/seconds` measures the validation pass on the
 logging rank, excluding panel startup and checkpoint I/O.
 
-**70M calibration (#76):** The panel size and per-family tolerances are not yet
-calibrated. Run one 70M recipe with two training seeds, using the same panel
+**85M calibration (#76):** The panel size and per-family tolerances are not yet
+calibrated. Run one 85M recipe with two training seeds, using the same panel
 manifest and comparing checkpoint steps at the same training budget. Check
 coverage via the family counts. Record `abs(NLL_seed1 - NLL_seed2)` for each
 family at the comparison steps in `astro/EXPERIMENTS.md` and use the observed
@@ -330,7 +330,7 @@ CLI > checkpoint factor on resume > recipe/default. It is saved in checkpoint YA
 - **Factor N > 1:** each worker packs and caches one finite LSDB/HEALPix draw,
   including its padded tail, then shuffles exactly N references to each batch.
   Every exposure is a separate optimizer update, including single-modality
-  batches. With gradient accumulation (2.8B–12B), exposures of one batch can share
+  batches. With gradient accumulation (2.7B–12B), exposures of one batch can share
   an optimizer update, and the logged per-step `echo_index` is the step's last
   micro-batch's; fresh/replayed totals stay exact. Under DP each rank echoes
   its own draws with a rank-seeded shuffle; telemetry records echo counters per

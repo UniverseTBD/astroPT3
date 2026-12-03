@@ -9,8 +9,8 @@
 # AstroPTv3
 
 AstroPTv3 is a from-scratch suite of astronomical foundation
-model configurations spanning 70M–12B parameters. Its Pythia-mirrored sizes
-and checkpoint schedule support a research question: **how does learning from
+model configurations spanning 15M–12B parameters. Its scaling ladder
+and Pythia-style checkpoint schedule support a research question: **how does learning from
 continuous sky-survey measurements change as model size and training progress
 increase?** The size ladder is an experimental design, not a claim that every
 size has been trained or evaluated.

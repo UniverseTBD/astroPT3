@@ -80,7 +80,11 @@ def test_derived_gpu_smoke_keeps_tiny_training_contract(tmp_path):
     assert data.num_loading_workers == 0 and data.dataset.echo_factor == 1
     assert (config.tokens.train_steps, config.tokens.micro_batch_size, config.tokens.sequence_length) == (50, 4, 4096)
     scheduler = config.optimizer.learning_rate_scheduler
-    assert (scheduler.lr_warmup_steps, scheduler.lr_decay_steps) == (10, 40)
+    assert (
+        scheduler.lr_warmup_steps,
+        scheduler.lr_decay_starting_step,
+        scheduler.lr_decay_steps,
+    ) == (10, 40, 10)
     assert config.optimizer.zero_stage == 0
     assert config.parallelism.dp == 1
     assert config.checkpoints.checkpoint_interval == 50

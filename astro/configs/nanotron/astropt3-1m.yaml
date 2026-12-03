@@ -1,5 +1,5 @@
 # ~1M (0.95M body) single-GPU smoke twin of astropt3-85m.yaml: hidden 128 (GQA 4:1, head dim 32),
-# Pythia-14M LR (= 70M LR); flow width follows the rule, so flows (2.2M) outweigh the body.
+# Pythia-14M LR; flow width follows the rule, so flows (2.2M) outweigh the body.
 general:
   project: astropt3
   run: astropt3-1m
