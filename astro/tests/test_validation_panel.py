@@ -88,57 +88,42 @@ def test_validation_panel_fails_if_too_few_unique_objects(monkeypatch, panel_con
         panel.load_validation_panel(panel_config, 2, 640, 1, 1)
 
 
-def test_validation_panel_includes_hsc_anchor_draw_and_deduplicates_sources(monkeypatch, panel_config):
+@pytest.mark.parametrize("with_hsc", [True, False])
+def test_validation_panel_hsc_quota(monkeypatch, panel_config, with_hsc):
     seen_anchors = []
 
+    def record(i, source="legacy", **partner_ids):
+        row = make_record(i, image_only_fraction=1.0)
+        row.update(object_id=f"{source}:{i}", source_ids={source: str(i), **partner_ids})
+        if source == "hsc":
+            flux = torch.as_tensor(row["image"]["flux"][:1]).expand(5, -1, -1)
+            row["hsc_image"] = {"flux": flux, "band": [f"hsc-{band}" for band in "grizy"]}
+        return row
+
+    primary = [record(i, desi="shared") for i in range(8)]
+    primary[6]["source_ids"]["hsc"] = "6"
+
     def draws(self, *, seed, rank, worker_id, rows_per_draw):
-        anchor_names = [a["name"] for a in self.spec["anchors"]]
-        partner_names = [c["name"] for c in self.spec["catalogs"]]
-        seen_anchors.append((anchor_names, partner_names))
+        anchors = [a["name"] for a in self.spec["anchors"]]
+        seen_anchors.append(anchors)
         assert self.spec["split"] == "validation"
         assert (seed, rank, worker_id) == (panel.PANEL_SEED, 0, 0)
-        if anchor_names == ["hsc"]:
-            # First record lacks HSC imagery (outer-join partner-only row); second duplicates a south object
-            # via shared source_ids["hsc"]; third is a unique HSC object.
-            no_hsc = make_record(5, image_only_fraction=0.0)
-            no_hsc["object_id"] = "legacy_south:no_hsc"
-            no_hsc["source_ids"] = {"legacy_south": "no_hsc"}
-            no_hsc.pop("hsc_image", None)
-            dup = make_record(6, image_only_fraction=0.0)
-            dup["object_id"] = "hsc:h6"
-            dup["source_ids"] = {"hsc": "h6", "legacy_south": "s6"}
-            dup["hsc_image"] = {"flux": torch.ones((5, 96, 96)), "band": ["hsc-g", "hsc-r", "hsc-i", "hsc-z", "hsc-y"]}
-            fresh = make_record(7, image_only_fraction=0.0)
-            fresh["object_id"] = "hsc:h7"
-            fresh["source_ids"] = {"hsc": "h7", "legacy_south": "s7"}
-            fresh["hsc_image"] = {"flux": torch.ones((5, 96, 96)), "band": ["hsc-g", "hsc-r", "hsc-i", "hsc-z", "hsc-y"]}
-            yield 0, [no_hsc, dup, fresh]
-            return
-        primary = []
-        for i in range(7):
-            rec = make_record(i, image_only_fraction=0.0)
-            rec["object_id"] = f"legacy_south:s{i}"
-            rec["source_ids"] = {"legacy_south": f"s{i}", **({"hsc": "h6"} if i == 6 else {})}
-            primary.append(rec)
-        yield 0, primary
+        if anchors == ["hsc"]:
+            assert rows_per_draw == 512
+            assert {c["name"] for c in self.spec["catalogs"]} == {
+                "legacy", "legacy_south", "desi", "sdss", "galaxies", "provabgs",
+            }
+            # Skip the partner-only row and the repeat, but not the shared DESI match.
+            yield 0, [record(8), record(6, "hsc"), record(9, "hsc", desi="shared")]
+        else:
+            yield 0, primary
 
     monkeypatch.setattr(panel.CatalogStream, "draws", draws)
-    ids, _ = panel.load_validation_panel(panel_config, 8, 2048, 2, 1)
-    assert len(ids) == 8
-    assert ids[-1] == "hsc:h7"
-    assert "hsc:h6" not in ids
-    assert "legacy_south:no_hsc" not in ids
-    assert seen_anchors[0][0] == ["legacy", "legacy_south"]
-    assert seen_anchors[1][0] == ["hsc"]
-    assert {"legacy", "legacy_south", "desi", "sdss", "galaxies", "provabgs"} <= set(seen_anchors[1][1])
-
-    # Models without HSC modalities skip the dedicated HSC draw.
-    seen_anchors.clear()
-    no_hsc = hf_config_from_modalities([m for m in panel_config.modalities if m.get("source") != "hsc"])
-    def north_draws(self, **kwargs):
-        seen_anchors.append([a["name"] for a in self.spec["anchors"]])
-        yield 0, [make_record(i, image_only_fraction=0.0) for i in range(8)]
-    monkeypatch.setattr(panel.CatalogStream, "draws", north_draws)
-    ids_no_hsc, _ = panel.load_validation_panel(no_hsc, 8, 640, 2, 1)
-    assert len(ids_no_hsc) == 8
-    assert seen_anchors == [["legacy", "legacy_south"]]
+    if not with_hsc:
+        panel_config = hf_config_from_modalities([m for m in panel_config.modalities if m.get("source") != "hsc"])
+    ids, shards = panel.load_validation_panel(panel_config, 8, 2048, 2, 1)
+    primary_ids = [row["object_id"] for row in primary]
+    assert ids == (primary_ids[:7] + ["hsc:9"] if with_hsc else primary_ids)
+    assert seen_anchors == ([["legacy", "legacy_south"], ["hsc"]] if with_hsc else [["legacy", "legacy_south"]])
+    if with_hsc:
+        assert sum(batch["hsc_g_values"].shape[0] for batch in shards[0]) == 144

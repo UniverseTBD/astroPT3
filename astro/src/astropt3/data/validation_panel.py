@@ -50,9 +50,10 @@ def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
     else:
         streams = [(CatalogStream(spec, config), objects, _ROWS_PER_DRAW, None)]
     sequencer = ObjectSequencer(config)
+    panel = {}
     for attempt in range(_RETRIES + 1):
-        panel = {}
-        seen_sources = set()
+        panel.clear()
+        seen_hsc_ids = set()
         try:
             for stream, target, draw_rows, require_key in streams:
                 # Bound the scan if the footprint is sparse or objects repeat across draws.
@@ -60,14 +61,15 @@ def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
                 with closing(stream.draws(seed=PANEL_SEED, rank=0, worker_id=0, rows_per_draw=draw_rows)) as draws:
                     for _, records in islice(draws, limit):
                         for record in records:
-                            if require_key and record.get(require_key) is None:
+                            hsc_id = (record.get("source_ids") or {}).get("hsc")
+                            if require_key and (record.get(require_key) is None or hsc_id in seen_hsc_ids):
                                 continue
                             object_id = record["object_id"]
-                            source_keys = set((record.get("source_ids") or {}).items())
-                            if object_id in panel or (source_keys & seen_sources):
+                            if object_id in panel:
                                 continue
                             panel[object_id] = sequencer.build(record, epoch=PANEL_SEED)
-                            seen_sources.update(source_keys)
+                            if hsc_id is not None:
+                                seen_hsc_ids.add(hsc_id)
                             if len(panel) == target:
                                 break
                         if len(panel) == target:
