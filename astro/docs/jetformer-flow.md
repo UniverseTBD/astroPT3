@@ -29,26 +29,16 @@ is added to normalized patch values before the flow. Its standard deviation
 cosine-decays from `pre_flow_noise_max` to zero at the final training step.
 The same flow pass supplies the latents and logdet for the likelihood.
 
-The [85M Nanotron recipe](../configs/nanotron/astropt3-85m.yaml) also adds
-Gaussian noise with constant σ = 0.1 to the patch latents fed into the
-causal decoder. This second draw does not alter the likelihood targets
-or logdet. `jetformer_noise_max` and `jetformer_noise_min` control the
-linear latent-input schedule; 85M sets them equal. Neither curriculum
-adds noise during evaluation or generation.
+Training also adds Gaussian noise to the patch latents fed into the causal
+decoder. This second draw does not alter the likelihood targets or logdet.
+`jetformer_noise_max` and `jetformer_noise_min` control the linear latent-input
+schedule (default `0.1 → 0.0`). Neither curriculum adds noise during evaluation
+or generation.
 
-Choose σ in the normalized units each flow sees. The 85M recipe starts
-Legacy North at `(0.21, 0.37, 1.08)` for `g, r, z`, Legacy South at
-`(0.15, 0.14, 0.45, 0.64)` for `g, r, i, z`, and HSC at
-`(0.15, 0.20, 0.32, 0.49, 0.93)` for `g, r, i, z, y`. The estimates use
-robust pixel scatter in the outer regions of 23 North and 26 HSC training
-cutouts and valid pixels from 70 South cutouts across three sampled fields.
-They are not a dedicated blank-sky calibration. Galaxies-with-hats RGB uses
-one shared starting σ of `0.20`.
-
-DESI and SDSS start at σ = 0.1 in normalized flux units, based on robust
-scatter between adjacent bins in archived training spectra. The SDSS estimate
-is provisional (three spectra). The schedule also perturbs filled masked
-bins and tail padding during training.
+All shipped Nanotron recipes use the default `0.1 → 0.0` latent-input schedule
+and set `pre_flow_noise_max: 0.20` on `galaxies` RGB (omitting pre-flow noise on
+calibrated image bands and spectra). Choose any custom σ in the normalized units
+each flow sees.
 
 For the [#52 ablation](https://github.com/UniverseTBD/astroPTv3/issues/52), hold
 the `isqm4s6c` recipe, seed, training horizon, and validation samples fixed.
