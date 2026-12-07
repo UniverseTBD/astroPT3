@@ -84,7 +84,8 @@ def test_derived_gpu_smoke_keeps_tiny_training_contract(tmp_path):
         scheduler.lr_warmup_steps,
         scheduler.lr_decay_starting_step,
         scheduler.lr_decay_steps,
-    ) == (10, 40, 10)
+    ) == (10, None, 40)
+    assert scheduler.lr_decay_style == "cosine"
     assert config.optimizer.zero_stage == 0
     assert config.parallelism.dp == 1
     assert config.checkpoints.checkpoint_interval == 50
