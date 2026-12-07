@@ -233,9 +233,11 @@ Pythia-style, adapted to a smaller corpus:
 
 - bf16, fused AdamW (β=0.9/0.95, ε=1e-8), weight decay 0.1 on ≥2D params
   (norms excluded), grad clip 1.0, fp32 gradient accumulation.
-- LR: full-horizon cosine schedule — 2,000-step linear warmup, cosine decay
-  to `0.1×` peak LR over the remaining steps (`lr_decay_steps: null`,
-  `lr_decay_starting_step: null`), aligned with full-horizon JetFormer flow-noise annealing.
+- LR: cosine schedule with linear tail to zero — 2,000-step linear warmup,
+  cosine decay to `0.1×` peak LR (`lr_decay_steps: null`,
+  `lr_decay_starting_step: null`), then linear decay to `0.0` over the final
+  2,000 steps (`lr_decay_tail_steps: 2000`), aligned with full-horizon
+  JetFormer flow-noise annealing.
   Peak LR by size: 3e-4 (15M–1B), 1.6e-4 (2.7B), 1.2e-4 (7B, 12B).
 - GBS 2M tokens (512×4096) at cluster scale; live LSDB partition sampling
   is cursorless and does not define a complete corpus epoch.

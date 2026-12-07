@@ -47,6 +47,7 @@ def test_alpha2_geometry_invariants(name, hidden, layers, heads, kv_heads, inter
     assert sched["lr_decay_steps"] is None
     assert sched["lr_decay_style"] == "cosine"
     assert sched["min_decay_lr"] == pytest.approx(0.1 * sched["learning_rate"])
+    assert sched["lr_decay_tail_steps"] == 2000
 
     model_yaml = MODEL_DIR / f"{name}.yaml"
     assert model_yaml.exists(), f"missing model YAML for {name}"
@@ -86,7 +87,9 @@ def test_cosine_configs_use_full_horizon_decay(path):
     assert sched["lr_decay_starting_step"] is None
     assert sched["lr_decay_steps"] is None
     assert sched["min_decay_lr"] == pytest.approx(0.1 * sched["learning_rate"])
-    assert sched["lr_warmup_steps"] < raw["tokens"]["train_steps"]
+    expected_tail = 10 if path.stem == "astropt3-test-tiny" else 2000
+    assert sched["lr_decay_tail_steps"] == expected_tail
+    assert sched["lr_warmup_steps"] + sched["lr_decay_tail_steps"] < raw["tokens"]["train_steps"]
 
 
 def test_nanotron_cosine_curve_and_resume(monkeypatch):
@@ -101,8 +104,8 @@ def test_nanotron_cosine_curve_and_resume(monkeypatch):
         def get_base_optimizer(self):
             return self._opt
 
-    for train_steps, warmup in [(10000, 2000), (19000, 2000), (30000, 2000)]:
-        decay = train_steps - warmup
+    for train_steps, warmup, tail in [(10000, 2000, 2000), (19000, 2000, 2000), (30000, 2000, 2000)]:
+        decay = train_steps - warmup - tail
         args = nanotron_config.LRSchedulerArgs(
             learning_rate=3e-4,
             lr_warmup_steps=warmup,
@@ -111,6 +114,7 @@ def test_nanotron_cosine_curve_and_resume(monkeypatch):
             lr_decay_starting_step=None,
             lr_decay_steps=None,
             min_decay_lr=3e-5,
+            lr_decay_tail_steps=tail,
         )
         p = torch.nn.Parameter(torch.zeros(1))
         opt = torch.optim.SGD([p], lr=3e-4)
@@ -120,17 +124,24 @@ def test_nanotron_cosine_curve_and_resume(monkeypatch):
         assert lr_fn(warmup // 2) == pytest.approx(0.5)
         assert lr_fn(warmup) == pytest.approx(1.0)
         assert lr_fn(warmup + decay // 2) == pytest.approx(0.55)
-        assert lr_fn(train_steps) == pytest.approx(0.1)
+        assert lr_fn(warmup + decay) == pytest.approx(0.1)
+        assert lr_fn(warmup + decay + tail // 2) == pytest.approx(0.05)
+        assert lr_fn(train_steps) == pytest.approx(0.0)
 
-        # Verify state_dict resume across the warmup -> cosine-decay boundary.
-        sched.last_epoch = warmup - 1
-        state = sched.state_dict()
-        opt2 = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=3e-4)
-        sched2 = helpers.lr_scheduler_builder(_BaseOptimizerWrap(opt2), args, train_steps)
-        sched2.load_state_dict(state)
-        for _ in range(decay // 2 + 1):
-            sched2.step()
-        assert opt2.param_groups[0]["lr"] == pytest.approx(3e-4 * 0.55, rel=1e-6)
+        # Verify state_dict resume across the warmup -> cosine and cosine -> linear-tail boundaries.
+        for resume_step, advance, expected in [
+            (warmup - 1, decay // 2 + 1, 3e-4 * 0.55),
+            (warmup + decay - 1, tail // 2 + 1, 3e-4 * 0.05),
+            (warmup + decay - 1, tail + 1, 0.0),
+        ]:
+            sched.last_epoch = resume_step
+            state = sched.state_dict()
+            opt2 = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=3e-4)
+            sched2 = helpers.lr_scheduler_builder(_BaseOptimizerWrap(opt2), args, train_steps)
+            sched2.load_state_dict(state)
+            for _ in range(advance):
+                sched2.step()
+            assert opt2.param_groups[0]["lr"] == pytest.approx(expected, rel=1e-6, abs=1e-12)
 
 
 @pytest.fixture(scope="module")

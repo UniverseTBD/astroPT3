@@ -199,7 +199,7 @@ def smoke_config(nt, workdir):
     config["parallelism"]["dp"] = 1  # the recipe's cluster DP; the smoke run uses one GPU
     config["optimizer"]["zero_stage"] = 0
     config["optimizer"]["learning_rate_scheduler"].update(
-        lr_warmup_steps=10, lr_decay_starting_step=None, lr_decay_steps=None
+        lr_warmup_steps=10, lr_decay_starting_step=None, lr_decay_steps=None, lr_decay_tail_steps=10
     )
     config["tokens"].update(train_steps=50, micro_batch_size=4)
     config["checkpoints"].update(
