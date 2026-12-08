@@ -89,14 +89,6 @@ model:
         input_size: 1
         patch_size: 1
         max_positions: 1
-      - name: ebv
-        family: scalar
-        source: legacy
-        record_keys: [ebv]
-        token_ids: [11, 12, 13]
-        input_size: 1
-        patch_size: 1
-        max_positions: 1
       - name: photometry
         family: scalar
         source: legacy
@@ -413,14 +405,6 @@ model:
       - {name: legacy_south_z, family: image, source: legacy_south,
          record_keys: [legacy_south_image], band: des-z, token_ids: [220, 221, 222],
          input_size: 64, patch_size: 8, max_positions: 144, image_crop: 96}
-      - name: legacy_south_ebv
-        family: scalar
-        source: legacy_south
-        record_keys: [legacy_south_ebv]
-        token_ids: [211, 212, 213]
-        input_size: 1
-        patch_size: 1
-        max_positions: 1
       - name: legacy_south_photometry
         family: scalar
         source: legacy_south
@@ -483,7 +467,6 @@ data_stages:
               decoder: legacy_image
               record_key: image
               scalar_columns:
-                ebv: ebv
                 flux_g: flux_g
                 flux_r: flux_r
                 flux_z: flux_z
@@ -500,7 +483,6 @@ data_stages:
               decoder: legacy_south_image
               record_key: legacy_south_image
               scalar_columns:
-                legacy_south_ebv: EBV
                 legacy_south_flux_g: FLUX_G
                 legacy_south_flux_r: FLUX_R
                 legacy_south_flux_i: FLUX_I

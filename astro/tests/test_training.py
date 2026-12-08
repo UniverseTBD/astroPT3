@@ -76,8 +76,10 @@ def test_default_recipe_keeps_reserved_modality_tokens(default_recipe):
         48, 4, 576, 0, 96,
     )
     used_ids = {i for m in modalities.values() for i in m["token_ids"]}
+    assert used_ids.isdisjoint(range(11, 14))
     assert used_ids.isdisjoint(range(38, 56))
     assert used_ids.isdisjoint(range(142, 148))
+    assert used_ids.isdisjoint(range(211, 214))
     for source, key, prefix, bands in (
         ("legacy_north", "image", "des", "grz"),
         ("legacy_south", "legacy_south_image", "des", "griz"),
@@ -89,8 +91,8 @@ def test_default_recipe_keeps_reserved_modality_tokens(default_recipe):
             assert modality["source"] == source and modality["record_keys"] == [key]
             assert modality["band"] == f"{prefix}-{band}"
             assert (modality["input_size"], modality["patch_size"], modality["max_positions"]) == (64, 8, 144)
-    assert sum(m["family"] == "scalar" for m in modalities.values()) == 42
-    assert len(modalities) == 57
+    assert sum(m["family"] == "scalar" for m in modalities.values()) == 40
+    assert len(modalities) == 55
 
 
 def test_training_caps_loader_workers_on_one_gpu(tmp_path, default_recipe):
