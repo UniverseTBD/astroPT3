@@ -34,7 +34,7 @@ def _payload():
 
 
 @pytest.mark.parametrize("field,bad", [
-    ("flux", np.zeros((3, 152, 152))), ("flux", None),
+    ("flux", np.zeros((3, 160, 160))), ("flux", None),
     ("band", ["des-g", "des-r", "des-z", "des-i"]),
     ("band", ["des-g", "des-r", "des-z", "des-z"]),
 ])

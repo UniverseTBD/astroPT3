@@ -2,11 +2,13 @@
 
 Unit fixture for tests — NOT a training source (ADR 0015). The records mimic:
 
-- ``UniverseTBD/mmu_ssl_legacysurvey_north``: ``image.flux`` float32
-  (3, 152, 152) in LegacySurvey nanomaggies (galaxy cores ~0.1 nMgy, sky
-  noise ~0.001 nMgy — the real pilot flux scale, so the physical band
-  normalization's 0.01 nMgy arcsinh knee lands in the same regime as on
-  real data), ``image.band`` = des-g/r/z, plus catalog scalars.
+- ``hugging-science/MMU_LegacySurvey_North_DR11``: raw ``legacy_row`` carries
+  ``image.flux`` float32 (3, 160, 160) in nJy (AB ZP 31.4) and
+  ``image.band`` = bass-g/bass-r/mzls-z; decoded ``make_record`` carries
+  LegacySurvey nanomaggies (galaxy cores ~0.1 nMgy, sky noise ~0.001 nMgy —
+  the real flux scale, so the physical band normalization's 0.01 nMgy arcsinh
+  knee lands in the same regime as on real data), ``image.band`` = des-g/r/z,
+  plus catalog scalars.
 - ``hugging-science/mmu_desi_DR1``: ``spectrum`` with 7781-bin ``flux``,
   ``lambda`` (3600-9824 A), ``ivar``, ``lsf_sigma``, ``mask``, plus ``Z``.
 
@@ -22,7 +24,9 @@ import nested_pandas as npd
 import numpy as np
 import pandas as pd
 
-IMAGE_SIDE = 152
+from astropt3.data.nanotron_loader import LEGACY_NORTH_BANDS, NJY_TO_NMGY
+
+IMAGE_SIDE = 160
 IMAGE_BANDS = ["des-g", "des-r", "des-z"]
 SPECTRUM_LENGTH = 7781
 LAMBDA_MIN = 3600.0
@@ -34,7 +38,7 @@ TINY_CATALOG_STREAM = {
         {
             "name": "legacy",
             "draw_weight": 1,
-            "repo": "UniverseTBD/mmu_ssl_legacysurvey_north",
+            "repo": "hugging-science/MMU_LegacySurvey_North_DR11",
             "decoder": "legacy_image",
             "record_key": "image",
             "scalar_columns": {key: key for key in ("ebv", "flux_g", "flux_r", "flux_z")},
@@ -190,8 +194,8 @@ def legacy_row(index: int) -> dict:
         "dec": record["dec"],
         "_healpix_29": record["_healpix_29"],
         "image": {
-            "band": list(record["image"]["band"]),
-            "flux": record["image"]["flux"].tolist(),
+            "band": list(LEGACY_NORTH_BANDS),
+            "flux": (record["image"]["flux"] / NJY_TO_NMGY).tolist(),
             "psf_fwhm": record["image"]["psf_fwhm"],
         },
         "ebv": record["ebv"],
@@ -204,7 +208,6 @@ def legacy_row(index: int) -> dict:
         "psfdepth_g": record["psfdepth_g"],
         "psfdepth_r": record["psfdepth_r"],
         "psfdepth_z": record["psfdepth_z"],
-        "z_spec": record["z_spec"],
     }
 
 

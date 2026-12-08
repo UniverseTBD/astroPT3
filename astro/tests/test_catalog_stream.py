@@ -150,7 +150,11 @@ def _row(spec, index=1):
     source = make_record(index, image_only_fraction=0.0)
     # Keep these tiny payloads local: importing runner tests imports the runner.
     payloads = {
-        "legacy_image": {k: source["image"][k] for k in ("band", "flux", "psf_fwhm")},
+        "legacy_image": {
+            "band": list(loader.LEGACY_NORTH_BANDS),
+            "flux": source["image"]["flux"] / loader.NJY_TO_NMGY,
+            "psf_fwhm": source["image"]["psf_fwhm"],
+        },
         "desi_spectrum": {k: source["spectrum"][k] for k in ("flux", "lambda", "mask")},
         "sdss_spectrum": {
             "flux": np.linspace(1, 2, 512, dtype=np.float32),
@@ -468,8 +472,10 @@ def test_optional_catalogs_and_right_only_identity(recipe, catalog_index, missin
     assert record["object_id"] == f"{catalog['name']}:{expected_id}"
     assert record['source_ids'] == {catalog['name']: expected_id}
     assert record['anchor'] == (None if catalog_index else catalog['name'])
-    np.testing.assert_array_equal(record[catalog["record_key"]]["flux"],
-                                  np.asarray(row[f"{payload}{suffix}"]["flux"], dtype=np.float32))
+    expected_flux = np.asarray(row[f"{payload}{suffix}"]["flux"], dtype=np.float32)
+    if catalog["decoder"] == "legacy_image":
+        expected_flux = expected_flux * loader.NJY_TO_NMGY
+    np.testing.assert_array_equal(record[catalog["record_key"]]["flux"], expected_flux)
     assert set(ObjectSequencer(config).build(record).values) == {
         m["name"] for m in config.modalities if m["record_keys"] == [catalog["record_key"]]
     }

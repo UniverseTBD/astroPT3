@@ -38,7 +38,7 @@ def test_telemetry_is_off_without_the_env_var(monkeypatch):
 
 
 def test_source_attribution_covers_the_legacy_anchor():
-    anchor = "hf://datasets/UniverseTBD/mmu_ssl_legacysurvey_north/x.parquet"
+    anchor = "hf://datasets/hugging-science/MMU_LegacySurvey_North_DR11/x.parquet"
     assert telemetry.source_of_path(anchor) == "legacy"
     assert telemetry.source_of_path("datasets/hugging-science/mmu_desi_DR1/y.parquet") == "desi"
     assert telemetry.source_of_path("s3://somewhere/else.parquet") == "unknown"
@@ -140,7 +140,7 @@ def test_byte_probe_records_payload_bytes(tmp_path, monkeypatch):
     object.__setattr__(
         fake,
         "path",
-        "datasets/UniverseTBD/mmu_ssl_legacysurvey_north/part.parquet",
+        "datasets/hugging-science/MMU_LegacySurvey_North_DR11/part.parquet",
     )
     payload = HfFileSystemFile._fetch_range(fake, 100, 356)
     assert len(payload) == 256

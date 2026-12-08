@@ -26,7 +26,11 @@ from .packing import ObjectSequencer, PackedCollator
 from . import telemetry
 from .telemetry import ANCHOR_METADATA, install_byte_probe, instrument, telemetry_dir
 
-IMAGE_SHAPE = (3, 152, 152)
+IMAGE_SHAPE = (3, 160, 160)
+LEGACY_NORTH_BANDS = ("bass-g", "bass-r", "mzls-z")
+LEGACY_NORTH_CANONICAL_BANDS = ("des-g", "des-r", "des-z")
+# DR11 North image pixels are nJy (AB ZP 31.4); convert to LegacySurvey nMgy (ZP 22.5).
+NJY_TO_NMGY = np.float32(10.0 ** ((22.5 - 31.4) / 2.5))
 _MAX_NET_RETRIES = 60
 _MAX_NET_RETRY_WAIT = 120
 
@@ -147,8 +151,7 @@ def _row_from_map_rows(mapped: Mapping, nested: dict[str, tuple[str, ...]]) -> d
     return row
 
 
-def decode_legacy_image(value: Any, *, shape: tuple[int, int, int] = IMAGE_SHAPE) -> dict:
-    """Decode one LegacySurvey image payload to the ``ObjectSequencer`` contract."""
+def _decode_image_cube(value: Any, *, shape: tuple[int, int, int]) -> tuple[np.ndarray, list[str]]:
     image = _as_mapping(value)
     bands = [str(band) for band in image.get("band", ())]
     if (values := image.get("flux")) is None:
@@ -158,19 +161,28 @@ def decode_legacy_image(value: Any, *, shape: tuple[int, int, int] = IMAGE_SHAPE
         raise ValueError(f"image flux has shape {flux.shape}, expected {shape}")
     if len(bands) != shape[0]:
         raise ValueError(f"image has {len(bands)} bands, expected {shape[0]}")
-    return {"flux": flux, "band": bands}
+    return flux, bands
+
+
+def decode_legacy_image(value: Any) -> dict:
+    """Decode a DR11 North bass-g/bass-r/mzls-z cube (nJy, ZP 31.4) to nMgy."""
+    flux, bands = _decode_image_cube(value, shape=IMAGE_SHAPE)
+    if bands != list(LEGACY_NORTH_BANDS):
+        raise ValueError(
+            f"Legacy North bands must be ordered bass-g/bass-r/mzls-z, got {bands}"
+        )
+    # Keep internal des-{g,r,z} band keys; band_registry carries BASS/MzLS 4D metadata under source='legacy_north'.
+    flux = np.where(np.isfinite(flux), flux, np.float32(0)) * NJY_TO_NMGY
+    return {"flux": flux, "band": list(LEGACY_NORTH_CANONICAL_BANDS)}
 
 
 def decode_legacy_south_image(value: Any) -> dict:
     """Decode the DR10 South griz cube with Legacy's zero-as-missing rule."""
-    image = _as_mapping(value)
-    bands = list(image.get("band", ()))
+    flux, bands = _decode_image_cube(value, shape=(4, 160, 160))
     if bands != ["des-g", "des-r", "des-i", "des-z"]:
         raise ValueError(f"Legacy South bands must be ordered des-g/r/i/z, got {bands}")
-    decoded = decode_legacy_image(image, shape=(4, 160, 160))
-    flux = decoded["flux"]
-    decoded["flux"] = np.where(np.isfinite(flux), flux, np.float32(0))
-    return decoded
+    flux = np.where(np.isfinite(flux), flux, np.float32(0))
+    return {"flux": flux, "band": bands}
 
 
 def _decode_spectrum(value: Any) -> dict:

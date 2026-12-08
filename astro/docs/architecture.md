@@ -35,7 +35,7 @@ claim that every size has already been trained.
 Every training example ("object") is one astronomical source. The path from
 survey data to model input (using LegacySurvey and DESI as examples):
 
-1. **Record**: an MMU-schema dict. `image.flux` is float32 `(3, 152, 152)`
+1. **Record**: an MMU-schema dict. `image.flux` is float32 `(3, 160, 160)`
    (g/r/z bands); `spectrum` (when present) has 7781-bin `flux`, `lambda`,
    and `mask`. `data/catalog_stream.py` decodes live LSDB/HATS catalog rows
    into configured record keys; `data/nanotron_loader.py` packs them for training.

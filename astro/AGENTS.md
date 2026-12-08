@@ -39,7 +39,7 @@ the GPU venv); on any shared node, pin a device
 Data flows record → sequence → packed batch → model; the contract between
 stages is implicit and easy to break, so understand it before editing:
 
-1. **Records** are MMU-schema dicts (`image.flux` float32 (3,152,152);
+1. **Records** are MMU-schema dicts (`image.flux` float32 (3,160,160);
    `spectrum` with 7781-bin `flux/lambda/ivar/mask`); both modalities are
    optional per record (image-only is the common case). Offline fixtures
    live in `tests/legacy_fixture.py`. Real records are **streamed

@@ -103,7 +103,7 @@ def test_collator_packs_whole_objects(sequencer, tiny_config):
     objs = [sequencer.build(r) for r in record_stream(6)]
     batch = PackedCollator(tiny_config, seq_len=1024)(objs)
     B, T = batch["input_ids"].shape
-    assert (B, T) == (3, 1024) and set(NORTH_BANDS) <= set(batch["modality_values"])
+    assert (B, T) == (4, 1024) and set(NORTH_BANDS) <= set(batch["modality_values"])
     # every object's position_ids run 0..len-1 contiguously: object starts are
     # exactly the positions where position_ids == 0 and the token is not pad
     for b in range(B):

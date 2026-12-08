@@ -101,12 +101,17 @@ def test_yaml_uses_current_modalities(path):
     assert desi["repo"] == "hugging-science/mmu_desi_DR1@561be75c6fa84104205962a18034a8d53124fecf"
     # DR1's boolean ZWARN is inverted (True when bits == 0); Z must gate on raw ZWARN_BITS.
     assert desi["scalar_columns"] == {"Z": "Z", "ZWARN": "ZWARN_BITS"}
-    val_catalogs = yaml.safe_load((ASTRO_DIR / "src/astropt3/data/validation_catalogs.yaml").read_text())["catalogs"]
-    val_desi = next(catalog for catalog in val_catalogs if catalog["name"] == "desi")
+    val_spec = yaml.safe_load((ASTRO_DIR / "src/astropt3/data/validation_catalogs.yaml").read_text())
+    val_desi = next(catalog for catalog in val_spec["catalogs"] if catalog["name"] == "desi")
     assert val_desi == desi
+    val_north = next(anchor for anchor in val_spec["anchors"] if anchor["name"] == "legacy")
     for stage in raw["data_stages"]:
         stream = stage["data"]["dataset"]["catalog_stream"]
         north, south = stream["anchors"]
+        assert north["repo"] == (
+            "hugging-science/MMU_LegacySurvey_North_DR11@64525cfa0ae4716417125c137080d97e3386c241"
+        )
+        assert val_north == north
         assert [north] == original["anchors"] and north["draw_weight"] == 1
         assert south["draw_weight"] == 4 and south["record_key"] == "legacy_south_image"
         assert stream == {**original, "anchors": [north, south]}
