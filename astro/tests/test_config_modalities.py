@@ -111,9 +111,9 @@ def test_yaml_uses_current_modalities(path):
         assert north["repo"] == (
             "hugging-science/MMU_LegacySurvey_North_DR11@64525cfa0ae4716417125c137080d97e3386c241"
         )
-        assert val_north == north
-        assert [north] == original["anchors"] and north["draw_weight"] == 1
-        assert south["draw_weight"] == 4 and south["record_key"] == "legacy_south_image"
+        assert val_north == {**north, "draw_weight": 1}
+        assert [{**north, "draw_weight": 1}] == original["anchors"] and north["draw_weight"] == 2
+        assert south["draw_weight"] == 1 and south["record_key"] == "legacy_south_image"
         assert stream == {**original, "anchors": [north, south]}
         CatalogStream(stream, config)
 
