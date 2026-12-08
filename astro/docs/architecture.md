@@ -6,7 +6,7 @@
 Training uses live LSDB access to YAML-configured catalogs and modality lists.
 The training recipes combine Legacy Survey North, Legacy Survey South and HSC
 image bands, galaxies-with-hats RGB images, DESI and SDSS spectra,
-and 42 scalar modalities including PROVABGS and Galaxy Zoo vote fractions.
+and 40 scalar modalities including PROVABGS and Galaxy Zoo vote fractions.
 This document focuses on the survey-to-model contract.
 
 ## What this is

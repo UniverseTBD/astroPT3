@@ -34,7 +34,7 @@ The [default 85M recipe](configs/nanotron/astropt3-85m.yaml) streams
 [Multimodal Universe](https://huggingface.co/collections/UniverseTBD/multimodal-universe-hats)
 Legacy Survey North, DR10 South and HSC Wide image bands, DESI and SDSS spectra,
 [galaxies-with-hats](https://huggingface.co/datasets/Smith42/galaxies-with-hats)
-RGB images, and 42 scalar modalities including PROVABGS and Galaxy Zoo vote
+RGB images, and 40 scalar modalities including PROVABGS and Galaxy Zoo vote
 fractions. Every rung of the scaling ladder
 (`astropt3-{15m…12b}.yaml`) trains the same modalities. All training recipes use YAML-configured catalog streams and
 modality lists; N-modal training is the normal path. New physical survey
