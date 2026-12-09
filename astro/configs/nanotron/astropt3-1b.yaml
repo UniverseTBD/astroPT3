@@ -607,8 +607,8 @@ optimizer:
     lr_warmup_style: linear
     lr_decay_style: linear
     # explicit: nanotron helpers.py subtracts both warmup and decay_starting_step when null
-    lr_decay_steps: 2000
-    lr_decay_starting_step: 8000
+    lr_decay_steps: 20000
+    lr_decay_starting_step: 80000
     min_decay_lr: 0.0
   optimizer_factory:
     adam_beta1: 0.9
@@ -623,9 +623,7 @@ optimizer:
   zero_stage: 1
 tokens:
   sequence_length: 4096
-  train_steps:
-    10000 # placeholder ~21B tokens (~4 pilot epochs);
-    # token budget finalized at launch (Phase 5)
+  train_steps: 100000 # 209.7B padded slots (~167B non-pad @ ~80% fill; ~1 fresh DR11 mc=3 pass at echo=4)
   micro_batch_size: 8
   batch_accumulation_per_replica: 1
   val_check_interval: 100

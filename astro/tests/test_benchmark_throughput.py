@@ -32,7 +32,7 @@ def test_overrides_preserve_workload_schedules_and_explicit_initialization(basel
     # one GPU runs the recipe's per-GPU workload at DP=1
     assert effective["parallelism"] == {**baseline["parallelism"], "dp": 1}
     assert overrides["parallelism.dp"] == 1
-    assert effective["tokens"]["train_steps"] == 10000
+    assert effective["tokens"]["train_steps"] == 100000
     assert effective["checkpoints"]["resume_checkpoint_path"] == str(tmp_path)
     assert effective["checkpoints"]["load_optimizer"] is False
     assert effective["checkpoints"]["checkpoint_interval"] == 0

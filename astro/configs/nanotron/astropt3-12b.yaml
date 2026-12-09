@@ -1,10 +1,10 @@
 # AstroPT3 12B multimodal pretraining (alpha-2 ladder #113; recipe: 256 GPUs,
-# TP=8, DP=32, ZeRO-1 — see astro/EXPERIMENTS.md Part I parallelism table).
+# TP=4, DP=64, ZeRO-1 — TP<=4 stays intra-node on 4-GPU Perlmutter/DeltaAI nodes).
 #
 #   sbatch --nodes=32 astro/scripts/launch_slurm.sbatch \
 #       astro/configs/nanotron/astropt3-12b.yaml
 #
-# GBS = dp(32) x mbs(2) x acc(8) x seq(4096) = 2.10M tokens/step.
+# GBS = dp(64) x mbs(2) x acc(4) x seq(4096) = 2.10M tokens/step.
 # Dry-run 100 steps at the target topology first (see the sbatch header).
 # For a smaller box, scale `parallelism.dp` down and
 # `batch_accumulation_per_replica` up to keep GBS.
@@ -439,9 +439,9 @@ model:
     _fused_rotary_emb: true
     log_attn_probs: false
 parallelism:
-  dp: 32
+  dp: 64
   pp: 1 # PP=1 everywhere by design
-  tp: 8 # inside the NVLink node only
+  tp: 4 # inside the NVLink node only (fits 4-GPU and 8-GPU nodes)
   context_parallel_size: 1
   expert_parallel_size: 1
   pp_engine: 1f1b
@@ -607,8 +607,8 @@ optimizer:
     lr_warmup_style: linear
     lr_decay_style: linear
     # explicit: nanotron helpers.py subtracts both warmup and decay_starting_step when null
-    lr_decay_steps: 2000
-    lr_decay_starting_step: 8000
+    lr_decay_steps: 20000
+    lr_decay_starting_step: 80000
     min_decay_lr: 0.0
   optimizer_factory:
     adam_beta1: 0.9
@@ -623,11 +623,9 @@ optimizer:
   zero_stage: 1
 tokens:
   sequence_length: 4096
-  train_steps:
-    10000 # placeholder ~21B tokens (~4 pilot epochs);
-    # token budget finalized at launch (Phase 5)
+  train_steps: 100000 # 209.7B padded slots (~167B non-pad @ ~80% fill; ~1 fresh DR11 mc=3 pass at echo=4)
   micro_batch_size: 2
-  batch_accumulation_per_replica: 8
+  batch_accumulation_per_replica: 4
   val_check_interval: 100
   validation_objects: 1024
   limit_val_batches: 0 # eval never runs in the trainer (ADR 0015 defers
