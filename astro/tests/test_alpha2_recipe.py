@@ -86,7 +86,7 @@ def test_wsd_configs_set_explicit_decay_steps(path):
     assert start is not None
     # Nanotron's lr_scheduler_builder subtracts both warmup and decay_starting_step when lr_decay_steps is null.
     assert sched["lr_decay_steps"] == train_steps - start
-    assert start >= sched["lr_warmup_steps"]
+    assert start == sched["lr_warmup_steps"]
     assert sched["lr_decay_style"] == "linear"
     assert sched["min_decay_lr"] == 0.0
 
@@ -103,7 +103,7 @@ def test_nanotron_wsd_curve_and_resume(monkeypatch):
         def get_base_optimizer(self):
             return self._opt
 
-    for train_steps, warmup, start, decay in [(10000, 2000, 8000, 2000), (19000, 2000, 15200, 3800)]:
+    for train_steps, warmup, start, decay in [(10000, 2000, 2000, 8000), (19000, 2000, 2000, 17000)]:
         args = nanotron_config.LRSchedulerArgs(
             learning_rate=3e-4,
             lr_warmup_steps=warmup,
@@ -120,12 +120,11 @@ def test_nanotron_wsd_curve_and_resume(monkeypatch):
         assert lr_fn(0) == pytest.approx(0.0)
         assert lr_fn(warmup // 2) == pytest.approx(0.5)
         assert lr_fn(warmup) == pytest.approx(1.0)
-        assert lr_fn(start - 1) == pytest.approx(1.0)
         assert lr_fn(start) == pytest.approx(1.0)
         assert lr_fn(start + decay // 2) == pytest.approx(0.5)
         assert lr_fn(train_steps) == pytest.approx(0.0)
 
-        # Verify state_dict resume across the plateau -> linear-decay boundary.
+        # Verify state_dict resume across the warmup -> linear-decay boundary.
         sched.last_epoch = start - 1
         state = sched.state_dict()
         opt2 = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=3e-4)

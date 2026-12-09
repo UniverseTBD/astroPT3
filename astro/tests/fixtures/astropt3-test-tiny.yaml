@@ -86,8 +86,8 @@ optimizer:
     lr_warmup_steps: 10
     lr_warmup_style: linear
     lr_decay_style: linear
-    lr_decay_steps: 10
-    lr_decay_starting_step: 40
+    lr_decay_steps: 40
+    lr_decay_starting_step: 10
     min_decay_lr: 0.0
   optimizer_factory:
     adam_beta1: 0.9
