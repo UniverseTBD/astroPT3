@@ -331,3 +331,45 @@ def test_builder_wires_echo_factor(tiny_config, factor):
     loader = build_astropt3_dataloader(args, tiny_config, 1, 200, 0, 1)
     assert loader.dataset.echo_factor == (factor or 1)
     assert isinstance(loader, telemetry.TelemetryLoader) == (factor == 3)
+
+
+@pytest.mark.parametrize(
+    "in_worker,factor,expect_shared",
+    [(True, 2, True), (True, 1, False), (False, 2, False)],
+)
+def test_worker_echo_preshares_cpu_tensors_before_first_yield(
+    tiny_config, records, monkeypatch, in_worker, factor, expect_shared
+):
+    monkeypatch.setattr(
+        torch.utils.data, "get_worker_info", lambda: SimpleNamespace(id=0) if in_worker else None
+    )
+    base = _pack(tiny_config, [[records[0]]], 300)
+    base[telemetry.ANCHOR_METADATA] = {"north": {"objects": 1, "tokens_nonpad": 10}}
+    first = next(echo_draw([base], tiny_config, echo_factor=factor, seed=0))
+    assert first[telemetry.ANCHOR_METADATA] == base[telemetry.ANCHOR_METADATA]
+    for value in base.values():
+        if isinstance(value, torch.Tensor) and value.untyped_storage().nbytes() > 0:
+            assert value.is_shared() is expect_shared
+
+
+def test_worker_echo_queue_feed_keeps_base_storage_pinned(tiny_config, records, monkeypatch):
+    import multiprocessing
+
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: SimpleNamespace(id=0))
+    q = multiprocessing.get_context("spawn").Queue()
+    try:
+        for round_idx in range(25):
+            base = _pack(tiny_config, [[records[0]]] * 4, 4096)
+            stream = echo_draw([base], tiny_config, echo_factor=2, seed=round_idx)
+            first = next(stream)
+            ptrs = {k: v.data_ptr() for k, v in base.items() if isinstance(v, torch.Tensor)}
+            q.put(first)
+            replay = next(stream)  # runs reshuffle_spans concurrently with Queue._feed
+            q.put(replay)
+            q.get()
+            q.get()
+            for k, ptr in ptrs.items():
+                assert base[k].data_ptr() == ptr, k
+    finally:
+        q.close()
+        q.join_thread()
