@@ -935,3 +935,66 @@ def test_filtered_crossmatch_stream_pushes_healpix_rowgroup_filters(tmp_path, mo
     coarse_calls = [f for name, order, f in seen_filters if name == "coarse_right"]
     assert len(coarse_calls) >= 4
     assert all(f is not None and all(term[0] == "_healpix_29" for conj in f for term in conj) for f in coarse_calls)
+
+
+def test_filtered_crossmatch_stream_groups_siblings_and_deduplicates_coarse_reads(tmp_path, monkeypatch):
+    """Grouping fine sibling pixels under a shared parent deduplicates coarse partner reads."""
+    import lsdb
+    import nested_pandas as npd
+    import pyarrow as pa
+    from lsdb.loaders.hats import read_hats as lsdb_rh
+    from lsdb.streams.catalog_streams import CrossMatchStream
+
+    rng = np.random.default_rng(17)
+    n = 240
+    ra, dec = rng.uniform(10.0, 22.0, n), rng.uniform(10.0, 22.0, n)
+    left_tbl = pa.table({"object_id": [f"L{i}" for i in range(n)], "ra": ra, "dec": dec})
+    right_tbl = pa.table({
+        "object_id": [f"R{i}" for i in range(n)],
+        "ra": np.concatenate([ra[:180] + 1e-5, rng.uniform(10.0, 22.0, 60)]),
+        "dec": np.concatenate([dec[:180] + 1e-5, rng.uniform(10.0, 22.0, 60)]),
+        "z": np.linspace(0.1, 0.9, n).astype(np.float32),
+    })
+    lsdb.from_dataframe(
+        npd.from_pyarrow(left_tbl), catalog_name="fine_left", margin_threshold=300.0, highest_order=5, partition_rows=15
+    ).write_catalog(tmp_path / "fine_left", as_collection=True)
+    lsdb.from_dataframe(
+        npd.from_pyarrow(right_tbl), catalog_name="coarse_right", margin_threshold=300.0, highest_order=2, partition_rows=400
+    ).write_catalog(tmp_path / "coarse_right", as_collection=True)
+
+    l_ref, r_ref = lsdb.open_catalog(tmp_path / "fine_left"), lsdb.open_catalog(tmp_path / "coarse_right")
+    fp = l_ref.hc_structure.pixel_tree.to_moc()
+    ref_stream = CrossMatchStream(
+        l_ref, {"other": r_ref, "how": "outer", "suffixes": ("", "_right"), "radius_arcsec": 1.0},
+        footprint=fp, partitions_per_chunk=1, seed=0,
+    )
+
+    coarse_reads: list[tuple[str, object, object]] = []
+    orig_read_pixel = lsdb_rh.read_pixel
+
+    def spy_read_pixel(pixel, *args, **kwargs):
+        name = Path(str(kwargs["catalog_base_dir"])).name
+        if name == "coarse_right":
+            coarse_reads.append((name, pixel, kwargs.get("filters")))
+        return orig_read_pixel(pixel, *args, **kwargs)
+
+    monkeypatch.setattr(lsdb_rh, "read_pixel", spy_read_pixel)
+    l_grp, r_grp = lsdb.open_catalog(tmp_path / "fine_left"), lsdb.open_catalog(tmp_path / "coarse_right")
+    grp_stream = streaming._FilteredCrossMatchStream(
+        l_grp, {"other": r_grp, "how": "outer", "suffixes": ("", "_right"), "radius_arcsec": 1.0},
+        footprint=fp, partitions_per_chunk=1, seed=0, radius_arcsec=1.0, group_order=3,
+    )
+    assert grp_stream.npartitions < len(ref_stream._pixels)
+    group_idx, (_, leaves) = max(enumerate(grp_stream._groups), key=lambda item: len(item[1][1]))
+    assert len(leaves) >= 3
+
+    leaf_indices = np.array([ref_stream._pixels.index(leaf) for leaf in leaves])
+    ref_df = ref_stream.submit_next_partitions(leaf_indices).result()
+    coarse_reads.clear()
+    grp_df = grp_stream.submit_next_partitions(np.array([group_idx])).result()
+
+    assert ref_df.sort_index().to_pyarrow().equals(grp_df.sort_index().to_pyarrow())
+    # Each coarse_right pixel overlapping the parent group is read once, not once per sibling leaf.
+    unique_coarse_pixels = {pixel for _, pixel, _ in coarse_reads}
+    assert len(coarse_reads) == len(unique_coarse_pixels) < len(leaves)
+    assert all(f is not None for _, _, f in coarse_reads)

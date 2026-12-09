@@ -24,7 +24,7 @@ def _hsc_anchor_spec(spec):
     hsc = next((c for c in spec["catalogs"] if c["name"] == "hsc"), None)
     if hsc is None:
         return None
-    anchors = [{k: v for k, v in a.items() if k != "draw_weight"} for a in spec["anchors"]]
+    anchors = [{k: v for k, v in a.items() if k not in ("draw_weight", "group_order")} for a in spec["anchors"]]
     partners = [c for c in spec["catalogs"] if c["name"] != "hsc"]
     return {**spec, "anchors": [{**hsc, "draw_weight": 1}], "catalogs": [*anchors, *partners]}
 

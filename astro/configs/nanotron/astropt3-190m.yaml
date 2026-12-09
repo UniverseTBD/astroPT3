@@ -460,7 +460,8 @@ data_stages:
           # Priority order; weights count LSDB draws, not objects or tokens.
           anchors:
             - name: legacy
-              draw_weight: 8
+              draw_weight: 2
+              group_order: 7
               repo: >-
                 hugging-science/MMU_LegacySurvey_North_DR11@64525cfa0ae4716417125c137080d97e3386c241
               decoder: legacy_image

@@ -136,3 +136,37 @@ def test_draw_paths_spaces_weights_proportionally_and_rotates_start(offset):
     assert cycle[0] == offset and cycle.count(0) == 8 and cycle.count(1) == 3
     # Smooth interleaving caps consecutive heavy-anchor draws at ceil(8 / 3) = 3 across wraps.
     assert max(sum(1 for _ in group) for path, group in groupby(cycle + cycle) if path == 0) == 3
+
+
+@pytest.mark.parametrize('order', [-1, 15, True, 7.0, '7'])
+def test_group_order_validation(order):
+    spec = {'anchors': [{**survey('north', 'ebv', 1), 'group_order': order}], 'catalogs': []}
+    with pytest.raises(ValueError, match='group_order'):
+        stream.CatalogStream(spec, AstroPT3Config())
+
+
+def test_shard_sky_keeps_group_order_siblings_on_same_worker():
+    rng = np.random.default_rng(4)
+    rows = pd.DataFrame({
+        'ra': rng.uniform(0, 60., 3000),
+        'dec': rng.uniform(-10, 10., 3000),
+        'value': 0.25,
+        'object_id': [f'n:{i}' for i in range(3000)],
+    })
+    anchor = from_dataframe(rows, catalog_name='north', lowest_order=4, highest_order=5, partition_rows=40)
+    footprint = anchor.hc_structure.pixel_tree.to_moc()
+    all_pixels = anchor.moc_search(footprint).get_healpix_pixels()
+    group_order = 3
+    parents = {stream._group_pixel(p, group_order) for p in all_pixels}
+    assert len(parents) < len(all_pixels)
+
+    shards = [
+        set(anchor.moc_search(stream._shard_sky(anchor, footprint, i, 4, group_order=group_order)).get_healpix_pixels())
+        for i in range(4)
+    ]
+    assert sum(len(s) for s in shards) == len(all_pixels)
+    assert set().union(*shards) == set(all_pixels)
+    # Every parent cell's sibling leaves land on exactly one worker shard.
+    for parent in parents:
+        owners = [i for i, s in enumerate(shards) if any(stream._group_pixel(p, group_order) == parent for p in s)]
+        assert len(owners) == 1
