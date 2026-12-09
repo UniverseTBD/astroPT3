@@ -128,3 +128,30 @@ def test_validation_panel_hsc_quota(monkeypatch, panel_config, with_hsc):
     assert seen_anchors == ([["legacy", "legacy_south"], ["hsc"]] if with_hsc else [["legacy", "legacy_south"]])
     if with_hsc:
         assert sum(batch["hsc_g_values"].shape[0] for batch in shards[0]) == 144
+
+
+@pytest.mark.parametrize(("objects", "expected_rows"), [(256, 32), (512, 64), (1024, 128), (2048, 128)])
+def test_validation_panel_scales_rows_per_draw(monkeypatch, panel_config, objects, expected_rows):
+    seen = []
+
+    class _Stop(Exception):
+        pass
+
+    def draws(self, *, seed, rank, worker_id, rows_per_draw):
+        seen.append(rows_per_draw)
+        raise _Stop
+        yield
+
+    monkeypatch.setattr(panel.CatalogStream, "draws", draws)
+    with pytest.raises(_Stop):
+        panel.load_validation_panel(panel_config, objects, 2048, 2, 1)
+    assert seen == [expected_rows]
+
+
+def test_hsc_anchor_spec_strips_anchor_only_fields(panel_config):
+    spec = yaml.safe_load(Path(panel.__file__).with_name("validation_catalogs.yaml").read_text())
+    spec["anchors"][0]["group_order"] = 7
+    hsc_spec = panel._hsc_anchor_spec(spec)
+    assert hsc_spec is not None
+    assert all("draw_weight" not in cat and "group_order" not in cat for cat in hsc_spec["catalogs"])
+    panel.CatalogStream(hsc_spec, panel_config)
