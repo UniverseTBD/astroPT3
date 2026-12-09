@@ -140,8 +140,14 @@ def test_draw_paths_spaces_weights_proportionally_and_rotates_start(offset):
 
 @pytest.mark.parametrize('order', [-1, 15, True, 7.0, '7'])
 def test_group_order_validation(order):
-    spec = {'anchors': [{**survey('north', 'ebv', 1), 'group_order': order}], 'catalogs': []}
-    with pytest.raises(ValueError, match='group_order'):
+    spec = {'anchors': [{**survey('north', 'ebv', 1), 'group_order': order}], 'catalogs': [survey('partner', 'Z')]}
+    with pytest.raises(ValueError, match='0\\.\\.14'):
+        stream.CatalogStream(spec, AstroPT3Config())
+
+
+def test_group_order_rejected_without_partners():
+    spec = {'anchors': [{**survey('north', 'ebv', 1), 'group_order': 7}], 'catalogs': []}
+    with pytest.raises(ValueError, match='partner catalog'):
         stream.CatalogStream(spec, AstroPT3Config())
 
 

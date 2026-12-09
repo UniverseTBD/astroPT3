@@ -427,7 +427,6 @@ class _FilteredCrossMatchStream(CrossMatchStream):
 
     def __init__(self, *args, radius_arcsec: float = 1.0, group_order: int | None = None, **kwargs):
         self._pushdown_radius_arcsec = radius_arcsec
-        self._group_order = group_order
         super().__init__(*args, **kwargs)
         grouped: dict[HealpixPixel, list[HealpixPixel]] = {}
         for pixel in self._pixels:
@@ -506,6 +505,8 @@ class CatalogStream:
         partners = spec.get("catalogs")
         if not isinstance(partners, list):
             raise ValueError("catalog_stream.catalogs must be a list of partner catalogs")
+        if not partners and any(g is not None for g in self.group_orders):
+            raise ValueError("group_order requires at least one partner catalog")
         self.catalogs = [*anchors, *partners]
         self.hf_listing: bytes | None = None
         self.hats_metadata: bytes | None = None
