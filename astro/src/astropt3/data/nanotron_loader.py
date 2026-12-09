@@ -159,8 +159,6 @@ def _decode_image_cube(value: Any, *, shape: tuple[int, int, int]) -> tuple[np.n
     flux = _stack_nested(values).astype(np.float32, copy=False)
     if flux.shape != shape:
         raise ValueError(f"image flux has shape {flux.shape}, expected {shape}")
-    if len(bands) != shape[0]:
-        raise ValueError(f"image has {len(bands)} bands, expected {shape[0]}")
     return flux, bands
 
 

@@ -1,7 +1,7 @@
 """Two real in-memory LSDB stars, no Hub or distributed worker needed."""
 
 from contextlib import closing, nullcontext
-from itertools import islice, repeat
+from itertools import groupby, islice, repeat
 from types import SimpleNamespace
 
 import numpy as np
@@ -128,3 +128,11 @@ def test_draw_weights_are_explicit_and_positive(weight):
     spec = {'anchors': [survey('north', 'ebv', weight)], 'catalogs': []}
     with pytest.raises(ValueError, match='draw_weight'):
         stream.CatalogStream(spec, AstroPT3Config())
+
+
+@pytest.mark.parametrize('offset', [0, 1])
+def test_draw_paths_spaces_weights_proportionally_and_rotates_start(offset):
+    cycle = list(islice(stream._draw_paths([8, 3], offset), 11))
+    assert cycle[0] == offset and cycle.count(0) == 8 and cycle.count(1) == 3
+    # Smooth interleaving caps consecutive heavy-anchor draws at ceil(8 / 3) = 3 across wraps.
+    assert max(sum(1 for _ in group) for path, group in groupby(cycle + cycle) if path == 0) == 3

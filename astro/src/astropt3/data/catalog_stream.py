@@ -429,12 +429,19 @@ class _FilteredCrossMatchStream(CrossMatchStream):
 
 
 def _draw_paths(weights, offset):
+    total = sum(weights)
+    credits = [0] * len(weights)
+    cycle = []
+    for _ in range(total):
+        for i, weight in enumerate(weights):
+            credits[i] += weight
+        best = max(range(len(weights)), key=credits.__getitem__)
+        credits[best] -= total
+        cycle.append(best)
+    start = cycle.index(offset % len(weights))
+    cycle = cycle[start:] + cycle[:start]
     while True:
-        for turn in range(max(weights)):
-            for index in range(len(weights)):
-                path = (index + offset) % len(weights)
-                if turn < weights[path]:
-                    yield path
+        yield from cycle
 
 
 class CatalogStream:

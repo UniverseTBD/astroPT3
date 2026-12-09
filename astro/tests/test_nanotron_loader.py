@@ -235,7 +235,7 @@ def test_pinned_north_dr11_parquet_row():
         data = response.read(371_811)
     assert len(data) == 371_810
     cols = [
-        "object_id", "ebv", "flux_g", "flux_r", "flux_z",
+        "object_id", "flux_g", "flux_r", "flux_z",
         "fiberflux_g", "fiberflux_r", "fiberflux_z",
         "psfdepth_g", "psfdepth_r", "psfdepth_z",
         "image.band", "image.flux",

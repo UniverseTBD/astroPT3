@@ -116,6 +116,7 @@ def test_validation_panel_hsc_quota(monkeypatch, panel_config, with_hsc):
             # Skip the partner-only row and the repeat, but not the shared DESI match.
             yield 0, [record(8), record(6, "hsc"), record(9, "hsc", desi="shared")]
         else:
+            assert rows_per_draw == 32
             yield 0, primary
 
     monkeypatch.setattr(panel.CatalogStream, "draws", draws)

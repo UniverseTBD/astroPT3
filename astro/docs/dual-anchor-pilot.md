@@ -1,5 +1,7 @@
 # Dual-anchor training pilot (#58)
 
+> Historical DR9 pilot record: `scripts/dual_anchor_pilot.py` was retired when Legacy North moved to DR11 (`3×160×160` nJy); check out the DR9 commit if you need to replay it.
+
 **The mixed tiny model learned both image modalities.** After eight CPU updates its loss on two fixed, non-updated objects per anchor fell from **292.50 to 246.88 (North)** and **1041.67 to 480.85 (South)**. The North-only control reached 233.63 on North; its South loss barely moved. This tests the decoder → sequencer → packed HF model → optimizer path with real pixels, not the live join, spatial generalization, or the optimal sampling weight.
 
 ## Learning comparison
