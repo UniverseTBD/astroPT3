@@ -13,7 +13,6 @@ anchors:
     decoder: legacy_image
     record_key: image
     scalar_columns:
-      ebv: ebv
       flux_g: flux_g
       flux_r: flux_r
       flux_z: flux_z
@@ -30,7 +29,6 @@ anchors:
     decoder: legacy_south_image
     record_key: legacy_south_image
     scalar_columns:
-      legacy_south_ebv: EBV
       legacy_south_flux_g: FLUX_G
       legacy_south_flux_r: FLUX_R
       legacy_south_flux_i: FLUX_I

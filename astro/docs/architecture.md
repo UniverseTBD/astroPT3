@@ -6,7 +6,7 @@
 Training uses live LSDB access to YAML-configured catalogs and modality lists.
 The training recipes combine Legacy Survey North, Legacy Survey South and HSC
 image bands, galaxies-with-hats RGB images, DESI and SDSS spectra,
-and 42 scalar modalities including PROVABGS and Galaxy Zoo vote fractions.
+and 40 scalar modalities including PROVABGS and Galaxy Zoo vote fractions.
 This document focuses on the survey-to-model contract.
 
 ## What this is
@@ -233,8 +233,9 @@ Pythia-style, adapted to a smaller corpus:
 
 - bf16, fused AdamW (β=0.9/0.95, ε=1e-8), weight decay 0.1 on ≥2D params
   (norms excluded), grad clip 1.0, fp32 gradient accumulation.
-- LR: WSD 80/20 schedule — 2,000-step linear warmup, constant plateau to 80%
-  of `train_steps`, linear decay to 0.0 (explicit `lr_decay_steps`).
+- LR: WSD 80/20 schedule (locked in; see [`../EXPERIMENTS.md`](../EXPERIMENTS.md) §17) —
+  2,000-step linear warmup, constant plateau to 80% of `train_steps`, linear
+  decay to 0.0 (explicit `lr_decay_steps`).
   Peak LR by size: 3e-4 (15M–1B), 1.6e-4 (2.7B), 1.2e-4 (7B, 12B).
 - GBS 2M tokens (512×4096) at cluster scale; live LSDB partition sampling
   is cursorless and does not define a complete corpus epoch.

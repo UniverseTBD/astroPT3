@@ -59,9 +59,9 @@ errors fail immediately.
 
 Full nanotron run configs live in `astro/configs/nanotron/`: the `alpha-2`
 ladder `astropt3-{15m,85m,190m,450m,1b,2p7b,7b,12b}.yaml` plus the single-GPU
-smoke recipe `astropt3-1m.yaml`. Every rung trains the same 57 modalities from
+smoke recipe `astropt3-1m.yaml`. Every rung trains the same 55 modalities from
 the same dual-anchor stream: 12 calibrated image bands, one display RGB
-product (`galaxies`), two spectra and 42 scalars. Rungs differ in model size, cluster
+product (`galaxies`), two spectra and 40 scalars. Rungs differ in model size, cluster
 topology, batch and LR. The convenience launcher's default is
 **`astropt3-85m.yaml`**, run at DP=1 with at most 4 loader workers (TP=1 rungs
 only). Every ladder rung echoes each draw 4 times.
@@ -314,7 +314,7 @@ omitted, `partitions_per_chunk` defaults to 1 for anchor-only streams and 4
 for joins. Native Nanotron uses one catalog reader group per DP replica and
 broadcasts packed batches to the other TP ranks in that replica.
 
-Scalars need registered transforms (`data/scalar_registry.py`). Values outside `VALID_RANGES` or missing or failing `QUALITY_GATES` flags omit the scalar span. Gated scalars (e.g. DESI `Z`, gated on `ZWARN == 0` via DR1's `ZWARN_BITS` since DR1's boolean `ZWARN` is inverted) need flag columns from the same catalog. North and South have separate reddening and photometry scalars; galaxies-with-hats supplies a display RGB image and Galaxy Zoo vote fractions.
+Scalars need registered transforms (`data/scalar_registry.py`). Values outside `VALID_RANGES` or missing or failing `QUALITY_GATES` flags omit the scalar span. Gated scalars (e.g. DESI `Z`, gated on `ZWARN == 0` via DR1's `ZWARN_BITS` since DR1's boolean `ZWARN` is inverted) need flag columns from the same catalog. North and South have separate photometry scalars; galaxies-with-hats supplies a display RGB image and Galaxy Zoo vote fractions.
 
 **Ownership is by sky, not a global object crossmatch.** The first anchor owns its eligible footprint. Each subsequent anchor gets its eligible footprint minus earlier claims and a one-cell order-14 guard around them. The guard prevents a partner within 1″ of two centers on opposite sides from entering through both paths. This protects both attached partners and outer-only rows without an index or cross-worker state. The cost is genuine South objects lost in shared sky: in the [pinned audit](dual-anchor-audit.md) 31 of 46 eligible South objects in the overlap cone have no North counterpart within 1″. Do not interpret this as a complete unique-object union. Records carry `source_ids`, source-qualified `object_id`, `anchor_path` (sky owner), and `anchor` (null for outer-only records).
 

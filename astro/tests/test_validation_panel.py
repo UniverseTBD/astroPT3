@@ -43,7 +43,7 @@ def test_validation_panel_replays_and_keeps_every_target(monkeypatch, tmp_path, 
     def values(by_rank, name):
         return torch.cat([batch[f"{name}_values"] for shard in by_rank for batch in shard])
 
-    for name in ("legacy_north_g", "spectra", "ebv"):
+    for name in ("legacy_north_g", "spectra", "photometry"):
         torch.testing.assert_close(values(shards, name), values(other_shards, name), rtol=0, atol=0)
         assert values(shards, name).shape[0] > 0
     for row_idx, shard in enumerate(other_shards[:3]):

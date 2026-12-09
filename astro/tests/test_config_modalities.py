@@ -74,15 +74,16 @@ def test_yaml_uses_current_modalities(path):
         {key: value for key, value in m.items() if key != "pre_flow_noise_max"}
         for m in model["modalities"]
     ]
-    assert len(definitions) == 57
-    assert {"gz10_label", "gz10_images"}.isdisjoint(m["name"] for m in definitions)
+    assert len(definitions) == 55
+    assert {"gz10_label", "gz10_images", "ebv", "legacy_south_ebv"}.isdisjoint(
+        m["name"] for m in definitions
+    )
     assert definitions[: len(expected_definitions)] == expected_definitions
     south = definitions[len(expected) :]
     assert ModalityRegistry(south[: len(LEGACY_SOUTH_MODALITIES)]).to_list() == (
         ModalityRegistry(LEGACY_SOUTH_MODALITIES).to_list()
     )
     assert [(m["name"], m["source"], m["record_keys"]) for m in south[len(LEGACY_SOUTH_MODALITIES) :]] == [
-        ("legacy_south_ebv", "legacy_south", ["legacy_south_ebv"]),
         ("legacy_south_photometry", "legacy_south", [f"legacy_south_flux_{band}" for band in "griz"]),
     ]
     assert model["vocab_size"] == control["model"]["model_config"]["vocab_size"] == 256
@@ -104,10 +105,15 @@ def test_yaml_uses_current_modalities(path):
     val_spec = yaml.safe_load((ASTRO_DIR / "src/astropt3/data/validation_catalogs.yaml").read_text())
     val_desi = next(catalog for catalog in val_spec["catalogs"] if catalog["name"] == "desi")
     assert val_desi == desi
+    assert {"ebv", "legacy_south_ebv"}.isdisjoint(
+        key for anchor in val_spec["anchors"] for key in anchor["scalar_columns"]
+    )
     val_north = next(anchor for anchor in val_spec["anchors"] if anchor["name"] == "legacy")
     for stage in raw["data_stages"]:
         stream = stage["data"]["dataset"]["catalog_stream"]
         north, south = stream["anchors"]
+        assert "ebv" not in north["scalar_columns"]
+        assert "legacy_south_ebv" not in south["scalar_columns"]
         assert north["repo"] == (
             "hugging-science/MMU_LegacySurvey_North_DR11@64525cfa0ae4716417125c137080d97e3386c241"
         )

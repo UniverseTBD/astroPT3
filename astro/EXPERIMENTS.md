@@ -90,6 +90,12 @@ a release once one carries the multi-catalog API.
    shared, so pin a device and check `nvidia-smi` before claiming one.
    Multi-day production runs still belong on the training cluster by
    preference, not by prohibition.
+8. **Learning-rate schedule: WSD 80/20 linear-to-zero (locked in, §17)**.
+   2,000-step linear warmup, constant plateau to 80% of `train_steps`, linear
+   decay to `0.0` over the final 20% (with explicit `lr_decay_steps`), paired
+   with full-horizon Control JetFormer noise annealing. Both full-horizon
+   alternatives — cosine + 2k tail (#127) and linear D2Z (#132) — lost across
+   all image modalities; future LR/schedule tuning stays inside WSD.
 
 ## Verified pilot-data schemas (checked 2026-07-07 via HF datasets-server + MMU builders)
 
@@ -959,6 +965,71 @@ NVL per run). The ablation tested two combined changes inspired by Olmicro:
   the redundant `1.4B` rung: `15M` (8L×256), `85M` (12L×512), `190M`
   (12L×768), `450M` (16L×1024), `1B` (16L×1536), `2.7B` (24L×2048), `7B`
   (28L×3072), and `12B` (28L×4096).
+
+## 17. Locking in WSD 80/20: LR-schedule ablations (cosine+tail #127 and linear D2Z #132) (2026-12-07/09)
+
+**Setup.** Matched 15M (`8 × 256`, 4D-flow) 19,000-step runs (`GBS = 524,288`,
+`9.96B` slots, `seed = 42`, `echo_factor = 4`) with full-horizon Control
+JetFormer noise annealing (`step / train_steps`), scored on the exact same
+pinned 256-object `validation-panel.json`. Compared WSD 80/20 linear-to-zero
+against full-horizon cosine + 2k linear tail (PR #127) and full-horizon linear
+decay-to-zero ("Straight to Zero", Bergsma et al. ICLR 2025, PR #132) at `2×`
+peak LR (`6e-4` per Hägele et al. 2024 / Schaipp et al. 2025):
+
+| Slurm | PR | schedule | peak LR | mods | W&B | outcome |
+|---:|---|---|---:|---|---|---|
+| `1890+1898` | #127 (closed) | Cosine → `0.1×` + 2k tail → 0 | `3e-4` | 57 | `rtskvu54` | Lost to WSD on images & spectra |
+| `1906` | #130 (merged) | WSD 80/20 linear → 0 (`15.2k/3.8k`) | `3e-4` | 57 | `atvm89tp` | **Winner — locked in** |
+| `1930`/`1931` | #132 (open, failed) | Linear D2Z (`2k/17k`) | `6e-4` | 55 (post-#129) | `vzeyp4kl` | **Failed ablation (do not merge)** |
+
+**Step-19,000 validation metrics (full-precision W&B summaries; lower is better):**
+
+| metric | Cosine+tail `3e-4` (`rtskvu54`) | WSD 80/20 `3e-4` (`atvm89tp`) | D2Z `6e-4` (`vzeyp4kl`) | D2Z − WSD |
+|---|---:|---:|---:|---:|
+| `val/image_family_loss` (`n=149,328`) | −0.3938 | **−0.4261** | −0.4039 | **+0.0222 (worse)** |
+| `val/galaxies_loss` (`n=12,672`) | −80.78 | **−92.34** | −87.89 | **+4.45 (worse)** |
+| `val/legacy_north_g_loss` (`n=14,832`) | −117.62 | **−120.14** | −116.40 | **+3.74 (worse)** |
+| `val/legacy_north_r_loss` (`n=14,832`) | −86.01 | **−89.65** | −85.49 | **+4.16 (worse)** |
+| `val/spectrum_family_loss` (`n=5,304`) | −0.6376 | **−0.6450** | −0.6448 | +0.0003 (tied) |
+| `val/scalar_family_loss` non-`ebv` (`n=740`) | −2.765 | −2.585 | **−2.991** | −0.406 (noisy) |
+| `val/scalar_family_loss` excl. `hsc_psf_shape` (`n=708`) | −2.711 | −2.701 | **−2.832** | −0.131 |
+| `grad_norm` med / p95 / steps `> 20` | 3.73 / 7.7 / 26 | **3.76 / 8.0 / 32** | 5.45 / 20.4 / **993** | **31× more spikes** |
+
+- **Failed D2Z ablation (`vzeyp4kl`, PR #132):**
+  - *Uniform image regression*: D2Z lost to WSD on **13/13 image modalities**
+    (96% of validation tokens: `galaxies`, all 3 `legacy_north_*`, all 4
+    `legacy_south_*`, all 5 `hsc_*`) and tied on spectra.
+  - *Scalar delta is mostly single-modality noise*: `val/hsc_psf_shape_loss`
+    (`n=32`) contributed −0.280 of the −0.406 non-`ebv` scalar gap (−6.50 vs
+    −0.02 at step 19k) while oscillating wildly over steps 18k–19k (+1.25 →
+    −6.50 on D2Z; −5.09 → +5.55 on WSD). WSD won 12 of the 22 non-empty scalar
+    modalities at step 19k.
+  - *Chronic mid-training gradient instability at `6e-4`*: over steps 6k–15k,
+    D2Z had median `grad_norm = 7.44`, `p95 = 25.2`, and `863` steps `> 20`
+    (`32` step-to-step `val/image_family_loss` regressions `> +0.05` across the
+    run) vs WSD's `med = 3.79`, `p95 = 8.06`, `5` steps `> 20` (`11`
+    regressions). Not a `dp=1, ga=4` effect: the `dp=1, ga=4` DR11 WSD run
+    (`1925`) had `med = 3.73` and `5` steps `> 20` over 6k–15k, and `dp=1`
+    cosine (`1898`) had `med = 3.67` and `5` steps `> 20` over 14k–19k.
+  - *Late-stage LR starvation under non-stationary JetFormer noise*: Control
+    cosine noise anneals to zero over the full horizon, so the clean low-noise
+    image distribution appears in the final 20% (`15.2k → 19k`). WSD enters
+    that window at `3.0e-4 → 0` (**2.24×** more late LR than D2Z @ `6e-4`'s
+    `1.34e-4 → 0`). `val/galaxies_loss` improvement over `15.2k → 19k` tracked
+    late LR monotonically: **−10.6** cosine (`~5.4e-5 → 0`) vs **−15.1** D2Z
+    (`1.34e-4 → 0`) vs **−18.7** WSD (`3.0e-4 → 0`).
+- **Why longer horizons do not rescue D2Z.** At `9.96B` slots on 15M (`664`
+  slots/param; `~166` unique slots/param at `echo_factor = 4`), the ablation
+  was already more overtrained than the 450M–12B rungs on a 100k × 2M
+  (`209.7B`) ladder. Because full-horizon Control noise stretches with
+  `train_steps`, the clean low-noise phase stays in the final 20% where D2Z is
+  already ~80% decayed (`0.204×` peak at 100k), while `6e-4` already hit the
+  stability ceiling on 15M.
+- **Decision (locked in).** Lock in **WSD 80/20 linear-to-zero** across the
+  AstroPT3 scaling ladder. PR #132 remains open only as a record of the failed
+  D2Z ablation (do not merge). Any further schedule tuning (e.g., peak LR sweep
+  or cooldown fraction) stays within WSD, which also preserves intermediate-
+  checkpoint cooldown branching on 100k runs.
 
 ## Open items / not pursued
 
