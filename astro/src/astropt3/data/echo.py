@@ -92,6 +92,7 @@ def echo_draw(batches, config, *, echo_factor, seed):
     validate_echo_factor(echo_factor)
     registry = config.modality_registry()
     token_ids = {name: registry.get_config(name).token_ids for name in registry.names()}
+    in_worker = echo_factor > 1 and torch.utils.data.get_worker_info() is not None
     order = list(range(len(batches))) * echo_factor
     if echo_factor > 1:
         random.Random(seed).shuffle(order)
@@ -100,9 +101,15 @@ def echo_draw(batches, config, *, echo_factor, seed):
         index = uses[batch_index]
         uses[batch_index] += 1
         batch = batches[batch_index]
-        delivered = (
-            reshuffle_spans(batch, token_ids, identity=f"{batch_index}:{index}", seed=seed)
-            if index else dict(batch)
-        )
+        if index:
+            delivered = reshuffle_spans(batch, token_ids, identity=f"{batch_index}:{index}", seed=seed)
+        else:
+            if in_worker:
+                # Move storages to shared memory before Queue._feed swaps data_ptr_ and
+                # frees heap buffers while a prefetched replay reads batch masks/ids.
+                for value in batch.values():
+                    if isinstance(value, torch.Tensor) and value.device.type == "cpu":
+                        value.share_memory_()
+            delivered = dict(batch)
         delivered[ECHO_METADATA] = (index, echo_factor)
         yield delivered
