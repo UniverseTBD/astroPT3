@@ -41,9 +41,22 @@ def test_alpha2_geometry_invariants(name, hidden, layers, heads, kv_heads, inter
     assert layers % 4 == 0
     assert heads % raw["parallelism"]["tp"] == 0
     assert kv_heads % raw["parallelism"]["tp"] == 0
+    assert raw["parallelism"]["tp"] <= 4
+
+    tok = raw["tokens"]
+    gbs = (
+        raw["parallelism"]["dp"]
+        * tok["micro_batch_size"]
+        * tok["batch_accumulation_per_replica"]
+        * tok["sequence_length"]
+    )
+    assert gbs == 2_097_152
+    assert tok["train_steps"] == 100_000
 
     sched = raw["optimizer"]["learning_rate_scheduler"]
-    assert sched["lr_decay_starting_step"] is not None
+    assert sched["lr_warmup_steps"] == 2_000
+    assert sched["lr_decay_starting_step"] == 80_000
+    assert sched["lr_decay_steps"] == 20_000
     assert sched["lr_decay_style"] == "linear"
     assert sched["min_decay_lr"] == 0.0
 
@@ -103,7 +116,7 @@ def test_nanotron_wsd_curve_and_resume(monkeypatch):
         def get_base_optimizer(self):
             return self._opt
 
-    for train_steps, warmup, start, decay in [(10000, 2000, 8000, 2000), (19000, 2000, 15200, 3800)]:
+    for train_steps, warmup, start, decay in [(100_000, 2000, 80_000, 20_000), (19000, 2000, 15200, 3800)]:
         args = nanotron_config.LRSchedulerArgs(
             learning_rate=3e-4,
             lr_warmup_steps=warmup,

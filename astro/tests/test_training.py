@@ -169,7 +169,7 @@ def test_wandb_config_keeps_training_settings_without_local_provenance(tmp_path,
         key: value for key, value in config["model"].items() if key != "init_method"
     }
     assert payload["training"]["optimizer"] == config["optimizer"]
-    assert payload["training"]["tokens"]["train_steps"] == 10_000
+    assert payload["training"]["tokens"]["train_steps"] == 100_000
     assert payload["training"]["seed"] == config["general"]["seed"]
     assert payload["training"]["checkpoints"]["checkpoint_interval"] == 1000
     assert payload["stream"]["min_catalogs"] == 3
