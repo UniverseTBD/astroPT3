@@ -49,7 +49,8 @@ and echoing constraints.
 
 ## From measurements to predictions
 
-Legacy Survey North images are 3×152×152 flux cubes; DR10 South images are
+Legacy Survey DR11 North images are 3×160×160 flux cubes (decoded from nJy to
+nanomaggies); DR10 South images are
 4×160×160. The sequencer crops calibrated images to 96×96 and emits
 one span per source and filter, with 144 patch tokens of 64 values paired with
 8-D physical 4D coordinate boxes (`photon_2d`, markers `220–222`). Display

@@ -181,16 +181,76 @@ def test_seeds_differ_across_rank_worker_and_retry():
 
 
 def test_decoder_recovers_image():
-    image = decode_legacy_image(legacy_row(3)["image"])
+    raw = legacy_row(3)["image"]
+    image = decode_legacy_image(raw)
     assert set(image) == {"flux", "band"}
-    assert image["flux"].shape == (3, 152, 152)
+    assert image["flux"].shape == (3, 160, 160)
     assert image["flux"].dtype == np.float32
     assert image["band"] == ["des-g", "des-r", "des-z"]
+    np.testing.assert_allclose(
+        image["flux"], make_record(3, image_only_fraction=1.0)["image"]["flux"], rtol=1e-6, atol=1e-7
+    )
 
 
-def test_decoder_rejects_bad_shape():
-    with pytest.raises(ValueError, match="flux has shape"):
-        decode_legacy_image({"band": ["des-g"], "flux": [[0.0]]})
+def test_decoder_scales_njy_and_zeros_nonfinite_without_mutating():
+    flux = np.full((3, 160, 160), 3630.7805, dtype=np.float32)
+    flux[0, 0, 0] = 0.0
+    flux[1, 0, 0] = -3630.7805
+    flux[2, 0, 0] = np.nan
+    flux[2, 0, 1] = np.inf
+    raw = {"band": ["bass-g", "bass-r", "mzls-z"], "flux": flux}
+    decoded = decode_legacy_image(raw)
+    assert np.isnan(flux[2, 0, 0]) and np.isinf(flux[2, 0, 1])
+    assert decoded["flux"][0, 1, 1] == pytest.approx(1.0, rel=1e-6)
+    assert decoded["flux"][0, 0, 0] == 0.0
+    assert decoded["flux"][1, 0, 0] == pytest.approx(-1.0, rel=1e-6)
+    assert decoded["flux"][2, 0, 0] == 0.0 and decoded["flux"][2, 0, 1] == 0.0
+
+
+@pytest.mark.parametrize(("payload", "match"), [
+    ({"band": ["bass-g"], "flux": [[0.0]]}, "flux has shape"),
+    ({"band": ["bass-g", "bass-r", "mzls-z"], "flux": np.zeros((3, 152, 152), np.float32)}, "flux has shape"),
+    ({"band": ["bass-g", "bass-r", "mzls-z"], "flux": None}, "missing flux"),
+    ({"band": ["des-g", "des-r", "des-z"], "flux": np.zeros((3, 160, 160), np.float32)}, "band"),
+    ({"band": ["bass-r", "bass-g", "mzls-z"], "flux": np.zeros((3, 160, 160), np.float32)}, "band"),
+])
+def test_decoder_rejects_drift(payload, match):
+    with pytest.raises(ValueError, match=match):
+        decode_legacy_image(payload)
+
+
+@pytest.mark.network
+def test_pinned_north_dr11_parquet_row():
+    import io
+    from urllib.request import urlopen
+
+    import pyarrow.parquet as pq
+
+    url = (
+        "https://huggingface.co/datasets/hugging-science/MMU_LegacySurvey_North_DR11/resolve/"
+        "64525cfa0ae4716417125c137080d97e3386c241/legacysurvey_dr11_north/dataset/"
+        "Norder=10/Dir=3820000/Npix=3826043.parquet"
+    )
+    with urlopen(url, timeout=30) as response:
+        data = response.read(371_811)
+    assert len(data) == 371_810
+    cols = [
+        "object_id", "flux_g", "flux_r", "flux_z",
+        "fiberflux_g", "fiberflux_r", "fiberflux_z",
+        "psfdepth_g", "psfdepth_r", "psfdepth_z",
+        "image.band", "image.flux",
+    ]
+    table = pq.ParquetFile(io.BytesIO(data)).read(columns=cols)
+    assert len(table) == 1 and table["object_id"][0].as_py() == "11011:546067:1788"
+    assert table["flux_z"][0].as_py() == pytest.approx(5.8070235)
+    raw = table["image"][0]
+    raw_flux = np.asarray(raw.as_py()["flux"], dtype=np.float32)
+    decoded = decode_legacy_image(raw)
+    assert decoded["band"] == ["des-g", "des-r", "des-z"]
+    assert decoded["flux"].shape == (3, 160, 160)
+    assert np.isfinite(decoded["flux"]).all()
+    assert int((decoded["flux"] == 0).sum()) == int((raw_flux == 0).sum()) == 27_545
+    assert decoded["flux"][0, 80, 80] == pytest.approx(raw_flux[0, 80, 80] / 3630.7805, rel=1e-6)
 
 
 @pytest.mark.parametrize("dataframe", [False, True])
@@ -220,7 +280,7 @@ class _AmbiguousBoolMapping:
 
 def test_decoder_never_bool_checks_nested_image_scalar():
     image = decode_legacy_image(_AmbiguousBoolMapping(legacy_row(3)["image"]))
-    assert image["flux"].shape == (3, 152, 152)
+    assert image["flux"].shape == (3, 160, 160)
 
 
 @pytest.mark.parametrize("error", [

@@ -150,7 +150,11 @@ def _row(spec, index=1):
     source = make_record(index, image_only_fraction=0.0)
     # Keep these tiny payloads local: importing runner tests imports the runner.
     payloads = {
-        "legacy_image": {k: source["image"][k] for k in ("band", "flux", "psf_fwhm")},
+        "legacy_image": {
+            "band": list(loader.LEGACY_NORTH_BANDS),
+            "flux": source["image"]["flux"] / loader.NJY_TO_NMGY,
+            "psf_fwhm": source["image"]["psf_fwhm"],
+        },
         "desi_spectrum": {k: source["spectrum"][k] for k in ("flux", "lambda", "mask")},
         "sdss_spectrum": {
             "flux": np.linspace(1, 2, 512, dtype=np.float32),
@@ -468,8 +472,10 @@ def test_optional_catalogs_and_right_only_identity(recipe, catalog_index, missin
     assert record["object_id"] == f"{catalog['name']}:{expected_id}"
     assert record['source_ids'] == {catalog['name']: expected_id}
     assert record['anchor'] == (None if catalog_index else catalog['name'])
-    np.testing.assert_array_equal(record[catalog["record_key"]]["flux"],
-                                  np.asarray(row[f"{payload}{suffix}"]["flux"], dtype=np.float32))
+    expected_flux = np.asarray(row[f"{payload}{suffix}"]["flux"], dtype=np.float32)
+    if catalog["decoder"] == "legacy_image":
+        expected_flux = expected_flux * loader.NJY_TO_NMGY
+    np.testing.assert_array_equal(record[catalog["record_key"]]["flux"], expected_flux)
     assert set(ObjectSequencer(config).build(record).values) == {
         m["name"] for m in config.modalities if m["record_keys"] == [catalog["record_key"]]
     }
@@ -929,3 +935,83 @@ def test_filtered_crossmatch_stream_pushes_healpix_rowgroup_filters(tmp_path, mo
     coarse_calls = [f for name, order, f in seen_filters if name == "coarse_right"]
     assert len(coarse_calls) >= 4
     assert all(f is not None and all(term[0] == "_healpix_29" for conj in f for term in conj) for f in coarse_calls)
+
+
+def test_filtered_crossmatch_stream_groups_siblings_and_deduplicates_coarse_reads(tmp_path, monkeypatch):
+    """Grouping fine sibling pixels under a shared parent deduplicates coarse partner reads."""
+    import lsdb
+    import nested_pandas as npd
+    import pyarrow as pa
+    from lsdb.loaders.hats import read_hats as lsdb_rh
+    from lsdb.streams.catalog_streams import CrossMatchStream
+
+    rng = np.random.default_rng(17)
+    n = 240
+    ra, dec = rng.uniform(10.0, 22.0, n), rng.uniform(10.0, 22.0, n)
+    left_tbl = pa.table({"object_id": [f"L{i}" for i in range(n)], "ra": ra, "dec": dec})
+    right_tbl = pa.table({
+        "object_id": [f"R{i}" for i in range(n)],
+        "ra": np.concatenate([ra[:180] + 1e-5, rng.uniform(10.0, 22.0, 60)]),
+        "dec": np.concatenate([dec[:180] + 1e-5, rng.uniform(10.0, 22.0, 60)]),
+        "z": np.linspace(0.1, 0.9, n).astype(np.float32),
+    })
+    lsdb.from_dataframe(
+        npd.from_pyarrow(left_tbl), catalog_name="fine_left", margin_threshold=300.0, highest_order=5, partition_rows=15
+    ).write_catalog(tmp_path / "fine_left", as_collection=True)
+    lsdb.from_dataframe(
+        npd.from_pyarrow(right_tbl), catalog_name="coarse_right", margin_threshold=300.0, highest_order=2, partition_rows=400
+    ).write_catalog(tmp_path / "coarse_right", as_collection=True)
+
+    l_ref, r_ref = lsdb.open_catalog(tmp_path / "fine_left"), lsdb.open_catalog(tmp_path / "coarse_right")
+    ref_stream = CrossMatchStream(
+        l_ref, {"other": r_ref, "how": "outer", "suffixes": ("", "_right"), "radius_arcsec": 1.0},
+        partitions_per_chunk=1, seed=0,
+    )
+
+    coarse_reads: list[tuple[str, object, object]] = []
+    orig_read_pixel = lsdb_rh.read_pixel
+
+    def spy_read_pixel(pixel, *args, **kwargs):
+        name = Path(str(kwargs["catalog_base_dir"])).name
+        if name == "coarse_right":
+            coarse_reads.append((name, pixel, kwargs.get("filters")))
+        return orig_read_pixel(pixel, *args, **kwargs)
+
+    monkeypatch.setattr(lsdb_rh, "read_pixel", spy_read_pixel)
+    monkeypatch.setattr(streaming, "CrossMatchStream", streaming._LSDB_CROSSMATCH_STREAM)
+    l_grp, r_grp = lsdb.open_catalog(tmp_path / "fine_left"), lsdb.open_catalog(tmp_path / "coarse_right")
+    config = AstroPT3Config(modalities=[m for m in AstroPT3Config().modalities if m["name"] == "ebv"])
+    cs = streaming.CatalogStream(
+        {
+            "anchors": [{
+                "name": "fine_left", "draw_weight": 1, "group_order": 3,
+                "repo": "offline/fine_left", "decoder": "scalars", "scalar_columns": {"ebv": "ebv"},
+            }],
+            "catalogs": [{
+                "name": "right", "repo": "offline/coarse_right",
+                "decoder": "scalars", "scalar_columns": {"z_col": "z"},
+            }],
+            "min_catalogs": 1,
+            "partitions_per_chunk": 2,
+        },
+        config,
+    )
+    (grp_stream,) = cs._streams({"fine_left": l_grp, "right": r_grp}, client=None, seed=0)
+    assert isinstance(grp_stream, streaming._FilteredCrossMatchStream)
+    assert grp_stream.npartitions < len(ref_stream._pixels)
+    top_groups = sorted(enumerate(grp_stream._groups), key=lambda item: len(item[1][1]), reverse=True)[:2]
+    assert len(top_groups) == 2 and all(len(leaves) >= 3 for _, (_, leaves) in top_groups)
+
+    group_indices = np.array([idx for idx, _ in top_groups])
+    leaves = [leaf for _, (_, group_leaves) in top_groups for leaf in group_leaves]
+    leaf_indices = np.array([ref_stream._pixels.index(leaf) for leaf in leaves])
+    ref_df = ref_stream.submit_next_partitions(leaf_indices).result()
+    coarse_reads.clear()
+    grp_df = grp_stream.submit_next_partitions(group_indices).result()
+
+    assert ref_df.sort_index().to_pyarrow().equals(grp_df.sort_index().to_pyarrow())
+    # Each (coarse_right pixel, group filter) pair is read once across sibling leaves without cross-group collision.
+    assert all(f is not None for _, _, f in coarse_reads)
+    read_keys = [(pixel, tuple(tuple(conj) for conj in f)) for _, pixel, f in coarse_reads]
+    assert len(read_keys) == len(set(read_keys)) < len(leaves)
+    assert len({key[1] for key in read_keys}) == len(top_groups)

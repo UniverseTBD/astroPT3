@@ -26,6 +26,7 @@ from lsdb.streams.catalog_streams import (
     InfiniteStream,
     _assemble_star_pixel,
     _data_coverage,
+    _FakeFuture,
     _partition_delayeds,
     _restrict_to_footprint,
 )
@@ -241,16 +242,23 @@ def _split_sky(split):
     return validation if split == "validation" else validation.to_order(10).extended().complement()
 
 
-def _shard_sky(anchor, footprint, index, count):
-    # Whole HATS partitions (similar row counts) per consumer, so no two consumers fetch
-    # the same anchor file; more consumers than partitions share them round-robin.
+def _group_pixel(pixel: HealpixPixel, group_order: int | None) -> HealpixPixel:
+    if group_order is None or pixel.order <= group_order:
+        return pixel
+    return HealpixPixel(group_order, pixel.pixel >> (2 * (pixel.order - group_order)))
+
+
+def _shard_sky(anchor, footprint, index, count, group_order=None):
+    # Whole HATS partitions (or parent cells under group_order) per consumer, so no two
+    # consumers fetch the same anchor file; more consumers than groups share round-robin.
     # shortcut: no seam collar, so an outer partner row within radius_arcsec of a shard
     # seam can appear in two shards; add a guard like the anchors' if that matters.
     pixels = anchor.moc_search(footprint).get_healpix_pixels()
-    step = min(count, len(pixels))
+    groups = list(dict.fromkeys(_group_pixel(pixel, group_order) for pixel in pixels))
+    step = min(count, len(groups))
     if not step:
         return footprint
-    mine = pixels[index % step::step]
+    mine = groups[index % step::step]
     orders = np.array([p.order for p in mine], dtype=np.uint8)
     cells = MOC.from_healpix_cells(np.array([p.pixel for p in mine], dtype=np.uint64), orders, int(orders.max(initial=0)))
     return footprint.intersection(cells)
@@ -410,31 +418,67 @@ def _push_coarse_pixel_filters(
 
 
 class _FilteredCrossMatchStream(CrossMatchStream):
-    """CrossMatchStream that pushes fine aligned-pixel bounds into coarser Parquet reads."""
+    """CrossMatchStream that pushes pixel/group bounds into coarser Parquet reads.
 
-    def __init__(self, *args, radius_arcsec: float = 1.0, **kwargs):
+    When ``group_order`` is set, aligned pixels finer than ``group_order`` are
+    grouped under their shared parent cell so one coarse partner read serves
+    every sibling pixel in the group via Dask task deduplication.
+    """
+
+    def __init__(self, *args, radius_arcsec: float = 1.0, group_order: int | None = None, **kwargs):
         self._pushdown_radius_arcsec = radius_arcsec
         super().__init__(*args, **kwargs)
+        grouped: dict[HealpixPixel, list[HealpixPixel]] = {}
+        for pixel in self._pixels:
+            grouped.setdefault(_group_pixel(pixel, group_order), []).append(pixel)
+        self._groups = list(grouped.items())
+        self.partitions_per_chunk = min(self.partitions_per_chunk, len(self._groups))
 
-    def _delayed_partition(self, pixel: HealpixPixel) -> Delayed:
+    @property
+    def npartitions(self) -> int:
+        return len(self._groups) if hasattr(self, "_groups") else super().npartitions
+
+    def _delayed_partition(
+        self, pixel: HealpixPixel, *, filter_pixel: HealpixPixel | None = None
+    ) -> Delayed:
+        target = pixel if filter_pixel is None else filter_pixel
         right_parts = [
-            [_push_coarse_pixel_filters(p, pixel, self._pushdown_radius_arcsec) for p in _partition_delayeds(result, pixel)]
+            [_push_coarse_pixel_filters(p, target, self._pushdown_radius_arcsec) for p in _partition_delayeds(result, pixel)]
             for result in self._results
         ]
         anchor_parts = [
-            _push_coarse_pixel_filters(p, pixel, self._pushdown_radius_arcsec)
+            _push_coarse_pixel_filters(p, target, self._pushdown_radius_arcsec)
             for p in _partition_delayeds(self._anchor, pixel)
         ]
         return delayed(_assemble_star_pixel)(pixel, anchor_parts, right_parts, self._assembly)
 
+    def submit_next_partitions(self, partitions: np.ndarray):
+        selected = [
+            self._delayed_partition(leaf, filter_pixel=group_pixel)
+            for index in partitions
+            for group_pixel, leaves in (self._groups[index],)
+            for leaf in leaves
+        ]
+        if len(selected) == 1:
+            return _FakeFuture(selected[0].compute()) if self.client is None else self.client.compute(selected[0])
+        combined = delayed(pd.concat)(selected)
+        return _FakeFuture(combined.compute()) if self.client is None else self.client.compute(combined)
+
 
 def _draw_paths(weights, offset):
+    total = sum(weights)
+    credits = [0] * len(weights)
+    cycle = []
+    for _ in range(total):
+        for i, weight in enumerate(weights):
+            credits[i] += weight
+        best = max(range(len(weights)), key=credits.__getitem__)
+        credits[best] -= total
+        cycle.append(best)
+    start = cycle.index(offset % len(weights))
+    cycle = cycle[start:] + cycle[:start]
     while True:
-        for turn in range(max(weights)):
-            for index in range(len(weights)):
-                path = (index + offset) % len(weights)
-                if turn < weights[path]:
-                    yield path
+        yield from cycle
 
 
 class CatalogStream:
@@ -454,10 +498,15 @@ class CatalogStream:
         self.weights = [c.get("draw_weight") for c in anchors]
         if any(type(w) is not int or w < 1 for w in self.weights):
             raise ValueError("draw_weight must be a positive integer for every anchor")
-        anchors = [{k: v for k, v in c.items() if k != "draw_weight"} for c in anchors]
+        self.group_orders = [c.get("group_order") for c in anchors]
+        if any(g is not None and (type(g) is not int or not 0 <= g <= 14) for g in self.group_orders):
+            raise ValueError("group_order must be an integer in 0..14 when set")
+        anchors = [{k: v for k, v in c.items() if k not in ("draw_weight", "group_order")} for c in anchors]
         partners = spec.get("catalogs")
         if not isinstance(partners, list):
             raise ValueError("catalog_stream.catalogs must be a list of partner catalogs")
+        if not partners and any(g is not None for g in self.group_orders):
+            raise ValueError("group_order requires at least one partner catalog")
         self.catalogs = [*anchors, *partners]
         self.hf_listing: bytes | None = None
         self.hats_metadata: bytes | None = None
@@ -498,6 +547,7 @@ class CatalogStream:
         minimum = self.spec['min_catalogs']
         for i, star in enumerate(self.stars):
             root, *rights = star.catalogs
+            group_order = self.group_orders[i]
             anchor = opened[root['name']]
             joins = [{'other': opened[c['name']], 'how': c.get('how', self.spec['how']),
                       'suffixes': ('', f"_{c['name']}"), 'radius_arcsec': self.spec['radius_arcsec']}
@@ -522,7 +572,7 @@ class CatalogStream:
                 if 'split' in self.spec:
                     footprint = footprint.intersection(_split_sky(self.spec['split']))
                 if shard[1] > 1:
-                    footprint = _shard_sky(anchor, footprint, *shard)
+                    footprint = _shard_sky(anchor, footprint, *shard, group_order=group_order)
                 if footprint.empty():
                     raise ValueError(f"The selected {root['name']} footprint contains no partitions")
             kwargs: dict[str, Any] = {'client': client, 'partitions_per_chunk': self.spec['partitions_per_chunk'],
@@ -532,7 +582,8 @@ class CatalogStream:
                     kwargs['footprint'] = footprint
                 if CrossMatchStream is _LSDB_CROSSMATCH_STREAM:
                     stream = _FilteredCrossMatchStream(
-                        anchor, *joins, min_catalogs=minimum, radius_arcsec=self.spec['radius_arcsec'], **kwargs
+                        anchor, *joins, min_catalogs=minimum, radius_arcsec=self.spec['radius_arcsec'],
+                        group_order=group_order, **kwargs,
                     )
                 else:
                     stream = CrossMatchStream(anchor, *joins, min_catalogs=minimum, **kwargs)

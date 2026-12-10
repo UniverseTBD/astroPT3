@@ -24,7 +24,7 @@ def _hsc_anchor_spec(spec):
     hsc = next((c for c in spec["catalogs"] if c["name"] == "hsc"), None)
     if hsc is None:
         return None
-    anchors = [{k: v for k, v in a.items() if k != "draw_weight"} for a in spec["anchors"]]
+    anchors = [{k: v for k, v in a.items() if k not in ("draw_weight", "group_order")} for a in spec["anchors"]]
     partners = [c for c in spec["catalogs"] if c["name"] != "hsc"]
     return {**spec, "anchors": [{**hsc, "draw_weight": 1}], "catalogs": [*anchors, *partners]}
 
@@ -41,14 +41,16 @@ def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
     registry = config.modality_registry()
     has_hsc = any(registry.get_config(name).source == "hsc" for name in registry.names())
     hsc_objects = min(_ROWS_PER_DRAW, objects // 8) if has_hsc else 0
+    # Cap rows/draw on small panels (e.g. 256 -> 32) so they still span ~7 sky tiles, while 1024 keeps 128.
+    main_rows = min(_ROWS_PER_DRAW, max(32, (objects - hsc_objects) // 7))
     if hsc_objects and (hsc_spec := _hsc_anchor_spec(spec)) is not None:
         streams = [
-            (CatalogStream(spec, config), objects - hsc_objects, _ROWS_PER_DRAW, None),
+            (CatalogStream(spec, config), objects - hsc_objects, main_rows, None),
             # Outer joins emit unmatched partner rows inside HSC pixels; keep only rows with HSC imagery.
             (CatalogStream(hsc_spec, config), objects, _ROWS_PER_DRAW * 4, hsc_spec["anchors"][0]["record_key"]),
         ]
     else:
-        streams = [(CatalogStream(spec, config), objects, _ROWS_PER_DRAW, None)]
+        streams = [(CatalogStream(spec, config), objects, main_rows, None)]
     sequencer = ObjectSequencer(config)
     panel = {}
     for attempt in range(_RETRIES + 1):

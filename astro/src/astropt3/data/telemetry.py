@@ -43,7 +43,7 @@ TELEMETRY_DIR_ENV = "ASTROPT3_TELEMETRY_DIR"
 ANCHOR_METADATA = "_astropt3_anchors"
 
 _CATALOG_SOURCES = {
-    "legacy": "hf://datasets/UniverseTBD/mmu_ssl_legacysurvey_north",
+    "legacy": "hf://datasets/hugging-science/MMU_LegacySurvey_North_DR11",
     "desi": "hf://datasets/hugging-science/mmu_desi_DR1",
     "legacy_south": "hf://datasets/hugging-science/mmu_legacysurvey_dr10_south_21",
 }

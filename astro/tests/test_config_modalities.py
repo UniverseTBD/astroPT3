@@ -108,13 +108,19 @@ def test_yaml_uses_current_modalities(path):
     assert {"ebv", "legacy_south_ebv"}.isdisjoint(
         key for anchor in val_spec["anchors"] for key in anchor["scalar_columns"]
     )
+    val_north = next(anchor for anchor in val_spec["anchors"] if anchor["name"] == "legacy")
     for stage in raw["data_stages"]:
         stream = stage["data"]["dataset"]["catalog_stream"]
         north, south = stream["anchors"]
         assert "ebv" not in north["scalar_columns"]
         assert "legacy_south_ebv" not in south["scalar_columns"]
-        assert [north] == original["anchors"] and north["draw_weight"] == 1
-        assert south["draw_weight"] == 4 and south["record_key"] == "legacy_south_image"
+        assert north["repo"] == (
+            "hugging-science/MMU_LegacySurvey_North_DR11@64525cfa0ae4716417125c137080d97e3386c241"
+        )
+        assert north["group_order"] == 7 and "group_order" not in south
+        assert val_north == {k: v for k, v in north.items() if k != "group_order"} | {"draw_weight": 1}
+        assert [{**north, "draw_weight": 1}] == original["anchors"] and north["draw_weight"] == 2
+        assert south["draw_weight"] == 3 and south["record_key"] == "legacy_south_image"
         assert stream == {**original, "anchors": [north, south]}
         CatalogStream(stream, config)
 

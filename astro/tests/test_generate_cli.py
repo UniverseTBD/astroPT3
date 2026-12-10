@@ -31,7 +31,7 @@ def test_templates_use_selected_catalogs_and_close_after_one_draw(monkeypatch, r
     available = spec["anchors"] + spec["catalogs"]
     selected = [next(cat for cat in available if cat["record_key"] == key).copy() for key in keys]
     spec["anchors"] = [{**selected[0], "draw_weight": 1}]
-    spec["catalogs"] = [{k: v for k, v in cat.items() if k != "draw_weight"} for cat in selected[1:]]
+    spec["catalogs"] = [{k: v for k, v in cat.items() if k not in ("draw_weight", "group_order")} for cat in selected[1:]]
     spec["min_catalogs"] = min(count, 3)
     before = copy.deepcopy(spec)
     sparse = {"object_id": "sparse", keys[0]: {}}

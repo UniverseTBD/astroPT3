@@ -47,7 +47,7 @@ def test_live_catalog_stream_decodes_and_selects(tiny_config, catalog_count):
             assert "image" in record or "spectrum" in record
             if "image" in record:
                 flux = torch.as_tensor(record["image"]["flux"])
-                assert flux.shape == (3, 152, 152)
+                assert flux.shape == (3, 160, 160)
                 assert torch.isfinite(flux).all()
                 assert record["image"]["band"] == ["des-g", "des-r", "des-z"]
             if "spectrum" in record:
