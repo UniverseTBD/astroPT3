@@ -204,7 +204,8 @@ flat because nanotron's device mover only transfers top-level tensors).
 ## Parallelism semantics
 
 - **PP = 1 everywhere** (asserted). Even the 12B fits without pipeline
-  stages (24GB bf16 weights /TP8 + ZeRO-1 optimizer shards); this keeps
+  stages (~25.6GB bf16 weights /TP4 + ZeRO-1 optimizer shards, staying
+  intra-node on 4-GPU nodes); this keeps
   modality tensors on every rank and avoids pipeline complexity.
 - **TP**: the transformer body shards as upstream. The tiny modality
   encoders/decoders/position-embedders stay **replicated** across TP ranks,
@@ -237,8 +238,10 @@ Pythia-style, adapted to a smaller corpus:
   2,000-step linear warmup, constant plateau to 80% of `train_steps`, linear
   decay to 0.0 (explicit `lr_decay_steps`).
   Peak LR by size: 3e-4 (15M–1B), 1.6e-4 (2.7B), 1.2e-4 (7B, 12B).
-- GBS 2M tokens (512×4096) at cluster scale; live LSDB partition sampling
-  is cursorless and does not define a complete corpus epoch.
+- Uniform ladder horizon: `GBS = 2,097,152` tokens (512×4096) × `100,000`
+  steps (`209.7B` padded slots, `~167B` non-pad at `~80%` packing fill; `echo_factor: 4`)
+  across `15M–12B` (`80,000`-step plateau, `20,000`-step linear decay). Live LSDB
+  partition sampling is cursorless and does not define a complete corpus epoch.
 - **Checkpointing**: `checkpoint_schedule: pythia` saves at steps
   1, 2, 4, …, 512 and then every `checkpoint_interval` (1000) — the log2-
   spaced early checkpoints are what make learning-dynamics studies possible.
