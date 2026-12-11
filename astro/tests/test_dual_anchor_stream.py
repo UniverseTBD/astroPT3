@@ -176,3 +176,48 @@ def test_shard_sky_keeps_group_order_siblings_on_same_worker():
     for parent in parents:
         owners = [i for i, s in enumerate(shards) if any(stream._group_pixel(p, group_order) == parent for p in s)]
         assert len(owners) == 1
+
+
+def test_per_catalog_radius_matches_wider_left_partner_only(monkeypatch):
+    tight = {**survey('tight', 'Z'), 'how': 'outer'}
+    tight['scalar_columns']['ZWARN'] = 'flag'
+    wide = {**survey('wide', 'provabgs_LOG_MSTAR'), 'how': 'left', 'radius_arcsec': 2.0}
+    spec = {
+        'anchors': [survey('north', 'ebv', 1), survey('south', 'south_value', 1)],
+        'catalogs': [tight, wide],
+        'min_catalogs': 2,
+        'partitions_per_chunk': 64,
+    }
+    config = AstroPT3Config(modalities=[
+        m for m in DEFAULT_MODALITIES if m['name'] in ('ebv', 'Z')
+    ] + [{
+        'name': 'provabgs_LOG_MSTAR', 'family': 'scalar', 'source': 'provabgs',
+        'record_keys': ['provabgs_LOG_MSTAR'], 'token_ids': [124, 125, 126],
+        'input_size': 1, 'patch_size': 1, 'max_positions': 1,
+    }])
+    offset_1p5 = 1.5 / 3600.0
+    tables = {}
+    for name, ras, decs in (
+        ('north', [10.0], [0.0]),
+        ('south', [10.0, 110.0], [0.0, 0.0]),
+        ('tight', [10.0, 110.0], [offset_1p5, 0.0]),
+        ('wide', [10.0, 110.0], [offset_1p5, offset_1p5]),
+    ):
+        rows = pd.DataFrame({
+            'ra': ras, 'dec': decs, 'value': 10.0 if name == 'wide' else 0.25, 'flag': 0,
+            'object_id': [str(i) for i in range(len(ras))],
+        })
+        tables['hf://datasets/offline/' + name] = from_dataframe(rows, catalog_name=name)
+    monkeypatch.setattr(stream, 'open_catalog', lambda url, **kw: tables[url])
+    monkeypatch.setattr(stream, 'LocalCluster', lambda **kw: nullcontext())
+    monkeypatch.setattr(stream, 'Client', lambda c: nullcontext())
+    catalog = stream.CatalogStream(spec, config)
+    with closing(catalog.draws(seed=7, rank=0, worker_id=0)) as draws:
+        frames = [list(rs) for _, rs in islice(draws, 2)]
+    by_path = {frame[0]['anchor_path']: {r['object_id']: r for r in frame} for frame in frames}
+    # At 1.5" separation on north:0, wide (2.0") attaches while tight (1.0") stays an unmatched singleton.
+    assert by_path['north']['north:0']['source_ids'] == {'north': '0', 'wide': '0'}
+    assert by_path['north']['tight:0']['source_ids'] == {'tight': '0'}
+    # South yields only its unguarded point south:1 (south:0 was claimed by north); both partners attach.
+    assert set(by_path['south']) == {'south:1'}
+    assert by_path['south']['south:1']['source_ids'] == {'south': '1', 'tight': '1', 'wide': '1'}

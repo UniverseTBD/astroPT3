@@ -659,6 +659,55 @@ def test_per_catalog_join_overrides_stream_join(recipe, offline):
         streaming.CatalogStream(spec, config)
 
 
+def test_per_catalog_radius_overrides_stream_radius(recipe, offline):
+    spec = deepcopy(recipe["data_stages"][0]["data"]["dataset"]["catalog_stream"])
+    provabgs = next(c for c in spec["catalogs"] if c["name"] == "provabgs")
+    provabgs["radius_arcsec"] = 2.5
+    config = AstroPT3Config(modalities=recipe["model"]["model_config"]["modalities"])
+    stream = streaming.CatalogStream(spec, config)
+    frame = nested_frame([_row(stream.spec)], tuple(stream.stars[0].nested))
+    offline.frames = lambda: [frame]
+    with closing(stream.draws(seed=0, rank=0, worker_id=0)) as draws:
+        next(draws)
+    opened = offline.streams[0]
+    radii = {right["suffixes"][1]: right["radius_arcsec"] for right in opened.rights}
+    assert radii == {"_sdss": 1.0, "_desi": 1.0, "_hsc": 1.0, "_galaxies": 1.0, "_provabgs": 2.5}
+
+    # Buffered footprints (multi-anchor or split) allow <= 4" and reject > 4".
+    buffered = deepcopy(spec)
+    buffered["split"] = "train"
+    buffered_provabgs = next(c for c in buffered["catalogs"] if c["name"] == "provabgs")
+    buffered_provabgs["radius_arcsec"] = 4.0
+    streaming.CatalogStream(buffered, config)
+    buffered_provabgs["radius_arcsec"] = 4.5
+    with pytest.raises(ValueError, match=r"buffered footprints require radius_arcsec <= 4"):
+        streaming.CatalogStream(buffered, config)
+
+    # Multi-anchor without split also enforces <= 4"; unbuffered single-anchor allows > 4".
+    dual, dual_config = _case(recipe, 2)
+    dual["catalogs"][0]["radius_arcsec"] = 6.0
+    streaming.CatalogStream(dual, dual_config)
+    dual["anchors"].append({
+        "name": "legacy_dup", "draw_weight": 1, "repo": "offline/legacy_dup",
+        "decoder": "scalars", "scalar_columns": {"ebv": "ebv"},
+    })
+    with pytest.raises(ValueError, match=r"buffered footprints require radius_arcsec <= 4"):
+        streaming.CatalogStream(dual, dual_config)
+    dual["catalogs"][0]["radius_arcsec"] = 4.0
+    streaming.CatalogStream(dual, dual_config)
+
+    # Invalid per-partner values and anchor-level radius_arcsec are rejected before opening catalogs.
+    for bad in (0, -1.0, np.nan, np.inf, True, "2", None):
+        provabgs["radius_arcsec"] = bad
+        with pytest.raises(ValueError, match="radius_arcsec"):
+            streaming.CatalogStream(spec, config)
+    provabgs.pop("radius_arcsec")
+    spec["anchors"][0]["radius_arcsec"] = 2.0
+    with pytest.raises(ValueError, match="unknown fields"):
+        streaming.CatalogStream(spec, config)
+    assert len(offline.opened) == len(stream.catalogs)
+
+
 def test_retry_reopens_with_new_seed_and_cleans_resources(recipe, offline):
     spec, config = _case(recipe, 1)
     stream = streaming.CatalogStream(spec, config)
@@ -1015,3 +1064,77 @@ def test_filtered_crossmatch_stream_groups_siblings_and_deduplicates_coarse_read
     read_keys = [(pixel, tuple(tuple(conj) for conj in f)) for _, pixel, f in coarse_reads]
     assert len(read_keys) == len(set(read_keys)) < len(leaves)
     assert len({key[1] for key in read_keys}) == len(top_groups)
+
+
+def test_filtered_crossmatch_stream_respects_per_join_radius(tmp_path, monkeypatch):
+    """Per-partner radius_arcsec governs both matching and coarse row-group pushdown."""
+    import lsdb
+    import nested_pandas as npd
+    import pyarrow as pa
+    from lsdb.loaders.hats import read_hats as lsdb_rh
+    from lsdb.streams.catalog_streams import CrossMatchStream
+
+    rng = np.random.default_rng(23)
+    n = 120
+    ra, dec = rng.uniform(10.0, 22.0, n), rng.uniform(-5.0, 5.0, n)
+    offset_1p5 = 1.5 / 3600.0
+    offset_2p0 = 2.0 / 3600.0
+    left_tbl = pa.table({"object_id": [f"L{i}" for i in range(n)], "ra": ra, "dec": dec})
+    tight_tbl = pa.table({
+        "object_id": [f"T{i}" for i in range(n)],
+        "ra": ra,
+        "dec": dec + offset_1p5,
+        "z": np.linspace(0.1, 0.9, n).astype(np.float32),
+    })
+    wide_tbl = pa.table({
+        "object_id": [f"W{i}" for i in range(n)],
+        "ra": ra,
+        "dec": dec + offset_2p0,
+        "flux": np.linspace(1.0, 5.0, n).astype(np.float32),
+    })
+    lsdb.from_dataframe(
+        npd.from_pyarrow(left_tbl), catalog_name="fine_left", margin_threshold=300.0, highest_order=5, partition_rows=20
+    ).write_catalog(tmp_path / "fine_left", as_collection=True)
+    lsdb.from_dataframe(
+        npd.from_pyarrow(tight_tbl), catalog_name="coarse_tight", margin_threshold=300.0, highest_order=2, partition_rows=300
+    ).write_catalog(tmp_path / "coarse_tight", as_collection=True)
+    lsdb.from_dataframe(
+        npd.from_pyarrow(wide_tbl), catalog_name="coarse_wide", margin_threshold=300.0, highest_order=2, partition_rows=300
+    ).write_catalog(tmp_path / "coarse_wide", as_collection=True)
+
+    l_ref = lsdb.open_catalog(tmp_path / "fine_left")
+    t_ref = lsdb.open_catalog(tmp_path / "coarse_tight")
+    w_ref = lsdb.open_catalog(tmp_path / "coarse_wide")
+    fp = l_ref.hc_structure.pixel_tree.to_moc()
+    joins_ref = [
+        {"other": t_ref, "how": "left", "suffixes": ("", "_tight"), "radius_arcsec": 1.0},
+        {"other": w_ref, "how": "left", "suffixes": ("", "_wide"), "radius_arcsec": 3.0},
+    ]
+    ref_df = next(iter(CrossMatchStream(l_ref, *joins_ref, footprint=fp, partitions_per_chunk=4, seed=0)))
+
+    seen_filters: list[tuple[str, object]] = []
+    orig_read_pixel = lsdb_rh.read_pixel
+
+    def spy_read_pixel(pixel, *args, **kwargs):
+        seen_filters.append((Path(str(kwargs["catalog_base_dir"])).name, kwargs.get("filters")))
+        return orig_read_pixel(pixel, *args, **kwargs)
+
+    monkeypatch.setattr(lsdb_rh, "read_pixel", spy_read_pixel)
+    l_opt = lsdb.open_catalog(tmp_path / "fine_left")
+    t_opt = lsdb.open_catalog(tmp_path / "coarse_tight")
+    w_opt = lsdb.open_catalog(tmp_path / "coarse_wide")
+    joins_opt = [
+        {"other": t_opt, "how": "left", "suffixes": ("", "_tight"), "radius_arcsec": 1.0},
+        {"other": w_opt, "how": "left", "suffixes": ("", "_wide"), "radius_arcsec": 3.0},
+    ]
+    opt_stream = streaming._FilteredCrossMatchStream(
+        l_opt, *joins_opt, footprint=fp, partitions_per_chunk=4, seed=0, radius_arcsec=1.0,
+    )
+    assert opt_stream._pushdown_radius_arcsec == 3.0
+    opt_df = next(iter(opt_stream))
+
+    assert ref_df.sort_index().to_pyarrow().equals(opt_df.sort_index().to_pyarrow())
+    assert opt_df["object_id_tight"].isna().all()
+    assert opt_df["object_id_wide"].notna().all()
+    wide_filters = [f for name, f in seen_filters if name == "coarse_wide"]
+    assert wide_filters and all(f is not None for f in wide_filters)
