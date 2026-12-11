@@ -34,6 +34,8 @@ from lsdb.streams.catalog_streams import (
 _LSDB_CROSSMATCH_STREAM = CrossMatchStream
 _MAX_ROWGROUP_FILTERS = 10
 _ORDER0_PIXEL_ARCSEC = 210_962.0  # sqrt(4*pi / 12) in arcseconds
+# Order-14 anchor guard collar has >=8.7" min width, so <=4" stops a partner matching both sides.
+_MAX_BUFFERED_RADIUS_ARCSEC = 4.0
 from mocpy import MOC
 from PIL import Image
 
@@ -97,9 +99,10 @@ class _Star:
         reserved = {"object_id", "anchor", "anchor_path", "source_ids"}
         names = set()
         for index, catalog in enumerate(self.catalogs):
-            if not isinstance(catalog, dict) or set(catalog) - {
-                "name", "repo", "decoder", "record_key", "scalar_columns", "how",
-            }:
+            allowed = {"name", "repo", "decoder", "record_key", "scalar_columns", "how"}
+            if index > 0:
+                allowed.add("radius_arcsec")
+            if not isinstance(catalog, dict) or set(catalog) - allowed:
                 raise ValueError("catalog entry has unknown fields or is not a mapping")
             name = catalog.get("name")
             if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name) or name in names:
@@ -426,7 +429,12 @@ class _FilteredCrossMatchStream(CrossMatchStream):
     """
 
     def __init__(self, *args, radius_arcsec: float = 1.0, group_order: int | None = None, **kwargs):
-        self._pushdown_radius_arcsec = radius_arcsec
+        self._pushdown_radius_arcsec = max(
+            [
+                float(radius_arcsec),
+                *(float(kw["radius_arcsec"]) for kw in args[1:] if kw.get("radius_arcsec") is not None),
+            ]
+        )
         super().__init__(*args, **kwargs)
         grouped: dict[HealpixPixel, list[HealpixPixel]] = {}
         for pixel in self._pixels:
@@ -527,13 +535,13 @@ class CatalogStream:
         outer = sum(c.get('how', spec['how']) == 'outer' for c in partners)
         if type(minimum) is not int or not 1 <= minimum <= 1 + outer:
             raise ValueError("min_catalogs must be in 1..number of anchor + outer catalogs")
-        radius = spec['radius_arcsec']
-        if type(radius) not in (int, float) or not math.isfinite(radius) or radius <= 0:
+        radii = [spec['radius_arcsec'], *(c['radius_arcsec'] for c in partners if 'radius_arcsec' in c)]
+        if any(type(r) not in (int, float) or not math.isfinite(r) or r <= 0 for r in radii):
             raise ValueError("radius_arcsec must be a positive finite number")
         if 'split' in spec and spec['split'] not in ('train', 'validation'):
             raise ValueError("split must be train or validation")
-        if (len(anchors) > 1 or 'split' in spec) and radius > 1:
-            raise ValueError("buffered footprints require radius_arcsec <= 1")
+        if (len(anchors) > 1 or 'split' in spec) and max(radii) > _MAX_BUFFERED_RADIUS_ARCSEC:
+            raise ValueError(f"buffered footprints require radius_arcsec <= {_MAX_BUFFERED_RADIUS_ARCSEC:g}")
         if type(spec['partitions_per_chunk']) is not int or spec['partitions_per_chunk'] < 1:
             raise ValueError("partitions_per_chunk must be a positive integer")
         if not isinstance(spec['worker_memory_limit'], str) or not spec['worker_memory_limit']:
@@ -550,7 +558,8 @@ class CatalogStream:
             group_order = self.group_orders[i]
             anchor = opened[root['name']]
             joins = [{'other': opened[c['name']], 'how': c.get('how', self.spec['how']),
-                      'suffixes': ('', f"_{c['name']}"), 'radius_arcsec': self.spec['radius_arcsec']}
+                      'suffixes': ('', f"_{c['name']}"),
+                      'radius_arcsec': c.get('radius_arcsec', self.spec['radius_arcsec'])}
                      for c in rights]
             outer = [j['other'] for j in joins if j['how'] == 'outer']
             footprint = None
@@ -565,8 +574,8 @@ class CatalogStream:
                 if claimed is not None:
                     footprint = footprint.difference(claimed)
                 if i < len(self.stars) - 1:
-                    # A one-cell collar is wider than two 1-arcsec matches, so a partner
-                    # cannot attach on both sides of an ownership seam.
+                    # A one-cell order-14 collar (>=8.7") is wider than two <=4" matches, so a
+                    # partner cannot attach on both sides of an ownership seam.
                     guard = footprint.to_order(14).extended()
                     claimed = guard if claimed is None else claimed.union(guard)
                 if 'split' in self.spec:
@@ -582,7 +591,8 @@ class CatalogStream:
                     kwargs['footprint'] = footprint
                 if CrossMatchStream is _LSDB_CROSSMATCH_STREAM:
                     stream = _FilteredCrossMatchStream(
-                        anchor, *joins, min_catalogs=minimum, radius_arcsec=self.spec['radius_arcsec'],
+                        anchor, *joins, min_catalogs=minimum,
+                        radius_arcsec=max(j['radius_arcsec'] for j in joins),
                         group_order=group_order, **kwargs,
                     )
                 else:
