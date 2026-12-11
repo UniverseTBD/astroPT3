@@ -1108,11 +1108,11 @@ def test_filtered_crossmatch_stream_respects_per_join_radius(tmp_path, monkeypat
     fp = l_ref.hc_structure.pixel_tree.to_moc()
     joins_ref = [
         {"other": t_ref, "how": "left", "suffixes": ("", "_tight"), "radius_arcsec": 1.0},
-        {"other": w_ref, "how": "left", "suffixes": ("", "_wide"), "radius_arcsec": 3.0},
+        {"other": w_ref, "how": "left", "suffixes": ("", "_wide"), "radius_arcsec": 4.0},
     ]
     ref_df = next(iter(CrossMatchStream(l_ref, *joins_ref, footprint=fp, partitions_per_chunk=4, seed=0)))
 
-    seen_filters: list[tuple[str, object]] = []
+    seen_filters: list[tuple[str, list[list[tuple[str, str, int]]] | None]] = []
     orig_read_pixel = lsdb_rh.read_pixel
 
     def spy_read_pixel(pixel, *args, **kwargs):
@@ -1125,12 +1125,12 @@ def test_filtered_crossmatch_stream_respects_per_join_radius(tmp_path, monkeypat
     w_opt = lsdb.open_catalog(tmp_path / "coarse_wide")
     joins_opt = [
         {"other": t_opt, "how": "left", "suffixes": ("", "_tight"), "radius_arcsec": 1.0},
-        {"other": w_opt, "how": "left", "suffixes": ("", "_wide"), "radius_arcsec": 3.0},
+        {"other": w_opt, "how": "left", "suffixes": ("", "_wide"), "radius_arcsec": 4.0},
     ]
     opt_stream = streaming._FilteredCrossMatchStream(
         l_opt, *joins_opt, footprint=fp, partitions_per_chunk=4, seed=0, radius_arcsec=1.0,
     )
-    assert opt_stream._pushdown_radius_arcsec == 3.0
+    assert opt_stream._pushdown_radius_arcsec == 4.0
     opt_df = next(iter(opt_stream))
 
     assert ref_df.sort_index().to_pyarrow().equals(opt_df.sort_index().to_pyarrow())
@@ -1138,3 +1138,13 @@ def test_filtered_crossmatch_stream_respects_per_join_radius(tmp_path, monkeypat
     assert opt_df["object_id_wide"].notna().all()
     wide_filters = [f for name, f in seen_filters if name == "coarse_wide"]
     assert wide_filters and all(f is not None for f in wide_filters)
+    actual = {tuple(tuple(conj) for conj in f) for f in wide_filters if f is not None}
+    expected_4 = {
+        tuple(tuple(conj) for conj in streaming._healpix_29_filters_for_pixel(p, 4.0))
+        for p in opt_stream._pixels
+    }
+    tight_1 = {
+        tuple(tuple(conj) for conj in streaming._healpix_29_filters_for_pixel(p, 1.0))
+        for p in opt_stream._pixels
+    }
+    assert actual <= expected_4 and actual.isdisjoint(tight_1)
