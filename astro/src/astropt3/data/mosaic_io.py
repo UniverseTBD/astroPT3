@@ -6,9 +6,7 @@ extensions) over any ``fsspec`` URI.
 
 from __future__ import annotations
 
-import gzip
 import hashlib
-import io
 import os
 import threading
 from collections.abc import Mapping, Sequence
@@ -22,7 +20,7 @@ import numpy as np
 from astropy.io import fits
 from astropy.wcs import WCS
 
-from .hf_listing import default_storage_options
+from .catalog_uri import default_storage_options
 
 _FITS_BLOCK = 2880
 DEFAULT_CHUNK_BYTES = 32 * 1024 * 1024
@@ -125,13 +123,11 @@ def read_byte_range(
     start: int,
     end: int,
     *,
-    chunk_bytes: int = DEFAULT_CHUNK_BYTES,
-    max_concurrency: int = DEFAULT_CONCURRENCY,
     cache: BoundedFileCache | None = None,
     cache_uri: str | None = None,
     stop_event: threading.Event | None = None,
 ) -> bytes:
-    """Read ``[start, end)`` concurrently in bounded chunks through ``fs.cat_file``."""
+    """Read byte range ``[start, end)`` through ``fs.cat_file`` with optional disk caching."""
     if end <= start or (stop_event is not None and stop_event.is_set()):
         return b""
     cache_key = None
@@ -139,29 +135,8 @@ def read_byte_range(
         cache_key = cache.key_for(cache_uri or path, f"{start}:{end}")
         if (cached := cache.get(cache_key)) is not None:
             return cached
-
-    if chunk_bytes <= 0 or (end - start) <= chunk_bytes or max_concurrency <= 1:
-        data = bytes(fs.cat_file(path, start=start, end=end))
-    else:
-        spans = [
-            (offset, min(offset + chunk_bytes, end))
-            for offset in range(start, end, chunk_bytes)
-        ]
-
-        def fetch(span: tuple[int, int]) -> bytes:
-            if stop_event is not None and stop_event.is_set():
-                return b""
-            return bytes(fs.cat_file(path, start=span[0], end=span[1]))
-
-        with ThreadPoolExecutor(
-            max_workers=min(max_concurrency, len(spans)), thread_name_prefix="mosaic-range"
-        ) as pool:
-            parts = list(pool.map(fetch, spans))
-        if stop_event is not None and stop_event.is_set():
-            return b""
-        data = b"".join(parts)
-
-    if cache is not None and cache_key is not None:
+    data = bytes(fs.cat_file(path, start=start, end=end))
+    if cache is not None and cache_key is not None and (stop_event is None or not stop_event.is_set()):
         cache.put(cache_key, data)
     return data
 
@@ -191,7 +166,7 @@ class MosaicPlaneInfo:
     height: int
     dtype: np.dtype
     data_offset: int
-    wcs: Any  # astropy.wcs.WCS or callable with world_to_pixel_values(ra, dec)
+    wcs: Any  # astropy.wcs.WCS with celestial projection
     bscale: float = 1.0
     bzero: float = 0.0
     magzero: float | None = None
@@ -248,12 +223,15 @@ def read_fits_plane_info(fs: fsspec.AbstractFileSystem, path: str) -> MosaicPlan
             bitpix = int(hdr["BITPIX"])
             if bitpix not in _BITPIX_TO_DTYPE:
                 raise ValueError(f"unsupported FITS BITPIX={bitpix} in {path!r}")
+            wcs = WCS(hdr, naxis=2)
+            if not wcs.has_celestial:
+                raise ValueError(f"FITS science HDU in {path!r} has no celestial sky WCS")
             return MosaicPlaneInfo(
                 width=int(hdr["NAXIS1"]),
                 height=int(hdr["NAXIS2"]),
                 dtype=np.dtype(_BITPIX_TO_DTYPE[bitpix]),
                 data_offset=data_offset,
-                wcs=WCS(hdr, naxis=2),
+                wcs=wcs,
                 bscale=float(hdr.get("BSCALE", 1.0)),
                 bzero=float(hdr.get("BZERO", 0.0)),
                 magzero=float(hdr["MAGZERO"]) if "MAGZERO" in hdr else None,
@@ -269,21 +247,23 @@ def read_decoded_row_block(
     y0: int,
     y1: int,
     *,
+    out: np.ndarray | None = None,
     cache: BoundedFileCache | None = None,
     cache_uri: str | None = None,
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
     max_concurrency: int = DEFAULT_CONCURRENCY,
     stop_event: threading.Event | None = None,
 ) -> np.ndarray:
-    """Fetch rows ``[y0, y1)`` directly into one preallocated float32 array.
+    """Fetch rows ``[y0, y1)`` concurrently into one float32 array.
 
     When ``cache`` is set, chunks align to fixed multiples of ``rows_per_chunk``
     so overlapping HATS partitions and repeated subsamples hit the same keys.
     """
     nrows = y1 - y0
-    out = np.empty((nrows, info.width), dtype=np.float32)
     if nrows <= 0 or (stop_event is not None and stop_event.is_set()):
-        return out
+        return np.empty((0, info.width), dtype=np.float32) if out is None else out[:0]
+    if out is None:
+        out = np.empty((nrows, info.width), dtype=np.float32)
     row_bytes = info.width * info.dtype.itemsize
     rows_per_chunk = nrows if chunk_bytes <= 0 else max(1, chunk_bytes // max(row_bytes, 1))
     scale_needed = info.bscale != 1.0 or info.bzero != 0.0
@@ -304,8 +284,6 @@ def read_decoded_row_block(
             path,
             info.data_offset + b0 * row_bytes,
             info.data_offset + b1 * row_bytes,
-            chunk_bytes=0,
-            max_concurrency=1,
             cache=cache,
             cache_uri=cache_uri,
             stop_event=stop_event,
@@ -329,80 +307,3 @@ def read_decoded_row_block(
         ) as pool:
             list(pool.map(fetch_and_decode, spans))
     return out
-
-
-def read_fits_science_strips(
-    fs: fsspec.AbstractFileSystem,
-    path: str,
-    info: MosaicPlaneInfo,
-    row_spans: Sequence[tuple[int, int]],
-    *,
-    cache: BoundedFileCache | None = None,
-    cache_uri: str | None = None,
-    chunk_bytes: int = DEFAULT_CHUNK_BYTES,
-    max_concurrency: int = DEFAULT_CONCURRENCY,
-    max_gap_rows: int = DEFAULT_MAX_GAP_ROWS,
-    stop_event: threading.Event | None = None,
-) -> list[tuple[int, int, np.ndarray]]:
-    """Range-read only the requested row strips of an uncompressed 2D science plane."""
-    merged = merge_row_spans(row_spans, height=info.height, max_gap_rows=max_gap_rows)
-    if not merged:
-        return []
-    return [
-        (
-            y0,
-            y1,
-            read_decoded_row_block(
-                fs,
-                path,
-                info,
-                y0,
-                y1,
-                cache=cache,
-                cache_uri=cache_uri,
-                chunk_bytes=chunk_bytes,
-                max_concurrency=max_concurrency,
-                stop_event=stop_event,
-            ),
-        )
-        for y0, y1 in merged
-    ]
-
-
-def read_gzip_fits_plane(
-    fs: fsspec.AbstractFileSystem,
-    path: str,
-    *,
-    cache: BoundedFileCache | None = None,
-    cache_uri: str | None = None,
-    stop_event: threading.Event | None = None,
-) -> tuple[MosaicPlaneInfo, np.ndarray]:
-    """Fallback reader for gzip-compressed FITS (e.g. OpenUniverse2024 single-exposure frames)."""
-    file_size = int(fs.size(path))
-    raw = read_byte_range(fs, path, 0, file_size, cache=cache, cache_uri=cache_uri, stop_event=stop_event)
-    with fits.open(io.BytesIO(gzip.decompress(raw)), memmap=False) as hdul:
-        target = next(
-            (
-                hdu
-                for hdu in hdul
-                if hdu.data is not None
-                and hdu.data.ndim >= 2
-                and str(hdu.header.get("EXTNAME", "")).strip().upper() in _SCIENCE_EXTNAMES
-            ),
-            None,
-        )
-        if target is None:
-            raise ValueError(f"no 2D science HDU found in compressed FITS {path!r}")
-        data = np.asarray(target.data, dtype=np.float32)
-        while data.ndim > 2:
-            data = data[0]
-        hdr = target.header
-        info = MosaicPlaneInfo(
-            width=data.shape[1],
-            height=data.shape[0],
-            dtype=np.dtype("float32"),
-            data_offset=0,
-            wcs=WCS(hdr, naxis=2),
-            magzero=float(hdr["MAGZERO"]) if "MAGZERO" in hdr else None,
-        )
-        return info, data

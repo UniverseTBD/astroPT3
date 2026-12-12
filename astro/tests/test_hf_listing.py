@@ -132,7 +132,7 @@ def test_hats_metadata_skips_unpinned_and_publishes_failure(monkeypatch):
 
 
 def test_non_hf_uris_bypass_hf_listing_and_hats_metadata(monkeypatch):
-    from astropt3.data.hf_listing import default_storage_options, is_hf_catalog, resolve_catalog_uri
+    from astropt3.data.catalog_uri import default_storage_options, is_hf_catalog, resolve_catalog_uri
 
     non_hf = [
         "s3://nasa-irsa-euclid-dr1/contributed/dr1/hats/reformatted_catalogs/mer_catalogue_wide_survey",
@@ -149,7 +149,10 @@ def test_non_hf_uris_bypass_hf_listing_and_hats_metadata(monkeypatch):
     assert is_hf_catalog(f"hf://datasets/{REPO}@{SHA}")
     assert resolve_catalog_uri(f"hf://datasets/{REPO}@{SHA}") == f"hf://datasets/{REPO}@{SHA}"
 
-    for bad in ("", "not-a-repo", "ftp://bad/path", "s3://", "https://", "hf://models/org/name", "/"):
+    for bad in (
+        "", "not-a-repo", "ftp://bad/path", "s3://", "https://",
+        "hf://models/org/name", "hf://datasets/", "hf://datasets/onlyone", "/",
+    ):
         with pytest.raises(ValueError):
             resolve_catalog_uri(bad)
 

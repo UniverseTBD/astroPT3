@@ -209,10 +209,18 @@ _EXCEPTION_AS_DATA_SUBSCRIPT = re.compile(
 )
 
 
+_RETRYABLE_BOTOCORE = frozenset({"ConnectionError", "HTTPClientError", "IncompleteReadError"})
+
+
 def _retryable(error: Exception) -> bool:
     if isinstance(error, (httpx.HTTPError, OSError, TimeoutError)):
         return True
-    if type(error).__module__.startswith(("aiohttp", "botocore")):
+    mod = type(error).__module__
+    if mod.startswith("aiohttp") and type(error).__name__ != "InvalidURL":
+        return True
+    if mod.startswith("botocore") and any(
+        cls.__name__ in _RETRYABLE_BOTOCORE for cls in type(error).__mro__
+    ):
         return True
     if isinstance(error, RuntimeError) and "client has been closed" in str(error):
         return True

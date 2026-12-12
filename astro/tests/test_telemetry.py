@@ -220,7 +220,7 @@ def test_s3_and_http_byte_probes_record_wire_bytes_for_bench_report(tmp_path, mo
     ))) == 1000
     http_file = SimpleNamespace(url="https://archive.example.org/hats/Npix=0.parquet")
     assert len(http_fs.HTTPFile._fetch_range(http_file, 10, 50)) == 40
-    assert http_fs.HTTPStreamFile.read(SimpleNamespace(url="https://archive.example.org/hats/hats.properties", loc=0), 10) == b"xy"
+    assert http_fs.HTTPStreamFile.read(SimpleNamespace(url="https://archive.example.org/hats/hats.properties", loc=0), num=10) == b"xy"
     assert len(asyncio.run(http_fs.HTTPFileSystem._cat_file(
         object(), "https://archive.example.org/hats/mosaic.fits", start=0, end=200
     ))) == 200

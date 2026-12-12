@@ -37,6 +37,7 @@ from threading import Lock
 from typing import Any
 
 from ..tokenization import BOS_ID, PAD_ID
+from .catalog_uri import FSSPEC_SCHEMES, hf_repo_path
 from .echo import ECHO_METADATA
 
 TELEMETRY_DIR_ENV = "ASTROPT3_TELEMETRY_DIR"
@@ -52,14 +53,13 @@ _CATALOG_SOURCES = {
 
 
 def _normalize_source_prefix(uri: str) -> str:
-    prefix = uri
-    for scheme in ("hf://datasets/", "s3://", "https://", "http://", "gs://", "gcs://", "file://"):
-        if prefix.startswith(scheme):
-            prefix = prefix.removeprefix(scheme)
-            break
-    if uri.startswith("hf://") or ("://" not in uri and not uri.startswith("/")):
-        prefix = prefix.split("@")[0]
-    return prefix.rstrip("/")
+    if (hf_path := hf_repo_path(uri)) is not None:
+        return hf_path.split("@")[0].rstrip("/")
+    if "://" in uri:
+        scheme, rest = uri.split("://", 1)
+        if scheme in FSSPEC_SCHEMES:
+            return rest.rstrip("/")
+    return uri.rstrip("/")
 
 
 _REPO_TO_SOURCE = {
@@ -169,9 +169,9 @@ def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
         orig = _unwrap_probe(cls.read)
 
         @wraps(orig)
-        def wrapped(self, length=-1):
+        def wrapped(self, *args, **kwargs):
             began, clock, start = time.time(), time.perf_counter(), getattr(self, "loc", 0)
-            payload = orig(self, length)
+            payload = orig(self, *args, **kwargs)
             record_path(path_of(self), payload, start, began, clock)
             return payload
 

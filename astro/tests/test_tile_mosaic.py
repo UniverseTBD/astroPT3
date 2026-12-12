@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import threading
 import time
 from contextlib import closing
@@ -19,6 +18,8 @@ from lsdb.loaders.dataframe.from_dataframe import from_dataframe
 
 from astropt3 import AstroPT3Config, AstroPT3Model
 from astropt3.data import catalog_stream as streaming
+from astropt3.data import mosaic_io as mio
+from astropt3.data import mosaic_stream as mstream
 from astropt3.data import nanotron_loader as loader
 from astropt3.data import tile_mosaic as tm
 from astropt3.data.packing import ObjectSequencer
@@ -294,7 +295,7 @@ def test_multiplane_fits_reads_only_science_plane_zero(tmp_path):
     hdu1 = fits.ImageHDU(data=np.ones((160, 160), dtype=np.float32), name="WEIGHT")
     fits.HDUList([hdu0, hdu1]).writeto(path, overwrite=True)
 
-    fs, fpath = tm.open_fs_and_path(str(path))
+    fs, fpath = mio.open_fs_and_path(str(path))
     orig_cat = fs.cat_file
     bytes_read = 0
 
@@ -305,10 +306,9 @@ def test_multiplane_fits_reads_only_science_plane_zero(tmp_path):
         return data
 
     fs.cat_file = spy_cat
-    info = tm.read_fits_plane_info(fs, fpath)
-    strips = tm.read_fits_science_strips(fs, fpath, info, [(20, 116)])
-    assert len(strips) == 1
-    np.testing.assert_array_equal(strips[0][2], cube[0, 0, 20:116])
+    info = mio.read_fits_plane_info(fs, fpath)
+    block = mio.read_decoded_row_block(fs, fpath, info, 20, 116)
+    np.testing.assert_array_equal(block, cube[0, 0, 20:116])
     # Only header + 96 rows of plane 0 read (< 6% of the 16-plane file!).
     assert bytes_read < path.stat().st_size * 0.08
 
@@ -335,7 +335,7 @@ def test_rolling_row_window_slicer_handles_boundary_straddle_with_zero_re_reads(
 
 
 def test_bounded_file_cache_lru_eviction(tmp_path):
-    cache = tm.BoundedFileCache(tmp_path / "ring", max_bytes=200)
+    cache = mio.BoundedFileCache(tmp_path / "ring", max_bytes=200)
     k1, k2, k3 = cache.key_for("u", "1"), cache.key_for("u", "2"), cache.key_for("u", "3")
     cache.put(k1, b"a" * 90)
     cache.put(k2, b"b" * 90)
@@ -436,36 +436,103 @@ def test_fixed_sample_mosaic_stream_is_deterministic_across_tile_latencies(tmp_p
         monkeypatch.setattr(tm, "slice_mosaic_cutouts", delayed_slice)
         stream = streaming.CatalogStream(spec, config)
         with closing(stream.draws(seed=76, rank=0, worker_id=0, rows_per_draw=6)) as draws:
-            _, recs = next(draws)
-            return [r["object_id"] for r in recs]
+            out: list[str] = []
+            for _ in range(2):
+                _, recs = next(draws)
+                out.extend(r["object_id"] for r in recs)
+            return out
 
     ids_fast = run_with_delay(102000022, 0.0)
     ids_slow = run_with_delay(102000022, 0.05)
-    assert len(ids_fast) == 6
+    assert len(ids_fast) == 9
     assert ids_fast == ids_slow
 
 
-def test_file_uri_mosaic_resolver_and_gzip_fits_reader(tmp_path):
+def test_file_uri_mosaic_resolver_and_missing_wcs_rejected(tmp_path):
     mosaic_root = tmp_path / "mer"
     _write_synthetic_euclid_tiles(mosaic_root, [(102000031, 15.0, -10.0, 24.5)])
     resolver = tm.TileMosaicResolver(f"file://{mosaic_root}", layout="euclid_mer")
     resolved = resolver.resolve(102000031, ["euclid-vis"])
     assert resolved["euclid-vis"].startswith("file:///")
-    fs, fpath = tm.open_fs_and_path(resolved["euclid-vis"])
+    fs, fpath = mio.open_fs_and_path(resolved["euclid-vis"])
     assert fs.exists(fpath)
 
-    # Gzip-compressed FITS round-trip through slice_mosaic_cutouts.
-    gz_path = tmp_path / "roman_single.fits.gz"
-    plane = np.arange(160 * 160, dtype=np.float32).reshape(160, 160) + 1.0
-    hdr = _make_tan_header(12.0, -30.0, 160, 0.11, 25.2652, "F158")
-    raw_fits = tmp_path / "roman_single.fits"
-    fits.PrimaryHDU(data=plane, header=hdr).writeto(raw_fits, overwrite=True)
-    gz_path.write_bytes(gzip.compress(raw_fits.read_bytes()))
-    kept, flux, mask, bands = tm.slice_mosaic_cutouts(
-        {"roman-f158": str(gz_path)}, np.array([12.0]), np.array([-30.0]), cutout_size=96
+    # A FITS image lacking celestial WCS headers must raise instead of projecting (ra, dec) as pixels.
+    no_wcs = tmp_path / "no_wcs.fits"
+    fits.PrimaryHDU(data=np.ones((64, 64), dtype=np.float32)).writeto(no_wcs, overwrite=True)
+    fs_bad, p_bad = mio.open_fs_and_path(str(no_wcs))
+    with pytest.raises(ValueError, match="no celestial sky WCS"):
+        mio.read_fits_plane_info(fs_bad, p_bad)
+
+
+def test_single_mosaic_catalog_with_scalars_keeps_filtered_rows(tmp_path):
+    mosaic_root = tmp_path / "mer"
+    df = _write_synthetic_euclid_tiles(mosaic_root, [(102000041, 25.0, 5.0, 24.5)])
+    df["ebv_val"] = 0.05
+    hats_dir = tmp_path / "euclid_scalars_hats"
+    from_dataframe(df, catalog_name="euclid", lowest_order=5, margin_threshold=None).write_catalog(
+        hats_dir, as_collection=False, progress_bar=False, should_write_skymap=False
     )
-    assert kept.tolist() == [0] and bands == ["roman-f158"] and not mask.any()
-    assert float(flux[0, 0, 48, 48]) == pytest.approx(float(plane[79, 79]), rel=1e-5)
+    spec = {
+        "anchors": [{
+            "name": "euclid",
+            "draw_weight": 1,
+            "repo": str(hats_dir),
+            "decoder": "euclid_mer_mosaic",
+            "record_key": "euclid_image",
+            "scalar_columns": {"ebv": "ebv_val"},
+            "mosaic": {"root": str(mosaic_root), "ring_tiles": 1, "prefetch_tiles": 1, "draw_size": 5},
+        }],
+        "catalogs": [],
+    }
+    config = AstroPT3Config(modalities=[
+        *EUCLID_MODALITIES,
+        {"name": "ebv", "family": "scalar", "source": "euclid", "record_keys": ["ebv"],
+         "input_size": 1, "patch_size": 1, "max_positions": 1},
+    ])
+    stream = streaming.CatalogStream(spec, config)
+    with closing(stream.draws(seed=0, rank=0, worker_id=0)) as draws:
+        _, records = next(draws)
+        items = list(records)
+    by_id = {int(r["source_ids"]["euclid"]): r for r in items}
+    # All 5 rows survive (3 clean with cutouts + flagged row + edge row carrying scalar ebv).
+    assert set(by_id) == {1020000410, 1020000411, 1020000412, 1020000418, 1020000419}
+    assert "euclid_image" in by_id[1020000410] and by_id[1020000410]["ebv"] == pytest.approx(0.05)
+    assert "euclid_image" not in by_id[1020000418] and by_id[1020000418]["ebv"] == pytest.approx(0.05)
+    assert "euclid_image" not in by_id[1020000419] and by_id[1020000419]["ebv"] == pytest.approx(0.05)
+
+
+def test_fixed_sample_mosaic_draws_advance_across_partitions(tmp_path, monkeypatch):
+    # Two sky regions in distinct HATS partitions: consecutive validation draws must not stay on tile 1.
+    tiles = [
+        (102000051, 20.0, 10.0, 24.5),
+        (102000052, 140.0, -20.0, 24.5),
+    ]
+    mosaic_root = tmp_path / "mer"
+    df = _write_synthetic_euclid_tiles(mosaic_root, tiles)
+    hats_dir = tmp_path / "euclid_two_part_hats"
+    from_dataframe(df, catalog_name="euclid", lowest_order=5, margin_threshold=None).write_catalog(
+        hats_dir, as_collection=False, progress_bar=False, should_write_skymap=False
+    )
+    spec = {
+        "anchors": [{
+            "name": "euclid", "draw_weight": 1, "repo": str(hats_dir),
+            "decoder": "euclid_mer_mosaic", "record_key": "euclid_image",
+            "mosaic": {"root": str(mosaic_root), "ring_tiles": 2, "prefetch_tiles": 1, "draw_size": 4},
+        }],
+        "catalogs": [],
+        "split": "validation",
+    }
+    monkeypatch.setattr(streaming, "_split_sky", lambda split: streaming._data_coverage(
+        streaming.open_catalog(str(hats_dir))
+    ))
+    stream = streaming.CatalogStream(spec, AstroPT3Config(modalities=EUCLID_MODALITIES))
+    with closing(stream.draws(seed=76, rank=0, worker_id=0, rows_per_draw=2)) as draws:
+        _, draw0 = next(draws)
+        _, draw1 = next(draws)
+        tiles0 = {int(r["source_ids"]["euclid"]) // 10 for r in draw0}
+        tiles1 = {int(r["source_ids"]["euclid"]) // 10 for r in draw1}
+    assert len(tiles0) == 1 and len(tiles1) == 1 and tiles0 != tiles1
 
 
 def test_bounded_file_cache_grid_alignment_and_tmp_cleanup(tmp_path, monkeypatch):
@@ -473,9 +540,9 @@ def test_bounded_file_cache_grid_alignment_and_tmp_cleanup(tmp_path, monkeypatch
     path = tmp_path / "grid.fits"
     plane = np.arange(320 * 160, dtype=np.float32).reshape(320, 160) + 1.0
     fits.PrimaryHDU(data=plane, header=_make_tan_header(10.0, 0.0, 160, 0.10, 24.5, "VIS")).writeto(path, overwrite=True)
-    fs, fpath = tm.open_fs_and_path(str(path))
-    info = tm.read_fits_plane_info(fs, fpath)
-    cache = tm.BoundedFileCache(tmp_path / "cache", max_bytes=10 * 1024 * 1024)
+    fs, fpath = mio.open_fs_and_path(str(path))
+    info = mio.read_fits_plane_info(fs, fpath)
+    cache = mio.BoundedFileCache(tmp_path / "cache", max_bytes=10 * 1024 * 1024)
     cat_calls = 0
     orig_cat = fs.cat_file
 
@@ -486,11 +553,11 @@ def test_bounded_file_cache_grid_alignment_and_tmp_cleanup(tmp_path, monkeypatch
 
     fs.cat_file = counting_cat
     # chunk_bytes=64000 -> 100 rows per aligned grid chunk (160 * 4 = 640 B/row).
-    s1 = tm.read_fits_science_strips(fs, fpath, info, [(10, 90)], cache=cache, chunk_bytes=64000, max_concurrency=1)
+    b1 = mio.read_decoded_row_block(fs, fpath, info, 10, 90, cache=cache, chunk_bytes=64000, max_concurrency=1)
     first_calls = cat_calls
-    s2 = tm.read_fits_science_strips(fs, fpath, info, [(15, 95)], cache=cache, chunk_bytes=64000, max_concurrency=1)
-    np.testing.assert_array_equal(s1[0][2], plane[10:90])
-    np.testing.assert_array_equal(s2[0][2], plane[15:95])
+    b2 = mio.read_decoded_row_block(fs, fpath, info, 15, 95, cache=cache, chunk_bytes=64000, max_concurrency=1)
+    np.testing.assert_array_equal(b1, plane[10:90])
+    np.testing.assert_array_equal(b2, plane[15:95])
     assert first_calls == 1 and cat_calls == 1  # shifted read hit the exact same aligned block!
 
     # Failed write cleans up its .tmp file so dotfiles never leak in cache_dir.
@@ -503,12 +570,33 @@ def test_bounded_file_cache_grid_alignment_and_tmp_cleanup(tmp_path, monkeypatch
     assert not list((tmp_path / "cache").glob(".*.tmp"))
 
 
-def test_tile_shuffle_ring_close_signals_stop_and_retryable_s3_errors():
+def test_tile_shuffle_ring_bounds_active_ring_signals_stop_and_classifies_s3_errors():
     import aiohttp
     import botocore.exceptions
 
     assert loader._retryable(aiohttp.ClientError("reset"))
+    assert not loader._retryable(aiohttp.InvalidURL("http://[bad"))
     assert loader._retryable(botocore.exceptions.EndpointConnectionError(endpoint_url="https://s3.amazonaws.com"))
+    assert loader._retryable(botocore.exceptions.ReadTimeoutError(endpoint_url="https://s3.amazonaws.com"))
+    assert loader._retryable(botocore.exceptions.IncompleteReadError(actual_bytes=1, expected_bytes=10))
+    assert not loader._retryable(botocore.exceptions.NoCredentialsError())
+    assert not loader._retryable(botocore.exceptions.ProfileNotFound(profile="missing"))
+    assert not loader._retryable(botocore.exceptions.ParamValidationError(report="bad param"))
+
+    # Ring must never grow beyond ring_tiles active buckets even when prefetch futures finish early.
+    ring_bounded = mstream.TileShuffleRing(
+        iter([(i, None) for i in range(6)]),
+        lambda tid, _: [{"id": tid * 10 + j} for j in range(3)],
+        ring_tiles=2,
+        prefetch_tiles=2,
+        seed=0,
+    )
+    try:
+        first = next(ring_bounded)
+        assert "id" in first
+        assert len(ring_bounded._ring) <= 2
+    finally:
+        ring_bounded.close()
 
     stop_event = threading.Event()
     started = threading.Event()
@@ -520,7 +608,9 @@ def test_tile_shuffle_ring_close_signals_stop_and_retryable_s3_errors():
             saw_stop.set()
         return []
 
-    ring = tm.TileShuffleRing(iter([(1, None), (2, None)]), slow_fetch, ring_tiles=1, prefetch_tiles=1, stop_event=stop_event)
+    ring = mstream.TileShuffleRing(
+        iter([(1, None), (2, None)]), slow_fetch, ring_tiles=1, prefetch_tiles=1, stop_event=stop_event
+    )
     ring._submit_up_to_capacity()
     assert started.wait(timeout=2.0)
     ring.close()
@@ -528,12 +618,26 @@ def test_tile_shuffle_ring_close_signals_stop_and_retryable_s3_errors():
 
 
 def test_mosaic_config_validation_rejects_bad_configs():
+    default_cfg = mstream.normalize_mosaic_config({"root": "/tmp"}, "euclid_mer_mosaic")
+    assert default_cfg.max_objects_per_tile == mstream.DEFAULT_MAX_OBJECTS_PER_TILE
+    assert mstream.normalize_mosaic_config(
+        {"root": "/tmp", "max_objects_per_tile": None}, "euclid_mer_mosaic"
+    ).max_objects_per_tile is None
+
     with pytest.raises(ValueError, match="mosaic.bands"):
-        tm.normalize_mosaic_config({"root": "/tmp", "bands": ["unknown-x"]}, "euclid_mer_mosaic")
+        mstream.normalize_mosaic_config({"root": "/tmp", "bands": ["unknown-x"]}, "euclid_mer_mosaic")
+    with pytest.raises(ValueError, match="Euclid MER"):
+        mstream.normalize_mosaic_config({"root": "/tmp", "bands": ["des-g"]}, "euclid_mer_mosaic")
     with pytest.raises(ValueError, match="path_template"):
-        tm.normalize_mosaic_config({"root": "/tmp", "bands": ["roman-f158"]}, "roman_wfi_mosaic")
+        mstream.normalize_mosaic_config({"root": "/tmp", "bands": ["roman-f158"]}, "roman_wfi_mosaic")
     with pytest.raises(ValueError, match="cache_max_bytes"):
-        tm.normalize_mosaic_config({"root": "/tmp", "cache_dir": "/tmp/c"}, "euclid_mer_mosaic")
+        mstream.normalize_mosaic_config({"root": "/tmp", "cache_dir": "/tmp/c"}, "euclid_mer_mosaic")
+    with pytest.raises(ValueError, match="tile_column"):
+        mstream.normalize_mosaic_config({"root": "/tmp", "tile_column": ""}, "euclid_mer_mosaic")
+    with pytest.raises(ValueError, match="quality_filter"):
+        mstream.normalize_mosaic_config({"root": "/tmp", "quality_filter": "yes"}, "euclid_mer_mosaic")
+    with pytest.raises(ValueError, match="unknown fields"):
+        mstream.normalize_mosaic_config({"root": "/tmp", "chunk_bytes": 1024}, "euclid_mer_mosaic")
     # Modality requesting a band omitted from mosaic.bands must fail at CatalogStream init.
     bad_spec = {
         "anchors": [{
@@ -585,14 +689,14 @@ def test_live_openuniverse2024_roman_coadd_slice_smoke():
     cat_uri = "s3://nasa-irsa-simulations/openuniverse2024/roman/preview/roman_rubin_cats_v1.1.2_faint/galaxy_10307.parquet"
     img_uri = "s3://nasa-irsa-simulations/openuniverse2024/roman/preview/RomanWAS/images/coadds/Y106/Row12/prod_Y_12_12_map.fits"
 
-    fs_img, img_path = tm.open_fs_and_path(img_uri)
-    info = tm.read_fits_plane_info(fs_img, img_path)
+    fs_img, img_path = mio.open_fs_and_path(img_uri)
+    info = mio.read_fits_plane_info(fs_img, img_path)
     # Pick 4 truth galaxies that fall inside this coadd tile's WCS footprint.
     corners_ra, corners_dec = info.wcs.pixel_to_world_values([100, info.width - 100], [100, info.height - 100])
     ra_lo, ra_hi = float(min(corners_ra)), float(max(corners_ra))
     dec_lo, dec_hi = float(min(corners_dec)), float(max(corners_dec))
 
-    fs_cat, cat_path = tm.open_fs_and_path(cat_uri)
+    fs_cat, cat_path = mio.open_fs_and_path(cat_uri)
     with fs_cat.open(cat_path, "rb") as handle:
         df = pq.ParquetFile(handle).read_row_group(0, columns=["galaxy_id", "ra", "dec"]).to_pandas()
     inside = df[(df["ra"] > ra_lo) & (df["ra"] < ra_hi) & (df["dec"] > dec_lo) & (df["dec"] < dec_hi)].head(4)

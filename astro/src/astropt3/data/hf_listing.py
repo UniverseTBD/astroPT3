@@ -3,95 +3,22 @@
 from __future__ import annotations
 
 import json
-import os
 import pickle
 import re
 import zlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import Any
-from urllib.parse import urlsplit
 
 import pyarrow as pa
 import torch.distributed as dist
 from huggingface_hub import HfFileSystem
 
+from .catalog_uri import hf_repo_path, resolve_catalog_uri
 from .hf_io import disable_hf_cat_readahead
 
 _PINNED_RE = re.compile(r"@([a-fA-F0-9]{40})(?:/|$)")
-_HF_SHORTHAND_RE = re.compile(r"[\w.-]+/[\w.-]+(?:@[\w./-]+)?")
-_FSSPEC_SCHEMES = frozenset({"hf", "s3", "https", "http", "gs", "gcs", "file"})
-
-
-def is_hf_catalog(repo: str) -> bool:
-    """True for ``org/name[@rev]`` HF shorthand or an explicit ``hf://`` URI."""
-    return isinstance(repo, str) and (
-        repo.startswith("hf://") or bool(_HF_SHORTHAND_RE.fullmatch(repo))
-    )
-
-
-def hf_repo_path(repo: str) -> str | None:
-    """Return ``org/name[@rev][/subpath]`` for an HF catalog, or None for non-HF URIs."""
-    if not isinstance(repo, str):
-        return None
-    if repo.startswith("hf://datasets/"):
-        return repo.removeprefix("hf://datasets/")
-    if _HF_SHORTHAND_RE.fullmatch(repo):
-        return repo
-    return None
-
-
-def resolve_catalog_uri(repo: str) -> str:
-    """Validate and normalize a catalog specifier to an fsspec URI or local path.
-
-    Accepts Hugging Face ``org/name[@rev][/subpath]`` shorthand, explicit
-    ``hf://``, ``s3://``, ``https://``, ``http://``, ``gs://``, ``gcs://``,
-    ``file://`` URIs, and absolute local paths.
-    """
-    if not isinstance(repo, str) or not repo or any(ch.isspace() for ch in repo):
-        raise ValueError(
-            f"invalid catalog URI {repo!r}; expected HF namespace/name[@rev], "
-            "an fsspec URI (s3://, https://, hf://, file://), or an absolute local path"
-        )
-    if "://" in repo:
-        parsed = urlsplit(repo)
-        if parsed.scheme not in _FSSPEC_SCHEMES:
-            raise ValueError(
-                f"unsupported catalog URI scheme {parsed.scheme!r} in {repo!r}; "
-                f"supported schemes: {sorted(_FSSPEC_SCHEMES)}"
-            )
-        if parsed.scheme == "file":
-            if not parsed.path or parsed.path == "/":
-                raise ValueError(f"catalog file:// URI needs a path: {repo!r}")
-        elif not parsed.netloc:
-            raise ValueError(f"catalog URI {repo!r} is missing host or bucket")
-        elif parsed.scheme == "hf" and not repo.startswith("hf://datasets/"):
-            raise ValueError(f"Hugging Face catalog URI must start with 'hf://datasets/': {repo!r}")
-        return repo
-    if repo.startswith("/"):
-        if repo == "/":
-            raise ValueError(f"catalog local path cannot be root '/': {repo!r}")
-        return repo
-    if _HF_SHORTHAND_RE.fullmatch(repo):
-        return f"hf://datasets/{repo}"
-    raise ValueError(
-        f"invalid catalog URI {repo!r}; expected HF namespace/name[@rev], "
-        "an fsspec URI (s3://, https://, hf://, file://), or an absolute local path"
-    )
-
-
-def default_storage_options(uri: str, overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Return fsspec storage options, defaulting public ``s3://`` URIs to anonymous access."""
-    opts = dict(overrides) if overrides else {}
-    if uri.startswith("s3://") and "anon" not in opts:
-        has_aws_creds = any(
-            os.environ.get(var)
-            for var in ("AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_SHARED_CREDENTIALS_FILE")
-        )
-        if not has_aws_creds:
-            opts["anon"] = True
-    return opts
 
 
 def _pinned_repos(repos: Iterable[str]) -> list[str]:
