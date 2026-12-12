@@ -94,18 +94,6 @@ def default_storage_options(uri: str, overrides: Mapping[str, Any] | None = None
     return opts
 
 
-def telemetry_source_prefix(uri_or_repo: str) -> str:
-    """Normalize a catalog/mosaic URI into a substring matching fsspec file paths."""
-    prefix = uri_or_repo
-    for scheme in ("hf://datasets/", "s3://", "https://", "http://", "gs://", "gcs://", "file://"):
-        if prefix.startswith(scheme):
-            prefix = prefix.removeprefix(scheme)
-            break
-    if is_hf_catalog(uri_or_repo):
-        prefix = prefix.split("@")[0]
-    return prefix.rstrip("/")
-
-
 def _pinned_repos(repos: Iterable[str]) -> list[str]:
     return sorted({
         repo for repo in repos

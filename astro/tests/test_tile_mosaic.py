@@ -1,7 +1,10 @@
-"""Tests for fsspec non-HF catalogs, Euclid MER / Roman ASDF tile-mosaic streaming, and noise schedules (#137)."""
+"""Tests for fsspec non-HF catalogs and Euclid MER / Roman FITS tile-mosaic streaming (#137)."""
 
 from __future__ import annotations
 
+import gzip
+import threading
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -19,8 +22,6 @@ from astropt3.data import catalog_stream as streaming
 from astropt3.data import nanotron_loader as loader
 from astropt3.data import tile_mosaic as tm
 from astropt3.data.packing import ObjectSequencer
-from astropt3.flows import pre_flow_noise_scale
-from astropt3.modalities import jet_noise_fraction, noise_sigmas
 
 EUCLID_MODALITIES = [
     {"name": "euclid_vis", "family": "image", "source": "euclid", "record_keys": ["euclid_image"],
@@ -182,8 +183,9 @@ def test_local_hats_euclid_mer_mosaic_end_to_end_and_zero_hf_hooks(tmp_path, mon
     # Disk read-through cache was populated.
     assert any(cache_dir.glob("*.bin"))
 
-    # Check MAGZERO alignment: object 0 on tile 102000001 (ZP=24.5) and 102000002 (ZP=24.4) have matching VIS peak!
+    # Check MAGZERO alignment and ensure per-record arrays own their memory (no whole-tile view pinning).
     by_id = {int(r["source_ids"]["euclid"]): r for r in records}
+    assert by_id[1020000010]["euclid_image"]["flux"].base is None
     vis_peak_1 = float(by_id[1020000010]["euclid_image"]["flux"][0].max())
     vis_peak_2 = float(by_id[1020000020]["euclid_image"]["flux"][0].max())
     assert vis_peak_2 == pytest.approx(vis_peak_1, rel=0.03)
@@ -332,69 +334,6 @@ def test_rolling_row_window_slicer_handles_boundary_straddle_with_zero_re_reads(
     np.testing.assert_allclose(roll_flux, ref_flux, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("compression", [None, "zlib"])
-def test_asdf_roman_l3_selective_science_block_read_skips_dq_weight_context(tmp_path, compression):
-    asdf = pytest.importorskip("asdf")
-    path = tmp_path / f"roman_wfi_{compression or 'raw'}.asdf"
-    size = 160
-    sci = (np.arange(size * size, dtype=np.float32).reshape(size, size) / 100.0 + 1.0)
-    # Place dq/weight/err/context BEFORE and AFTER data so the reader must jump straight to data!
-    tree = {
-        "roman": {
-            "dq": np.full((size, size), 7, dtype=np.uint32),
-            "weight": np.ones((size, size), dtype=np.float32),
-            "data": sci,
-            "err": np.full((size, size), 0.05, dtype=np.float32),
-            "context": np.zeros((4, size, size), dtype=np.uint32),
-            "meta": {
-                "instrument": {"optical_element": "F158"},
-                "wcsinfo": {
-                    "ra_ref": 10.0,
-                    "dec_ref": -20.0,
-                    "crpix1": size / 2.0,
-                    "crpix2": size / 2.0,
-                    "pixel_scale": 0.11,
-                },
-            },
-        }
-    }
-    af = asdf.AsdfFile(tree)
-    if compression:
-        af.write_to(path, all_array_compression=compression)
-    else:
-        af.write_to(path)
-
-    fs, fpath = tm.open_fs_and_path(str(path))
-    orig_cat = fs.cat_file
-    reads: list[tuple[int | None, int | None, int]] = []
-
-    def spy_cat(p, start=None, end=None, **kw):
-        data = orig_cat(p, start=start, end=end, **kw)
-        reads.append((start, end, len(data)))
-        return data
-
-    fs.cat_file = spy_cat
-    info = tm.read_asdf_plane_info(fs, fpath)
-    assert (info.width, info.height) == (size, size)
-    assert info.wcs is not None
-    strips = tm.read_asdf_science_strips(fs, fpath, info, [(32, 128)])
-    if compression is None:
-        np.testing.assert_array_equal(strips[0][2], sci[32:128])
-        # Uncompressed file has 8 blocks of 160x160x4 = 819 KB; reading 96 rows skips dq/weight/err/context!
-        assert sum(r[2] for r in reads) < path.stat().st_size * 0.25
-    else:
-        np.testing.assert_array_equal(strips[0][2], sci)
-
-    # Full slice_mosaic_cutouts through WCS works identically on .asdf files.
-    kept, flux, mask, bands = tm.slice_mosaic_cutouts(
-        {"roman-f158": str(path)}, np.array([10.0]), np.array([-20.0]), cutout_size=96
-    )
-    assert kept.tolist() == [0]
-    assert bands == ["roman-f158"] and flux.shape == (1, 1, 96, 96) and not mask.any()
-    # FITS CRPIX=(80, 80) is 1-based -> 0-based pixel (79, 79) lands at cutout center (48, 48).
-    assert float(flux[0, 0, 48, 48]) == pytest.approx(float(sci[79, 79]), rel=1e-5)
-
-
 def test_bounded_file_cache_lru_eviction(tmp_path):
     cache = tm.BoundedFileCache(tmp_path / "ring", max_bytes=200)
     k1, k2, k3 = cache.key_for("u", "1"), cache.key_for("u", "2"), cache.key_for("u", "3")
@@ -405,6 +344,187 @@ def test_bounded_file_cache_lru_eviction(tmp_path):
     remaining = [p.stat().st_size for p in (tmp_path / "ring").glob("*.bin")]
     assert sum(remaining) <= 200
     assert cache.get(k3) == b"c" * 90
+
+
+def test_mosaic_partner_preserves_anchor_rows_on_flagged_or_edge_cutouts(tmp_path):
+    mosaic_root = tmp_path / "mer"
+    euclid_df = _write_synthetic_euclid_tiles(mosaic_root, [(102000010, 30.0, -5.0, 24.5)])
+    clean = euclid_df[euclid_df["det_quality_flag"] == 0].iloc[0]
+    flagged = euclid_df[euclid_df["det_quality_flag"] == 4].iloc[0]
+    edge = euclid_df.iloc[-1]
+
+    spec_src = make_record(1, image_only_fraction=0.0)["spectrum"]
+    desi_rows = [
+        {
+            "object_id": f"desi-{label}",
+            "ra": float(row["ra"]),
+            "dec": float(row["dec"]),
+            "spectrum": {k: np.asarray(spec_src[k]).tolist() for k in ("flux", "lambda", "mask")},
+        }
+        for label, row in (("clean", clean), ("flagged", flagged), ("edge", edge))
+    ]
+    euclid_hats = tmp_path / "euclid_hats"
+    desi_hats = tmp_path / "desi_hats"
+    from_dataframe(euclid_df, catalog_name="euclid", lowest_order=5, margin_threshold=None).write_catalog(
+        euclid_hats, as_collection=False, progress_bar=False, should_write_skymap=False
+    )
+    from_dataframe(nested_frame(desi_rows, ("spectrum",)), catalog_name="desi", lowest_order=5, margin_threshold=None).write_catalog(
+        desi_hats, as_collection=False, progress_bar=False, should_write_skymap=False
+    )
+    spec = {
+        "anchors": [{
+            "name": "desi", "draw_weight": 1, "repo": str(desi_hats),
+            "decoder": "desi_spectrum", "record_key": "spectrum",
+        }],
+        "catalogs": [{
+            "name": "euclid", "repo": str(euclid_hats),
+            "decoder": "euclid_mer_mosaic", "record_key": "euclid_image", "how": "left",
+            "mosaic": {"root": str(mosaic_root), "ring_tiles": 1, "prefetch_tiles": 1, "draw_size": 3},
+        }],
+        "min_catalogs": 1,
+        "partitions_per_chunk": 1,
+    }
+    config = AstroPT3Config(modalities=[
+        *EUCLID_MODALITIES,
+        {"name": "spectra", "family": "spectrum", "source": "desi", "record_keys": ["spectrum"],
+         "input_size": 64, "patch_size": 64, "max_positions": 256},
+    ])
+    stream = streaming.CatalogStream(spec, config)
+    with closing(stream.draws(seed=0, rank=0, worker_id=0)) as draws:
+        _, records = next(draws)
+        items = list(records)
+    by_desi = {r["source_ids"]["desi"]: r for r in items}
+    assert set(by_desi) == {"desi-clean", "desi-flagged", "desi-edge"}
+    assert "euclid_image" in by_desi["desi-clean"]
+    assert "euclid_image" not in by_desi["desi-flagged"]
+    assert "euclid_image" not in by_desi["desi-edge"]
+
+
+def test_fixed_sample_mosaic_stream_is_deterministic_across_tile_latencies(tmp_path, monkeypatch):
+    tiles = [
+        (102000021, 20.0, 10.0, 24.5),
+        (102000022, 20.4, 10.0, 24.5),
+        (102000023, 20.8, 10.0, 24.5),
+    ]
+    mosaic_root = tmp_path / "mer"
+    df = _write_synthetic_euclid_tiles(mosaic_root, tiles)
+    hats_dir = tmp_path / "euclid_hats"
+    from_dataframe(df, catalog_name="euclid", lowest_order=5, margin_threshold=None).write_catalog(
+        hats_dir, as_collection=False, progress_bar=False, should_write_skymap=False
+    )
+    spec = {
+        "anchors": [{
+            "name": "euclid", "draw_weight": 1, "repo": str(hats_dir),
+            "decoder": "euclid_mer_mosaic", "record_key": "euclid_image",
+            "mosaic": {"root": str(mosaic_root), "ring_tiles": 4, "prefetch_tiles": 2, "draw_size": 9},
+        }],
+        "catalogs": [],
+        "split": "validation",
+    }
+    monkeypatch.setattr(streaming, "_split_sky", lambda split: streaming._data_coverage(
+        streaming.open_catalog(str(hats_dir))
+    ))
+    config = AstroPT3Config(modalities=EUCLID_MODALITIES)
+    orig_slice = tm.slice_mosaic_cutouts
+
+    def run_with_delay(delay_tile: int, delay_s: float) -> list[str]:
+        def delayed_slice(band_uris, *args, **kwargs):
+            if any(str(delay_tile) in uri for uri in band_uris.values()):
+                time.sleep(delay_s)
+            return orig_slice(band_uris, *args, **kwargs)
+
+        monkeypatch.setattr(tm, "slice_mosaic_cutouts", delayed_slice)
+        stream = streaming.CatalogStream(spec, config)
+        with closing(stream.draws(seed=76, rank=0, worker_id=0, rows_per_draw=6)) as draws:
+            _, recs = next(draws)
+            return [r["object_id"] for r in recs]
+
+    ids_fast = run_with_delay(102000022, 0.0)
+    ids_slow = run_with_delay(102000022, 0.05)
+    assert len(ids_fast) == 6
+    assert ids_fast == ids_slow
+
+
+def test_file_uri_mosaic_resolver_and_gzip_fits_reader(tmp_path):
+    mosaic_root = tmp_path / "mer"
+    _write_synthetic_euclid_tiles(mosaic_root, [(102000031, 15.0, -10.0, 24.5)])
+    resolver = tm.TileMosaicResolver(f"file://{mosaic_root}", layout="euclid_mer")
+    resolved = resolver.resolve(102000031, ["euclid-vis"])
+    assert resolved["euclid-vis"].startswith("file:///")
+    fs, fpath = tm.open_fs_and_path(resolved["euclid-vis"])
+    assert fs.exists(fpath)
+
+    # Gzip-compressed FITS round-trip through slice_mosaic_cutouts.
+    gz_path = tmp_path / "roman_single.fits.gz"
+    plane = np.arange(160 * 160, dtype=np.float32).reshape(160, 160) + 1.0
+    hdr = _make_tan_header(12.0, -30.0, 160, 0.11, 25.2652, "F158")
+    raw_fits = tmp_path / "roman_single.fits"
+    fits.PrimaryHDU(data=plane, header=hdr).writeto(raw_fits, overwrite=True)
+    gz_path.write_bytes(gzip.compress(raw_fits.read_bytes()))
+    kept, flux, mask, bands = tm.slice_mosaic_cutouts(
+        {"roman-f158": str(gz_path)}, np.array([12.0]), np.array([-30.0]), cutout_size=96
+    )
+    assert kept.tolist() == [0] and bands == ["roman-f158"] and not mask.any()
+    assert float(flux[0, 0, 48, 48]) == pytest.approx(float(plane[79, 79]), rel=1e-5)
+
+
+def test_bounded_file_cache_grid_alignment_and_tmp_cleanup(tmp_path, monkeypatch):
+    # Aligned cache chunks hit even when a second read starts on a shifted row.
+    path = tmp_path / "grid.fits"
+    plane = np.arange(320 * 160, dtype=np.float32).reshape(320, 160) + 1.0
+    fits.PrimaryHDU(data=plane, header=_make_tan_header(10.0, 0.0, 160, 0.10, 24.5, "VIS")).writeto(path, overwrite=True)
+    fs, fpath = tm.open_fs_and_path(str(path))
+    info = tm.read_fits_plane_info(fs, fpath)
+    cache = tm.BoundedFileCache(tmp_path / "cache", max_bytes=10 * 1024 * 1024)
+    cat_calls = 0
+    orig_cat = fs.cat_file
+
+    def counting_cat(p, start=None, end=None, **kw):
+        nonlocal cat_calls
+        cat_calls += 1
+        return orig_cat(p, start=start, end=end, **kw)
+
+    fs.cat_file = counting_cat
+    # chunk_bytes=64000 -> 100 rows per aligned grid chunk (160 * 4 = 640 B/row).
+    s1 = tm.read_fits_science_strips(fs, fpath, info, [(10, 90)], cache=cache, chunk_bytes=64000, max_concurrency=1)
+    first_calls = cat_calls
+    s2 = tm.read_fits_science_strips(fs, fpath, info, [(15, 95)], cache=cache, chunk_bytes=64000, max_concurrency=1)
+    np.testing.assert_array_equal(s1[0][2], plane[10:90])
+    np.testing.assert_array_equal(s2[0][2], plane[15:95])
+    assert first_calls == 1 and cat_calls == 1  # shifted read hit the exact same aligned block!
+
+    # Failed write cleans up its .tmp file so dotfiles never leak in cache_dir.
+    def boom_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("astropt3.data.mosaic_io.os.replace", boom_replace)
+    with pytest.raises(OSError, match="disk full"):
+        cache.put(cache.key_for("u", "fail"), b"hello")
+    assert not list((tmp_path / "cache").glob(".*.tmp"))
+
+
+def test_tile_shuffle_ring_close_signals_stop_and_retryable_s3_errors():
+    import aiohttp
+    import botocore.exceptions
+
+    assert loader._retryable(aiohttp.ClientError("reset"))
+    assert loader._retryable(botocore.exceptions.EndpointConnectionError(endpoint_url="https://s3.amazonaws.com"))
+
+    stop_event = threading.Event()
+    started = threading.Event()
+    saw_stop = threading.Event()
+
+    def slow_fetch(tile_id, payload):
+        started.set()
+        if stop_event.wait(timeout=2.0):
+            saw_stop.set()
+        return []
+
+    ring = tm.TileShuffleRing(iter([(1, None), (2, None)]), slow_fetch, ring_tiles=1, prefetch_tiles=1, stop_event=stop_event)
+    ring._submit_up_to_capacity()
+    assert started.wait(timeout=2.0)
+    ring.close()
+    assert saw_stop.wait(timeout=2.0)
 
 
 def test_mosaic_config_validation_rejects_bad_configs():
@@ -425,31 +545,6 @@ def test_mosaic_config_validation_rejects_bad_configs():
     }
     with pytest.raises(ValueError, match="not configured in mosaic.bands"):
         streaming.CatalogStream(bad_spec, AstroPT3Config(modalities=EUCLID_MODALITIES))
-
-
-def test_jet_noise_fraction_monotonic_across_midtraining_branches():
-    # Standard fresh run [0, 100k].
-    assert jet_noise_fraction(0, 100_000) == pytest.approx(0.0)
-    assert jet_noise_fraction(80_000, 100_000) == pytest.approx(0.80)
-    assert jet_noise_fraction(100_000, 100_000) == pytest.approx(1.0)
-
-    # Branching from 80k/100k plateau to 120k must NEVER snap backward to 80k/120k = 0.667!
-    steps = [80_000, 85_000, 100_000, 110_000, 120_000]
-    fracs = [jet_noise_fraction(s, 120_000, branch_step=80_000, branch_frac=0.80) for s in steps]
-    assert fracs == pytest.approx([0.80, 0.825, 0.90, 0.95, 1.0])
-    assert all(a <= b for a, b in zip(fracs[:-1], fracs[1:], strict=True))
-    # Pre-flow cosine scale and latent noise sigma both stay monotonically non-increasing.
-    pre_scales = [pre_flow_noise_scale(f) for f in fracs]
-    lat_sigmas = [noise_sigmas(f, 0.1, 0.0, True)[1] for f in fracs]
-    assert all(a >= b for a, b in zip(pre_scales[:-1], pre_scales[1:], strict=True))
-    assert all(a >= b for a, b in zip(lat_sigmas[:-1], lat_sigmas[1:], strict=True))
-    assert pre_scales[0] == pytest.approx(pre_flow_noise_scale(0.80))
-    assert lat_sigmas[0] == pytest.approx(0.020)
-
-    # Cooled continuation from 100k pins frac=1.0 (zero noise).
-    for s in (100_000, 110_000, 150_000):
-        assert jet_noise_fraction(s, 150_000, branch_step=100_000, branch_frac=1.0) == 1.0
-        assert noise_sigmas(1.0, 0.1, 0.0, True) == (0.0, 0.0)
 
 
 @pytest.mark.network

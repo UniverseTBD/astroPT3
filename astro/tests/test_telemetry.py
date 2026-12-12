@@ -226,7 +226,6 @@ def test_s3_and_http_byte_probes_record_wire_bytes_for_bench_report(tmp_path, mo
     ))) == 200
 
     import sys
-    sys.path.insert(0, str(tmp_path.parent))
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
     import bench_report
@@ -237,3 +236,43 @@ def test_s3_and_http_byte_probes_record_wire_bytes_for_bench_report(tmp_path, mo
     assert wire["by_source"]["euclid_dr1"]["fetches"] == 2
     assert wire["by_source"]["mirror"]["bytes"] == 242
     assert wire["by_source"]["mirror"]["fetches"] == 3
+
+
+def test_byte_probe_rebinds_already_cached_s3_and_http_filesystems(tmp_path, monkeypatch):
+    import fsspec
+    import fsspec.implementations.http as http_fs
+    import s3fs.core as s3fs_core
+
+    monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
+
+    async def fake_s3_cat(self, path, version_id=None, start=None, end=None, **kwargs):
+        return b"s" * (end - start)
+
+    async def fake_http_cat(self, url, start=None, end=None, **kwargs):
+        return b"h" * (end - start)
+
+    monkeypatch.setattr(s3fs_core.S3FileSystem, "_cat_file", fake_s3_cat)
+    monkeypatch.setattr(http_fs.HTTPFileSystem, "_cat_file", fake_http_cat)
+
+    # Instantiate and cache BOTH filesystems BEFORE install_byte_probe runs.
+    s3_inst = s3fs_core.S3FileSystem(anon=True)
+    http_inst = fsspec.filesystem("http")
+    try:
+        telemetry.register_catalog_sources([
+            {"name": "euclid_cached", "repo": "s3://nasa-irsa-euclid-dr1/dr1/MER"},
+            {"name": "http_cached", "repo": "https://archive.example.org/tiles"},
+        ])
+        assert telemetry.install_byte_probe(rank=0, worker=None)
+
+        # Calling .cat_file on the pre-existing cached instances must still log wire bytes!
+        assert len(s3_inst.cat_file("nasa-irsa-euclid-dr1/dr1/MER/tile.fits", start=0, end=512)) == 512
+        assert len(http_inst.cat_file("https://archive.example.org/tiles/tile.fits", start=10, end=110)) == 100
+
+        records = [json.loads(line) for line in (tmp_path / "bytes.rank0.main.jsonl").read_text().splitlines()]
+        assert [(r["source"], r["start"], r["bytes"]) for r in records] == [
+            ("euclid_cached", 0, 512),
+            ("http_cached", 10, 100),
+        ]
+    finally:
+        s3fs_core.S3FileSystem.clear_instance_cache()
+        http_fs.HTTPFileSystem.clear_instance_cache()

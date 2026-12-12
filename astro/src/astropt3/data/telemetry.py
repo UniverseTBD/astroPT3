@@ -57,7 +57,7 @@ def _normalize_source_prefix(uri: str) -> str:
         if prefix.startswith(scheme):
             prefix = prefix.removeprefix(scheme)
             break
-    if uri.startswith("hf://") or "://" not in uri:
+    if uri.startswith("hf://") or ("://" not in uri and not uri.startswith("/")):
         prefix = prefix.split("@")[0]
     return prefix.rstrip("/")
 
@@ -152,6 +152,53 @@ def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
     def _s3_path(raw: str) -> str:
         return raw if raw.startswith("s3://") else f"s3://{raw.lstrip('/')}"
 
+    def _wrap_fetch(cls, path_of):
+        orig = _unwrap_probe(cls._fetch_range)
+
+        @wraps(orig)
+        def wrapped(self, start: int, end: int) -> bytes:
+            began, clock = time.time(), time.perf_counter()
+            payload = orig(self, start, end)
+            record_path(path_of(self), payload, start, began, clock)
+            return payload
+
+        wrapped._astropt3_probe_orig = orig  # type: ignore[attr-defined]
+        cls._fetch_range = wrapped
+
+    def _wrap_read(cls, path_of):
+        orig = _unwrap_probe(cls.read)
+
+        @wraps(orig)
+        def wrapped(self, length=-1):
+            began, clock, start = time.time(), time.perf_counter(), getattr(self, "loc", 0)
+            payload = orig(self, length)
+            record_path(path_of(self), payload, start, began, clock)
+            return payload
+
+        wrapped._astropt3_probe_orig = orig  # type: ignore[attr-defined]
+        cls.read = wrapped
+
+    def _wrap_async_cat(cls, path_of, *, start_arg_idx: int):
+        from fsspec.asyn import sync_wrapper
+
+        orig = _unwrap_probe(cls._cat_file)
+
+        @wraps(orig)
+        async def wrapped(self, path, *args, **kwargs):
+            began, clock = time.time(), time.perf_counter()
+            payload = await orig(self, path, *args, **kwargs)
+            start = kwargs.get("start", args[start_arg_idx] if len(args) > start_arg_idx else None)
+            offset = int(start) if isinstance(start, int) and start >= 0 else 0
+            record_path(path_of(path), payload, offset, began, clock)
+            return payload
+
+        wrapped._astropt3_probe_orig = orig  # type: ignore[attr-defined]
+        cls._cat_file = wrapped
+        # AsyncFileSystem.__init__ binds self.cat_file onto cached instances; rebind them too.
+        for inst in list(getattr(cls, "_cache", {}).values()):
+            if isinstance(inst, cls):
+                inst.cat_file = sync_wrapper(inst._cat_file, obj=inst)
+
     hooked = False
 
     try:
@@ -162,27 +209,8 @@ def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
     except ImportError:
         pass
     else:
-        orig_hf_fetch = _unwrap_probe(HfFileSystemFile._fetch_range)
-        orig_hf_read = _unwrap_probe(HfFileSystemStreamFile.read)
-
-        @wraps(orig_hf_fetch)
-        def hf_fetch_range(self, start: int, end: int) -> bytes:
-            began, clock = time.time(), time.perf_counter()
-            payload = orig_hf_fetch(self, start, end)
-            record_path(str(getattr(self, "path", "")), payload, start, began, clock)
-            return payload
-
-        @wraps(orig_hf_read)
-        def hf_read(self, length=-1):
-            began, clock, start = time.time(), time.perf_counter(), self.loc
-            payload = orig_hf_read(self, length)
-            record_path(str(getattr(self, "path", "")), payload, start, began, clock)
-            return payload
-
-        hf_fetch_range._astropt3_probe_orig = orig_hf_fetch  # type: ignore[attr-defined]
-        hf_read._astropt3_probe_orig = orig_hf_read  # type: ignore[attr-defined]
-        HfFileSystemFile._fetch_range = hf_fetch_range
-        HfFileSystemStreamFile.read = hf_read
+        _wrap_fetch(HfFileSystemFile, lambda self: str(getattr(self, "path", "")))
+        _wrap_read(HfFileSystemStreamFile, lambda self: str(getattr(self, "path", "")))
         hooked = True
 
     try:
@@ -190,28 +218,8 @@ def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
     except ImportError:
         pass
     else:
-        orig_s3_fetch = _unwrap_probe(s3fs_core.S3File._fetch_range)
-        orig_s3_cat = _unwrap_probe(s3fs_core.S3FileSystem._cat_file)
-
-        @wraps(orig_s3_fetch)
-        def s3_fetch_range(self, start: int, end: int) -> bytes:
-            began, clock = time.time(), time.perf_counter()
-            payload = orig_s3_fetch(self, start, end)
-            record_path(_s3_path(str(getattr(self, "path", ""))), payload, start, began, clock)
-            return payload
-
-        @wraps(orig_s3_cat)
-        async def s3_cat_file(self, path, version_id=None, start=None, end=None, *args, **kwargs):
-            began, clock = time.time(), time.perf_counter()
-            payload = await orig_s3_cat(self, path, version_id=version_id, start=start, end=end, *args, **kwargs)
-            offset = int(start) if isinstance(start, int) and start >= 0 else 0
-            record_path(_s3_path(str(path)), payload, offset, began, clock)
-            return payload
-
-        s3_fetch_range._astropt3_probe_orig = orig_s3_fetch  # type: ignore[attr-defined]
-        s3_cat_file._astropt3_probe_orig = orig_s3_cat  # type: ignore[attr-defined]
-        s3fs_core.S3File._fetch_range = s3_fetch_range
-        s3fs_core.S3FileSystem._cat_file = s3_cat_file
+        _wrap_fetch(s3fs_core.S3File, lambda self: _s3_path(str(getattr(self, "path", ""))))
+        _wrap_async_cat(s3fs_core.S3FileSystem, lambda p: _s3_path(str(p)), start_arg_idx=1)
         hooked = True
 
     try:
@@ -219,36 +227,10 @@ def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
     except ImportError:
         pass
     else:
-        orig_http_fetch = _unwrap_probe(http_fs.HTTPFile._fetch_range)
-        orig_http_read = _unwrap_probe(http_fs.HTTPStreamFile.read)
-        orig_http_cat = _unwrap_probe(http_fs.HTTPFileSystem._cat_file)
-
-        def http_fetch_range(self, start: int, end: int) -> bytes:
-            began, clock = time.time(), time.perf_counter()
-            payload = orig_http_fetch(self, start, end)
-            record_path(str(getattr(self, "url", getattr(self, "path", ""))), payload, start, began, clock)
-            return payload
-
-        def http_read(self, num=-1):
-            began, clock, start = time.time(), time.perf_counter(), getattr(self, "loc", 0)
-            payload = orig_http_read(self, num)
-            record_path(str(getattr(self, "url", getattr(self, "path", ""))), payload, start, began, clock)
-            return payload
-
-        @wraps(orig_http_cat)
-        async def http_cat_file(self, url, start=None, end=None, **kwargs):
-            began, clock = time.time(), time.perf_counter()
-            payload = await orig_http_cat(self, url, start=start, end=end, **kwargs)
-            offset = int(start) if isinstance(start, int) and start >= 0 else 0
-            record_path(str(url), payload, offset, began, clock)
-            return payload
-
-        http_fetch_range._astropt3_probe_orig = orig_http_fetch  # type: ignore[attr-defined]
-        http_read._astropt3_probe_orig = orig_http_read  # type: ignore[attr-defined]
-        http_cat_file._astropt3_probe_orig = orig_http_cat  # type: ignore[attr-defined]
-        http_fs.HTTPFile._fetch_range = http_fetch_range
-        http_fs.HTTPStreamFile.read = http_read
-        http_fs.HTTPFileSystem._cat_file = http_cat_file
+        http_path = lambda self: str(getattr(self, "url", getattr(self, "path", "")))
+        _wrap_fetch(http_fs.HTTPFile, http_path)
+        _wrap_read(http_fs.HTTPStreamFile, http_path)
+        _wrap_async_cat(http_fs.HTTPFileSystem, lambda u: str(u), start_arg_idx=0)
         hooked = True
 
     if not hooked:

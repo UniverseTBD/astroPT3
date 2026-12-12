@@ -1,72 +1,37 @@
-"""Async sky-tile FITS/ASDF mosaic cutout streamer for cloud-native space archives.
+"""Sky-tile mosaic cutout slicing, Euclid MER downsampling, and async shuffle ring.
 
-Streams Euclid DR1 ``MER`` FITS mosaics (``s3://nasa-irsa-euclid-dr1/dr1/MER/``),
-OpenUniverse2024 Roman testbed FITS coadds, and Roman WFI Level-3 ASDF mosaics
-without pre-cutting postage stamps on disk.
-
-Key properties:
-- **Byte hygiene:** range-reads only the science plane (skipping auxiliary FITS
-  planes/extensions and ASDF ``err``/``dq``/``weight``/``context`` blocks) and
-  coalesces row-strips when objects occupy a subset of a tile.
-- **Euclid MER NIR downsampling:** 3x3 flux-conserving sums bring ``Y/J/H`` from
-  MER's resampled ``0.10"/pix`` grid back to native NISP ``0.30"/pix`` (``~29"``
-  FOV matching LegacySurvey at ``96x96``).
-- **Spatial decorrelation & latency hiding:** prefetches tiles asynchronously
-  into a ``4-8`` tile in-RAM cutout shuffle ring and exposes an optional bounded
-  local read-through file cache for ``$SCRATCH``/NVMe amortization.
+Streams Euclid DR1 ``MER`` FITS mosaics (``s3://nasa-irsa-euclid-dr1/dr1/MER/``)
+and OpenUniverse2024 Roman testbed FITS coadds without pre-cutting postage stamps
+on disk. Low-level FITS/cache I/O lives in :mod:`.mosaic_io`.
 """
 
 from __future__ import annotations
 
-import bz2
-import gzip
-import hashlib
-import io
-import os
-import struct
 import threading
-import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import fsspec
 import numpy as np
-import yaml
-from astropy.io import fits
-from astropy.wcs import WCS
 
 from .band_registry import BAND_REGISTRY
-from .hf_listing import default_storage_options
-
-_FITS_BLOCK = 2880
-_DEFAULT_CHUNK_BYTES = 32 * 1024 * 1024
-_DEFAULT_MAX_GAP_ROWS = 256
-_DEFAULT_CONCURRENCY = 8
-
-_BITPIX_TO_DTYPE: dict[int, str] = {
-    8: "u1",
-    16: ">i2",
-    32: ">i4",
-    -32: ">f4",
-    -64: ">f8",
-}
-
-_ASDF_BLOCK_MAGIC = b"\xd3BLK"
-_ASDF_DATATYPES: dict[str, str] = {
-    "int8": "i1",
-    "uint8": "u1",
-    "int16": "i2",
-    "uint16": "u2",
-    "int32": "i4",
-    "uint32": "u4",
-    "int64": "i8",
-    "uint64": "u8",
-    "float32": "f4",
-    "float64": "f8",
-}
+from .mosaic_io import (
+    DEFAULT_CHUNK_BYTES as _DEFAULT_CHUNK_BYTES,
+    DEFAULT_CONCURRENCY as _DEFAULT_CONCURRENCY,
+    DEFAULT_MAX_GAP_ROWS as _DEFAULT_MAX_GAP_ROWS,
+    BoundedFileCache,
+    MosaicPlaneInfo,
+    merge_row_spans,
+    open_fs_and_path,
+    read_byte_range,
+    read_decoded_row_block,
+    read_fits_plane_info,
+    read_fits_science_strips,
+    read_gzip_fits_plane,
+)
 
 # Euclid MER resamples NISP Y/J/H onto VIS's 0.10"/pix grid; 3x3 flux sum restores native 0.30"/pix.
 EUCLID_MER_BANDS = ("euclid-vis", "euclid-y", "euclid-j", "euclid-h")
@@ -82,593 +47,25 @@ _EUCLID_MER_PATTERNS: dict[str, tuple[str, str]] = {
     "euclid-j": ("NISP", "BGSUB-MOSAIC-NIR-J"),
     "euclid-h": ("NISP", "BGSUB-MOSAIC-NIR-H"),
 }
-_SCIENCE_EXTNAMES = frozenset({"", "SCI", "SCIENCE", "DATA", "IMAGE"})
 
-
-# -- optional bounded local read-through cache ($SCRATCH / NVMe) --------------
-
-
-class BoundedFileCache:
-    """Thread- and multi-process-safe LRU read-through disk cache with a byte cap."""
-
-    def __init__(self, directory: str | Path, max_bytes: int):
-        if max_bytes < 1:
-            raise ValueError("cache_max_bytes must be a positive integer when cache_dir is set")
-        self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self.max_bytes = int(max_bytes)
-        self._lock = threading.Lock()
-
-    @staticmethod
-    def key_for(uri: str, tag: str) -> str:
-        return hashlib.sha256(f"{uri}|{tag}".encode()).hexdigest()
-
-    def _entry_path(self, key: str) -> Path:
-        return self.directory / f"{key}.bin"
-
-    def get(self, key: str) -> bytes | None:
-        path = self._entry_path(key)
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError:
-            return None
-        try:
-            os.utime(path, None)
-        except OSError:
-            pass
-        return data
-
-    def put(self, key: str, data: bytes) -> None:
-        if len(data) > self.max_bytes:
-            return
-        path = self._entry_path(key)
-        tmp = self.directory / f".{key}.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-        self._evict(keep=path.name)
-
-    def _evict(self, *, keep: str) -> None:
-        with self._lock:
-            entries: list[tuple[float, int, Path]] = []
-            total = 0
-            for child in self.directory.iterdir():
-                if child.name.startswith(".") or not child.name.endswith(".bin"):
-                    continue
-                try:
-                    stat = child.stat()
-                except FileNotFoundError:
-                    continue
-                entries.append((stat.st_mtime, stat.st_size, child))
-                total += stat.st_size
-            if total <= self.max_bytes:
-                return
-            entries.sort(key=lambda item: item[0])
-            for _, size, child in entries:
-                if total <= self.max_bytes:
-                    break
-                if child.name == keep:
-                    continue
-                try:
-                    child.unlink()
-                    total -= size
-                except FileNotFoundError:
-                    continue
-
-
-# -- fsspec helpers and concurrent chunked range-reads ------------------------
-
-
-def open_fs_and_path(
-    uri: str, storage_options: Mapping[str, Any] | None = None
-) -> tuple[fsspec.AbstractFileSystem, str]:
-    """Return ``(filesystem, path_within_fs)`` with anonymous S3 defaults."""
-    opts = default_storage_options(uri, storage_options)
-    fs, path = fsspec.core.url_to_fs(uri, **opts)
-    return fs, path
-
-
-def read_byte_range(
-    fs: fsspec.AbstractFileSystem,
-    path: str,
-    start: int,
-    end: int,
-    *,
-    chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
-    max_concurrency: int = _DEFAULT_CONCURRENCY,
-    cache: BoundedFileCache | None = None,
-    cache_uri: str | None = None,
-) -> bytes:
-    """Read ``[start, end)`` concurrently in bounded chunks through ``fs.cat_file``."""
-    if end <= start:
-        return b""
-    cache_key = None
-    if cache is not None:
-        cache_key = cache.key_for(cache_uri or path, f"{start}:{end}")
-        if (cached := cache.get(cache_key)) is not None:
-            return cached
-
-    if chunk_bytes <= 0 or (end - start) <= chunk_bytes or max_concurrency <= 1:
-        data = bytes(fs.cat_file(path, start=start, end=end))
-    else:
-        spans = [
-            (offset, min(offset + chunk_bytes, end))
-            for offset in range(start, end, chunk_bytes)
-        ]
-        workers = min(max_concurrency, len(spans))
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mosaic-range") as pool:
-            parts = list(pool.map(lambda span: fs.cat_file(path, start=span[0], end=span[1]), spans))
-        data = b"".join(parts)
-
-    if cache is not None and cache_key is not None:
-        cache.put(cache_key, data)
-    return data
-
-
-def merge_row_spans(
-    spans: Sequence[tuple[int, int]], *, height: int, max_gap_rows: int = _DEFAULT_MAX_GAP_ROWS
-) -> list[tuple[int, int]]:
-    """Clamp and coalesce row intervals ``[y0, y1)`` within ``max_gap_rows``."""
-    clamped = sorted((max(0, y0), min(height, y1)) for y0, y1 in spans if y1 > 0 and y0 < height)
-    if not clamped:
-        return []
-    merged = [clamped[0]]
-    for y0, y1 in clamped[1:]:
-        prev_y0, prev_y1 = merged[-1]
-        if y0 - prev_y1 <= max_gap_rows:
-            merged[-1] = (prev_y0, max(prev_y1, y1))
-        else:
-            merged.append((y0, y1))
-    return merged
-
-
-# -- selective FITS science-plane reader --------------------------------------
-
-
-@dataclass(frozen=True)
-class MosaicPlaneInfo:
-    """Metadata needed to project sky coordinates and range-read a 2D science plane."""
-
-    width: int
-    height: int
-    dtype: np.dtype
-    data_offset: int
-    wcs: Any  # astropy.wcs.WCS or callable object with world_to_pixel_values(ra, dec)
-    bscale: float = 1.0
-    bzero: float = 0.0
-    magzero: float | None = None
-    compressed_format: str | None = None  # None for raw uncompressed plane; e.g. 'fits.gz', 'zlib', 'bzp2', 'lz4 '
-    compressed_size: int | None = None
-    extra_meta: dict[str, Any] | None = None
-
-
-def _parse_fits_header_at(fs: fsspec.AbstractFileSystem, path: str, offset: int) -> tuple[fits.Header, int]:
-    """Read only the 2880-byte-aligned FITS header starting at ``offset``."""
-    raw = bytearray()
-    step = 4 * _FITS_BLOCK
-    pos = offset
-    while True:
-        chunk = bytes(fs.cat_file(path, start=pos, end=pos + step))
-        if not chunk:
-            raise ValueError(f"truncated FITS header at byte {offset} in {path!r}")
-        raw.extend(chunk)
-        # Scan 80-byte cards for END marker.
-        end_pos = -1
-        for i in range(0, len(raw) - 79, 80):
-            if raw[i : i + 4] == b"END " and raw[i + 4 : i + 80] == b" " * 76:
-                end_pos = i
-                break
-        if end_pos >= 0:
-            header_bytes = ((end_pos + 80 + _FITS_BLOCK - 1) // _FITS_BLOCK) * _FITS_BLOCK
-            if len(raw) < header_bytes:
-                raw.extend(fs.cat_file(path, start=offset + len(raw), end=offset + header_bytes))
-            hdr = fits.Header.fromstring(bytes(raw[:header_bytes]).decode("ascii", errors="replace"))
-            return hdr, offset + header_bytes
-        pos += len(chunk)
-        if pos - offset > 4 * 1024 * 1024:
-            raise ValueError(f"FITS header exceeds 4 MiB without END card in {path!r}")
-
-
-def _fits_hdu_data_bytes(hdr: fits.Header) -> int:
-    naxis = int(hdr.get("NAXIS", 0))
-    if naxis == 0:
-        return 0
-    bitpix = abs(int(hdr["BITPIX"])) // 8
-    nelem = 1
-    for axis in range(1, naxis + 1):
-        nelem *= int(hdr[f"NAXIS{axis}"])
-    pcount = int(hdr.get("PCOUNT", 0))
-    gcount = int(hdr.get("GCOUNT", 1))
-    total = bitpix * gcount * (pcount + nelem)
-    return ((total + _FITS_BLOCK - 1) // _FITS_BLOCK) * _FITS_BLOCK
-
-
-def read_fits_plane_info(fs: fsspec.AbstractFileSystem, path: str) -> MosaicPlaneInfo:
-    """Range-read only FITS header blocks to locate the 2D science image plane."""
-    if path.endswith(".gz"):
-        return MosaicPlaneInfo(
-            width=0, height=0, dtype=np.dtype("float32"), data_offset=0, wcs=None, compressed_format="fits.gz"
-        )
-    offset = 0
-    file_size = int(fs.size(path))
-    while offset < file_size:
-        hdr, data_offset = _parse_fits_header_at(fs, path, offset)
-        naxis = int(hdr.get("NAXIS", 0))
-        extname = str(hdr.get("EXTNAME", "")).strip().upper()
-        xtension = str(hdr.get("XTENSION", "IMAGE")).strip().upper()
-        if naxis >= 2 and xtension == "IMAGE" and extname in _SCIENCE_EXTNAMES:
-            bitpix = int(hdr["BITPIX"])
-            if bitpix not in _BITPIX_TO_DTYPE:
-                raise ValueError(f"unsupported FITS BITPIX={bitpix} in {path!r}")
-            magzero = float(hdr["MAGZERO"]) if "MAGZERO" in hdr else None
-            return MosaicPlaneInfo(
-                width=int(hdr["NAXIS1"]),
-                height=int(hdr["NAXIS2"]),
-                dtype=np.dtype(_BITPIX_TO_DTYPE[bitpix]),
-                data_offset=data_offset,
-                wcs=WCS(hdr, naxis=2),
-                bscale=float(hdr.get("BSCALE", 1.0)),
-                bzero=float(hdr.get("BZERO", 0.0)),
-                magzero=magzero,
-            )
-        offset = data_offset + _fits_hdu_data_bytes(hdr)
-    raise ValueError(f"no 2D science image HDU found in {path!r}")
-
-
-def _decode_plane_buffer(
-    buf: bytes, height: int, width: int, dtype: np.dtype, *, bscale: float = 1.0, bzero: float = 0.0
-) -> np.ndarray:
-    arr = np.frombuffer(buf, dtype=dtype, count=height * width).reshape(height, width).astype(np.float32)
-    if bscale != 1.0 or bzero != 0.0:
-        arr = arr * np.float32(bscale) + np.float32(bzero)
-    return arr
-
-
-def _read_decoded_row_block(
-    fs: fsspec.AbstractFileSystem,
-    path: str,
-    info: MosaicPlaneInfo,
-    y0: int,
-    y1: int,
-    *,
-    cache: BoundedFileCache | None = None,
-    cache_uri: str | None = None,
-    chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
-    max_concurrency: int = _DEFAULT_CONCURRENCY,
-) -> np.ndarray:
-    """Fetch rows ``[y0, y1)`` directly into one preallocated float32 array (no 3x bytes copy)."""
-    nrows = y1 - y0
-    out = np.empty((nrows, info.width), dtype=np.float32)
-    if nrows <= 0:
-        return out
-    row_bytes = info.width * info.dtype.itemsize
-    rows_per_chunk = nrows if chunk_bytes <= 0 else max(1, chunk_bytes // max(row_bytes, 1))
-    scale_needed = info.bscale != 1.0 or info.bzero != 0.0
-    bscale, bzero = np.float32(info.bscale), np.float32(info.bzero)
-
-    def fetch_and_decode(span: tuple[int, int]) -> None:
-        r0, r1 = span
-        start = info.data_offset + (y0 + r0) * row_bytes
-        end = info.data_offset + (y0 + r1) * row_bytes
-        buf = read_byte_range(
-            fs, path, start, end,
-            chunk_bytes=0, max_concurrency=1,
-            cache=cache, cache_uri=cache_uri,
-        )
-        arr = np.frombuffer(buf, dtype=info.dtype, count=(r1 - r0) * info.width).reshape(r1 - r0, info.width)
-        if scale_needed:
-            out[r0:r1] = arr.astype(np.float32) * bscale + bzero
-        else:
-            out[r0:r1] = arr
-
-    spans = [(r, min(r + rows_per_chunk, nrows)) for r in range(0, nrows, rows_per_chunk)]
-    if len(spans) == 1 or max_concurrency <= 1:
-        for span in spans:
-            fetch_and_decode(span)
-    else:
-        with ThreadPoolExecutor(max_workers=min(max_concurrency, len(spans)), thread_name_prefix="mosaic-range") as pool:
-            list(pool.map(fetch_and_decode, spans))
-    return out
-
-
-def read_fits_science_strips(
-    fs: fsspec.AbstractFileSystem,
-    path: str,
-    info: MosaicPlaneInfo,
-    row_spans: Sequence[tuple[int, int]],
-    *,
-    cache: BoundedFileCache | None = None,
-    cache_uri: str | None = None,
-    chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
-    max_concurrency: int = _DEFAULT_CONCURRENCY,
-    max_gap_rows: int = _DEFAULT_MAX_GAP_ROWS,
-) -> list[tuple[int, int, np.ndarray]]:
-    """Range-read only the requested row strips of a FITS science plane."""
-    merged = merge_row_spans(row_spans, height=info.height, max_gap_rows=max_gap_rows)
-    if not merged:
-        return []
-    return [
-        (
-            y0,
-            y1,
-            _read_decoded_row_block(
-                fs, path, info, y0, y1,
-                cache=cache, cache_uri=cache_uri,
-                chunk_bytes=chunk_bytes, max_concurrency=max_concurrency,
-            ),
-        )
-        for y0, y1 in merged
-    ]
-
-
-def read_gzip_fits_plane(
-    fs: fsspec.AbstractFileSystem,
-    path: str,
-    *,
-    cache: BoundedFileCache | None = None,
-    cache_uri: str | None = None,
-) -> tuple[MosaicPlaneInfo, np.ndarray]:
-    """Fallback reader for gzip-compressed FITS (e.g. OpenUniverse2024 single-exposure frames)."""
-    file_size = int(fs.size(path))
-    raw = read_byte_range(fs, path, 0, file_size, cache=cache, cache_uri=cache_uri)
-    with fits.open(io.BytesIO(gzip.decompress(raw)), memmap=False) as hdul:
-        target = next(
-            (hdu for hdu in hdul if hdu.data is not None and hdu.data.ndim >= 2
-             and str(hdu.header.get("EXTNAME", "")).strip().upper() in _SCIENCE_EXTNAMES),
-            None,
-        )
-        if target is None:
-            raise ValueError(f"no 2D science HDU found in compressed FITS {path!r}")
-        data = np.asarray(target.data, dtype=np.float32)
-        while data.ndim > 2:
-            data = data[0]
-        hdr = target.header
-        magzero = float(hdr["MAGZERO"]) if "MAGZERO" in hdr else None
-        info = MosaicPlaneInfo(
-            width=data.shape[1],
-            height=data.shape[0],
-            dtype=np.dtype("float32"),
-            data_offset=0,
-            wcs=WCS(hdr, naxis=2),
-            magzero=magzero,
-        )
-        return info, data
-
-
-# -- selective ASDF science-block reader (Roman WFI L3 readiness) -------------
-
-
-class _AsdfTreeLoader(yaml.SafeLoader):
-    """YAML loader that parses ASDF custom-tagged nodes into plain Python containers."""
-
-
-def _asdf_multi_constructor(loader: yaml.SafeLoader, tag_suffix: str, node: yaml.Node) -> Any:
-    if isinstance(node, yaml.MappingNode):
-        val = loader.construct_mapping(node, deep=True)
-        val["_asdf_tag"] = tag_suffix
-        return val
-    if isinstance(node, yaml.SequenceNode):
-        return loader.construct_sequence(node, deep=True)
-    return loader.construct_scalar(node)
-
-
-_AsdfTreeLoader.add_multi_constructor("", _asdf_multi_constructor)
-
-
-def _read_asdf_yaml_tree(fs: fsspec.AbstractFileSystem, path: str, file_size: int) -> tuple[dict[str, Any], int]:
-    """Range-read only the leading ASDF YAML header tree without touching binary blocks."""
-    raw = bytearray()
-    step = 64 * 1024
-    pos = 0
-    while pos < file_size:
-        end = min(file_size, pos + step)
-        chunk = bytes(fs.cat_file(path, start=pos, end=end))
-        if not chunk:
-            break
-        raw.extend(chunk)
-        for marker in (b"\n...\n", b"\n...\r\n", b"\r\n...\r\n"):
-            idx = raw.find(marker)
-            if idx >= 0:
-                tree_end = idx + len(marker)
-                tree = yaml.load(bytes(raw[: idx + 4]).decode("utf-8"), Loader=_AsdfTreeLoader)
-                if not isinstance(tree, dict):
-                    raise ValueError(f"invalid ASDF root tree in {path!r}")
-                return tree, tree_end
-        pos = end
-        if pos > 8 * 1024 * 1024:
-            raise ValueError(f"ASDF YAML header exceeds 8 MiB in {path!r}")
-    raise ValueError(f"ASDF YAML end marker '...' not found in {path!r}")
-
-
-def _read_asdf_block_offset(
-    fs: fsspec.AbstractFileSystem, path: str, file_size: int, tree_end: int, block_index: int
-) -> int:
-    """Locate ``block_index`` via the trailing ``#ASDF BLOCK INDEX`` or O(blocks) header hops."""
-    tail_start = max(tree_end, file_size - 16 * 1024)
-    tail = bytes(fs.cat_file(path, start=tail_start, end=file_size))
-    marker = b"#ASDF BLOCK INDEX"
-    if (idx := tail.find(marker)) >= 0:
-        index_yaml = tail[idx:].decode("utf-8", errors="replace")
-        offsets = yaml.safe_load(index_yaml)
-        if isinstance(offsets, list) and 0 <= block_index < len(offsets):
-            return int(offsets[block_index])
-
-    # Fallback: skip non-target blocks by reading only each block's 54-byte header.
-    pos = tree_end
-    # Advance to the first block magic (tolerate small padding between YAML and block 0).
-    probe = bytes(fs.cat_file(path, start=pos, end=min(file_size, pos + 4096)))
-    magic_at = probe.find(_ASDF_BLOCK_MAGIC)
-    if magic_at < 0:
-        raise ValueError(f"no ASDF binary block found after YAML tree in {path!r}")
-    pos += magic_at
-    for current in range(block_index + 1):
-        if current == block_index:
-            return pos
-        hdr = bytes(fs.cat_file(path, start=pos, end=pos + 54))
-        if len(hdr) < 54 or hdr[:4] != _ASDF_BLOCK_MAGIC:
-            raise ValueError(f"corrupt ASDF block header at byte {pos} in {path!r}")
-        header_size = struct.unpack(">H", hdr[4:6])[0]
-        allocated_size = struct.unpack(">Q", hdr[14:22])[0]
-        pos += 6 + header_size + allocated_size
-    raise ValueError(f"ASDF block index {block_index} out of range in {path!r}")
-
-
-def _extract_asdf_wcs(tree: dict[str, Any]) -> Any:
-    """Extract a sky-to-pixel WCS projector from Roman/generic ASDF metadata."""
-    roman = tree.get("roman") if isinstance(tree.get("roman"), dict) else {}
-    meta = roman.get("meta") if isinstance(roman.get("meta"), dict) else tree.get("meta", {})
-    if not isinstance(meta, dict):
-        meta = {}
-    wcsinfo = meta.get("wcsinfo") if isinstance(meta.get("wcsinfo"), dict) else None
-    fits_wcs = meta.get("wcs_fits") if isinstance(meta.get("wcs_fits"), dict) else None
-    raw_wcs = meta.get("wcs") if isinstance(meta.get("wcs"), dict) else tree.get("wcs")
-
-    # 1. Explicit FITS-WCS mapping (common in synthetic/Roman preview headers and wcsinfo).
-    for candidate in (fits_wcs, wcsinfo, raw_wcs):
-        if not isinstance(candidate, dict):
-            continue
-        upper = {str(k).upper(): v for k, v in candidate.items()}
-        if "CRVAL1" in upper and "CRVAL2" in upper and "CRPIX1" in upper and "CRPIX2" in upper:
-            hdr = fits.Header()
-            for key in (
-                "CTYPE1", "CTYPE2", "CUNIT1", "CUNIT2", "CRVAL1", "CRVAL2",
-                "CRPIX1", "CRPIX2", "CD1_1", "CD1_2", "CD2_1", "CD2_2",
-                "CDELT1", "CDELT2", "PC1_1", "PC1_2", "PC2_1", "PC2_2",
-                "RADESYS", "LONPOLE", "LATPOLE",
-            ):
-                if key in upper and upper[key] is not None:
-                    hdr[key] = upper[key]
-            hdr.setdefault("CTYPE1", "RA---TAN")
-            hdr.setdefault("CTYPE2", "DEC--TAN")
-            return WCS(hdr)
-        # Roman wcsinfo shorthand: ra_ref, dec_ref, pixel_scale / cdelt, crpix.
-        if "RA_REF" in upper and "DEC_REF" in upper:
-            scale_deg = float(upper.get("PIXEL_SCALE", 0.11 / 3600.0))
-            if scale_deg > 1e-3:  # arcsec -> deg
-                scale_deg /= 3600.0
-            hdr = fits.Header({
-                "CTYPE1": "RA---TAN",
-                "CTYPE2": "DEC--TAN",
-                "CRVAL1": float(upper["RA_REF"]),
-                "CRVAL2": float(upper["DEC_REF"]),
-                "CRPIX1": float(upper.get("CRPIX1", upper.get("X_REF", 1.0))),
-                "CRPIX2": float(upper.get("CRPIX2", upper.get("Y_REF", 1.0))),
-                "CD1_1": float(upper.get("CD1_1", -scale_deg)),
-                "CD1_2": float(upper.get("CD1_2", 0.0)),
-                "CD2_1": float(upper.get("CD2_1", 0.0)),
-                "CD2_2": float(upper.get("CD2_2", scale_deg)),
-            })
-            return WCS(hdr)
-    return None
-
-
-def read_asdf_plane_info(
-    fs: fsspec.AbstractFileSystem,
-    path: str,
-    *,
-    array_path: Sequence[str] = ("roman", "data"),
-) -> MosaicPlaneInfo:
-    """Range-read only ASDF YAML metadata + target block header (zero non-science block reads)."""
-    file_size = int(fs.size(path))
-    tree, tree_end = _read_asdf_yaml_tree(fs, path, file_size)
-
-    # Walk array_path (default roman.data, falling back to top-level data).
-    node: Any = tree
-    for key in array_path:
-        node = node.get(key) if isinstance(node, dict) else None
-    if not isinstance(node, dict) or "source" not in node:
-        node = tree.get("data")
-    if not isinstance(node, dict) or "source" not in node:
-        raise ValueError(f"ASDF science ndarray not found at {'.'.join(array_path)!r} or 'data' in {path!r}")
-
-    source_idx = int(node["source"])
-    shape = [int(dim) for dim in node["shape"]]
-    if len(shape) < 2:
-        raise ValueError(f"ASDF science array must be >=2D, got shape={shape} in {path!r}")
-    height, width = shape[-2], shape[-1]
-    dt_name = str(node["datatype"])
-    if dt_name not in _ASDF_DATATYPES:
-        raise ValueError(f"unsupported ASDF datatype {dt_name!r} in {path!r}")
-    endian = "<" if str(node.get("byteorder", "little")) == "little" else ">"
-    dtype = np.dtype(endian + _ASDF_DATATYPES[dt_name])
-    array_offset = int(node.get("offset", 0))
-
-    block_offset = _read_asdf_block_offset(fs, path, file_size, tree_end, source_idx)
-    bhdr = bytes(fs.cat_file(path, start=block_offset, end=block_offset + 54))
-    if len(bhdr) < 54 or bhdr[:4] != _ASDF_BLOCK_MAGIC:
-        raise ValueError(f"invalid ASDF block header at byte {block_offset} in {path!r}")
-    header_size = struct.unpack(">H", bhdr[4:6])[0]
-    compression_raw = bhdr[10:14]
-    used_size = struct.unpack(">Q", bhdr[22:30])[0]
-    compression = None if compression_raw == b"\x00\x00\x00\x00" else compression_raw.decode("ascii").strip("\x00 ")
-
-    roman_meta = tree.get("roman", {}).get("meta", {}) if isinstance(tree.get("roman"), dict) else tree.get("meta", {})
-    phot = roman_meta.get("photometry", {}) if isinstance(roman_meta, dict) else {}
-    magzero = float(phot["magzero"]) if isinstance(phot, dict) and "magzero" in phot else None
-    wcs = _extract_asdf_wcs(tree)
-
-    return MosaicPlaneInfo(
-        width=width,
-        height=height,
-        dtype=dtype,
-        data_offset=block_offset + 6 + header_size + array_offset,
-        wcs=wcs,
-        magzero=magzero,
-        compressed_format=compression,
-        compressed_size=int(used_size),
-        extra_meta=roman_meta if isinstance(roman_meta, dict) else None,
-    )
-
-
-def read_asdf_science_strips(
-    fs: fsspec.AbstractFileSystem,
-    path: str,
-    info: MosaicPlaneInfo,
-    row_spans: Sequence[tuple[int, int]],
-    *,
-    cache: BoundedFileCache | None = None,
-    cache_uri: str | None = None,
-    chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
-    max_concurrency: int = _DEFAULT_CONCURRENCY,
-    max_gap_rows: int = _DEFAULT_MAX_GAP_ROWS,
-) -> list[tuple[int, int, np.ndarray]]:
-    """Range-read only the science array block (or uncompressed row strips) of an ASDF file."""
-    if not row_spans:
-        return []
-    if info.compressed_format is None:
-        return read_fits_science_strips(
-            fs, path, info, row_spans,
-            cache=cache, cache_uri=cache_uri,
-            chunk_bytes=chunk_bytes, max_concurrency=max_concurrency,
-            max_gap_rows=max_gap_rows,
-        )
-    assert info.compressed_size is not None
-    raw = read_byte_range(
-        fs, path, info.data_offset, info.data_offset + info.compressed_size,
-        chunk_bytes=chunk_bytes, max_concurrency=max_concurrency,
-        cache=cache, cache_uri=cache_uri,
-    )
-    codec = info.compressed_format.lower()
-    if codec == "zlib":
-        payload = zlib.decompress(raw)
-    elif codec == "bzp2":
-        payload = bz2.decompress(raw)
-    elif codec == "lz4":
-        import lz4.block
-
-        expected = info.height * info.width * info.dtype.itemsize
-        payload = lz4.block.decompress(raw, uncompressed_size=expected)
-    else:
-        raise ValueError(f"unsupported ASDF block compression {info.compressed_format!r} in {path!r}")
-    plane = _decode_plane_buffer(payload, info.height, info.width, info.dtype)
-    return [(0, info.height, plane)]
-
-
-def read_mosaic_plane_info(
-    fs: fsspec.AbstractFileSystem, path: str, *, array_path: Sequence[str] = ("roman", "data")
-) -> MosaicPlaneInfo:
-    if path.endswith(".asdf"):
-        return read_asdf_plane_info(fs, path, array_path=array_path)
-    return read_fits_plane_info(fs, path)
+__all__ = [
+    "BoundedFileCache",
+    "EUCLID_MER_BANDS",
+    "EUCLID_MER_DOWNSAMPLE",
+    "MosaicPlaneInfo",
+    "TileMosaicResolver",
+    "TileShuffleRing",
+    "downsample_flux_sum",
+    "merge_row_spans",
+    "normalize_mosaic_config",
+    "open_fs_and_path",
+    "open_mosaic_stream",
+    "read_byte_range",
+    "read_fits_plane_info",
+    "read_fits_science_strips",
+    "read_gzip_fits_plane",
+    "slice_mosaic_cutouts",
+]
 
 
 # -- cutout slicing and Euclid MER 3x3 NIR downsampling -----------------------
@@ -720,7 +117,6 @@ def _slice_band_from_strips(
     for idx in range(n):
         x0, x1 = int(ix[idx]) - half, int(ix[idx]) - half + raw_size
         y0, y1 = int(iy[idx]) - half, int(iy[idx]) - half + raw_size
-        # Find the strip covering [max(0, y0), min(height, y1)).
         cy0, cy1 = max(0, y0), min(height, y1)
         cx0, cx1 = max(0, x0), min(width, x1)
         if cy0 >= cy1 or cx0 >= cx1:
@@ -763,14 +159,15 @@ def _slice_band_streaming(
     chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
     max_concurrency: int = _DEFAULT_CONCURRENCY,
     max_gap_rows: int = _DEFAULT_MAX_GAP_ROWS,
+    stop_event: threading.Event | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Stream uncompressed FITS/ASDF row windows in bounded RAM without overlapping reads."""
+    """Stream uncompressed FITS row windows in bounded RAM without overlapping reads."""
     raw_size = cutout_size * downsample
     half = raw_size // 2
     n = len(px)
     flux_out = np.zeros((n, cutout_size, cutout_size), dtype=np.float32)
     mask_out = np.ones((n, cutout_size, cutout_size), dtype=bool)
-    if n == 0:
+    if n == 0 or (stop_event is not None and stop_event.is_set()):
         return flux_out, mask_out
 
     iy = np.rint(py).astype(np.int64)
@@ -791,12 +188,23 @@ def _slice_band_streaming(
         carry_y0 = strip_y0
         pos = strip_y0
         while pos < strip_y1:
+            if stop_event is not None and stop_event.is_set():
+                return flux_out, mask_out
             next_pos = min(strip_y1, pos + window_rows)
-            block = _read_decoded_row_block(
-                fs, path, info, pos, next_pos,
-                cache=cache, cache_uri=cache_uri,
-                chunk_bytes=chunk_bytes, max_concurrency=max_concurrency,
+            block = read_decoded_row_block(
+                fs,
+                path,
+                info,
+                pos,
+                next_pos,
+                cache=cache,
+                cache_uri=cache_uri,
+                chunk_bytes=chunk_bytes,
+                max_concurrency=max_concurrency,
+                stop_event=stop_event,
             )
+            if stop_event is not None and stop_event.is_set():
+                return flux_out, mask_out
             if carry is not None:
                 buf = np.concatenate((carry, block), axis=0)
                 buf_y0, buf_y1 = carry_y0, next_pos
@@ -807,9 +215,14 @@ def _slice_band_streaming(
             ready = np.flatnonzero((~sliced) & (cy0 >= buf_y0) & (cy1 <= buf_y1) & (cy1 > cy0))
             if ready.size:
                 sub_flux, sub_mask = _slice_band_from_strips(
-                    [(buf_y0, buf_y1, buf)], px[ready], py[ready],
-                    width=info.width, height=info.height,
-                    cutout_size=cutout_size, downsample=downsample, zp_scale=zp_scale,
+                    [(buf_y0, buf_y1, buf)],
+                    px[ready],
+                    py[ready],
+                    width=info.width,
+                    height=info.height,
+                    cutout_size=cutout_size,
+                    downsample=downsample,
+                    zp_scale=zp_scale,
                 )
                 flux_out[ready] = sub_flux
                 mask_out[ready] = sub_mask
@@ -838,20 +251,21 @@ def slice_mosaic_cutouts(
     max_concurrency: int = _DEFAULT_CONCURRENCY,
     max_gap_rows: int = _DEFAULT_MAX_GAP_ROWS,
     min_valid_fraction: float = 0.5,
-    array_path: Sequence[str] = ("roman", "data"),
+    stop_event: threading.Event | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
     """Fetch only required science strips for ``band_uris`` and slice ``96x96`` cutouts.
 
     Returns ``(kept_indices, flux[K, C, S, S], fill_mask[K, C, S, S], bands)``.
     """
     bands = list(band_uris.keys())
-    if not bands or len(ra) == 0:
-        return (
-            np.empty(0, dtype=np.int64),
-            np.empty((0, len(bands), cutout_size, cutout_size), dtype=np.float32),
-            np.empty((0, len(bands), cutout_size, cutout_size), dtype=bool),
-            bands,
-        )
+    empty = (
+        np.empty(0, dtype=np.int64),
+        np.empty((0, len(bands), cutout_size, cutout_size), dtype=np.float32),
+        np.empty((0, len(bands), cutout_size, cutout_size), dtype=bool),
+        bands,
+    )
+    if not bands or len(ra) == 0 or (stop_event is not None and stop_event.is_set()):
+        return empty
     ra_arr = np.asarray(ra, dtype=np.float64)
     dec_arr = np.asarray(dec, dtype=np.float64)
     ds_map = dict(EUCLID_MER_DOWNSAMPLE)
@@ -864,24 +278,35 @@ def slice_mosaic_cutouts(
     in_bounds = np.ones(n, dtype=bool)
 
     for b_idx, band in enumerate(bands):
+        if stop_event is not None and stop_event.is_set():
+            return empty
         uri = band_uris[band]
         ds = int(ds_map.get(band, 1))
         fs, path = open_fs_and_path(uri, storage_options)
         strips: list[tuple[int, int, np.ndarray]] | None = None
         if path.endswith(".gz"):
-            info, plane = read_gzip_fits_plane(fs, path, cache=cache, cache_uri=uri)
+            info, plane = read_gzip_fits_plane(
+                fs, path, cache=cache, cache_uri=uri, stop_event=stop_event
+            )
             strips = [(0, info.height, plane)]
         else:
-            info = read_mosaic_plane_info(fs, path, array_path=array_path)
+            info = read_fits_plane_info(fs, path)
             if info.wcs is None:
                 raise ValueError(f"mosaic {uri!r} has no readable sky WCS")
 
         px, py = info.wcs.world_to_pixel_values(ra_arr, dec_arr)
         px = np.asarray(px, dtype=np.float64)
         py = np.asarray(py, dtype=np.float64)
-        in_bounds &= np.isfinite(px) & np.isfinite(py) & (px >= 0) & (px < info.width) & (py >= 0) & (py < info.height)
+        in_bounds &= (
+            np.isfinite(px)
+            & np.isfinite(py)
+            & (px >= 0)
+            & (px < info.width)
+            & (py >= 0)
+            & (py < info.height)
+        )
         if not in_bounds.any():
-            continue
+            break
 
         zp_scale = 1.0
         if info.magzero is not None and band in BAND_REGISTRY:
@@ -892,37 +317,38 @@ def slice_mosaic_cutouts(
         active_idx = np.flatnonzero(in_bounds)
         if strips is not None:
             band_flux, band_mask = _slice_band_from_strips(
-                strips, px[active_idx], py[active_idx],
-                width=info.width, height=info.height,
-                cutout_size=cutout_size, downsample=ds, zp_scale=zp_scale,
+                strips,
+                px[active_idx],
+                py[active_idx],
+                width=info.width,
+                height=info.height,
+                cutout_size=cutout_size,
+                downsample=ds,
+                zp_scale=zp_scale,
             )
             del strips
-        elif path.endswith(".asdf") and info.compressed_format is not None:
-            half = (cutout_size * ds) // 2
-            iy = np.rint(py[active_idx]).astype(np.int64)
-            row_spans = [(int(y) - half, int(y) - half + cutout_size * ds) for y in iy]
-            asdf_strips = read_asdf_science_strips(
-                fs, path, info, row_spans,
-                cache=cache, cache_uri=uri, chunk_bytes=chunk_bytes,
-                max_concurrency=max_concurrency, max_gap_rows=max_gap_rows,
-            )
-            band_flux, band_mask = _slice_band_from_strips(
-                asdf_strips, px[active_idx], py[active_idx],
-                width=info.width, height=info.height,
-                cutout_size=cutout_size, downsample=ds, zp_scale=zp_scale,
-            )
-            del asdf_strips
         else:
             band_flux, band_mask = _slice_band_streaming(
-                fs, path, info, px[active_idx], py[active_idx],
-                cutout_size=cutout_size, downsample=ds, zp_scale=zp_scale,
-                cache=cache, cache_uri=uri, chunk_bytes=chunk_bytes,
-                max_concurrency=max_concurrency, max_gap_rows=max_gap_rows,
+                fs,
+                path,
+                info,
+                px[active_idx],
+                py[active_idx],
+                cutout_size=cutout_size,
+                downsample=ds,
+                zp_scale=zp_scale,
+                cache=cache,
+                cache_uri=uri,
+                chunk_bytes=chunk_bytes,
+                max_concurrency=max_concurrency,
+                max_gap_rows=max_gap_rows,
+                stop_event=stop_event,
             )
+            if stop_event is not None and stop_event.is_set():
+                return empty
         flux_cube[active_idx, b_idx] = band_flux
         mask_cube[active_idx, b_idx] = band_mask
 
-    # Keep objects inside footprint with at least min_valid_fraction valid pixels in every band.
     valid_frac = (~mask_cube).mean(axis=(-2, -1))  # (N, C)
     keep = in_bounds & (valid_frac >= min_valid_fraction).all(axis=1)
     kept_idx = np.flatnonzero(keep)
@@ -951,7 +377,12 @@ class TileMosaicResolver:
         self._lock = threading.Lock()
 
     def resolve(self, tile_id: Any, bands: Sequence[str]) -> dict[str, str]:
-        tid = str(int(tile_id)) if isinstance(tile_id, (int, np.integer, float)) and float(tile_id).is_integer() else str(tile_id)
+        if isinstance(tile_id, (int, np.integer)):
+            tid = str(int(tile_id))
+        elif isinstance(tile_id, (float, np.floating)) and float(tile_id).is_integer():
+            tid = str(int(tile_id))
+        else:
+            tid = str(tile_id)
         key = (tid, tuple(bands))
         with self._lock:
             if key in self._cache:
@@ -979,16 +410,18 @@ class TileMosaicResolver:
                 if band not in _EUCLID_MER_PATTERNS:
                     raise ValueError(f"unsupported Euclid MER band {band!r}")
                 sub, pattern = _EUCLID_MER_PATTERNS[band]
-                matches = [
-                    p for p in listings.get(sub, ())
-                    if pattern in p and p.endswith(".fits")
-                ]
+                matches = [p for p in listings.get(sub, ()) if pattern in p and p.endswith(".fits")]
                 if not matches:
                     raise FileNotFoundError(
                         f"missing Euclid MER mosaic for tile={tid} band={band!r} under {self.root}/{tid}/{sub}"
                     )
                 chosen = sorted(matches)[-1]
-                resolved[band] = chosen if "://" in chosen or not scheme else f"{scheme}{chosen.lstrip('/')}"
+                if "://" in chosen or not scheme:
+                    resolved[band] = chosen
+                elif scheme == "file://":
+                    resolved[band] = f"file://{chosen}"
+                else:
+                    resolved[band] = f"{scheme}{chosen.lstrip('/')}"
         else:
             raise ValueError(f"unsupported mosaic layout {self.layout!r}")
         with self._lock:
@@ -996,7 +429,36 @@ class TileMosaicResolver:
         return resolved
 
 
-# -- async multi-tile cutout shuffle ring -------------------------------------
+# -- async multi-tile cutout shuffle ring & deterministic sequential stream ---
+
+
+class _SequentialTileStream:
+    """Deterministic single-threaded tile iterator for fixed-sample validation panels."""
+
+    def __init__(self, tile_tasks: Iterator[tuple[Any, Any]], fetch_fn: Callable[[Any, Any], list[dict]]):
+        self._tasks = tile_tasks
+        self._fetch_fn = fetch_fn
+        self._buffer: list[dict] = []
+        self._pos = 0
+        self._closed = False
+
+    def __iter__(self) -> Iterator[dict]:
+        return self
+
+    def __next__(self) -> dict:
+        if self._closed:
+            raise StopIteration
+        while self._pos >= len(self._buffer):
+            tile_id, payload = next(self._tasks)
+            self._buffer = self._fetch_fn(tile_id, payload)
+            self._pos = 0
+        item = self._buffer[self._pos]
+        self._pos += 1
+        return item
+
+    def close(self) -> None:
+        self._closed = True
+        self._buffer.clear()
 
 
 class TileShuffleRing:
@@ -1016,6 +478,7 @@ class TileShuffleRing:
         prefetch_tiles: int = 2,
         min_initial_tiles: int | None = None,
         seed: int = 0,
+        stop_event: threading.Event | None = None,
     ):
         if ring_tiles < 1:
             raise ValueError("ring_tiles must be >= 1")
@@ -1027,6 +490,7 @@ class TileShuffleRing:
         self._prefetch_tiles = prefetch_tiles
         self._min_initial = ring_tiles if min_initial_tiles is None else max(1, min(min_initial_tiles, ring_tiles))
         self._rng = np.random.default_rng(seed)
+        self._stop = stop_event if stop_event is not None else threading.Event()
         self._pool = ThreadPoolExecutor(max_workers=prefetch_tiles, thread_name_prefix="tile-prefetch")
         self._in_flight: list[Future[list[dict]]] = []
         self._ring: list[list[dict]] = []
@@ -1082,7 +546,6 @@ class TileShuffleRing:
             self._drain_ready(block=False)
             self._submit_up_to_capacity()
             if self._ring:
-                # Choose an active tile proportional to remaining cutouts, then O(1) swap-pop.
                 counts = np.fromiter((len(bucket) for bucket in self._ring), dtype=np.int64, count=len(self._ring))
                 pick = int(self._rng.integers(0, int(counts.sum())))
                 tile_idx = int(np.searchsorted(counts.cumsum(), pick, side="right"))
@@ -1102,11 +565,159 @@ class TileShuffleRing:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            self._stop.set()
             for fut in self._in_flight:
                 fut.cancel()
             self._in_flight.clear()
             self._ring.clear()
             self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+# -- CatalogStream adapter ----------------------------------------------------
+
+
+def _extract_mapped_rows(df, star) -> list[dict[str, Any]]:
+    if star.nested:
+        return df.map_rows(
+            lambda row: {"mapped": dict(row)}, columns=star.columns, infer_nesting=False
+        )["mapped"].tolist()
+    cols = [c for c in star.columns if c in df.columns]
+    col_values = [df[c].tolist() for c in cols]
+    return [dict(zip(cols, vals, strict=True)) for vals in zip(*col_values, strict=True)]
+
+
+def open_mosaic_stream(
+    star, reader, *, seed: int, fixed_sample: bool
+) -> tuple[TileShuffleRing | _SequentialTileStream, int]:
+    """Adapt an LSDB star-partition iterator into a mosaic cutout record stream."""
+    mosaic_name, mcfg = next(iter(star.mosaics.items()))
+    suffix = mcfg["suffix"]
+    tile_col = f"{mcfg['tile_column']}{suffix}"
+    ra_col = f"{mcfg['ra_column']}{suffix}"
+    dec_col = f"{mcfg['dec_column']}{suffix}"
+    mosaic_cat = next(c for c in star.catalogs if c["name"] == mosaic_name)
+    keep_non_mosaic = len(star.catalogs) > 1 or bool(mosaic_cat["scalar_columns"])
+    resolver = TileMosaicResolver(
+        mcfg["root"],
+        layout=mcfg["layout"],
+        path_template=mcfg["path_template"],
+        storage_options=mcfg["storage_options"],
+    )
+    cache = (
+        BoundedFileCache(mcfg["cache_dir"], mcfg["cache_max_bytes"])
+        if mcfg["cache_dir"] is not None
+        else None
+    )
+    task_rng = np.random.default_rng(seed)
+    dequantize_seed = seed if fixed_sample else None
+    stop_event = threading.Event()
+    draw_size = mcfg["draw_size"]
+
+    def tile_tasks():
+        while True:
+            frame = next(reader, None)
+            if frame is None:
+                return
+            if frame.empty:
+                continue
+            has_mosaic = frame[tile_col].notna() & frame[ra_col].notna() & frame[dec_col].notna()
+            eligible = has_mosaic
+            if mcfg["quality_filter"] and mcfg["decoder"] == "euclid_mer_mosaic":
+                vis_col, flag_col = f"vis_det{suffix}", f"det_quality_flag{suffix}"
+                if vis_col in frame.columns:
+                    eligible = eligible & (frame[vis_col] == 1)
+                if flag_col in frame.columns:
+                    eligible = eligible & (frame[flag_col] == 0)
+            # Keep partner/anchor modalities on rows without mosaic data or failing Euclid quality_filter;
+            # chunk into draw_size slices so partner mode never buffers 5 whole Legacy partitions in RAM.
+            non_mosaic = ~eligible
+            if non_mosaic.any() and len(star.catalogs) > 1:
+                non_mosaic_df = frame.loc[non_mosaic]
+                for start in range(0, len(non_mosaic_df), draw_size):
+                    yield None, non_mosaic_df.iloc[start : start + draw_size]
+                del non_mosaic_df
+            sub = frame.loc[eligible]
+            del frame
+            if sub.empty:
+                continue
+            groups = list(sub.groupby(tile_col, sort=False))
+            del sub
+            if len(groups) > 1 and not fixed_sample:
+                order = task_rng.permutation(len(groups))
+                groups = [groups[i] for i in order]
+            cap = mcfg["max_objects_per_tile"]
+            for tile_id, group_df in groups:
+                if cap is not None and len(group_df) > cap:
+                    if fixed_sample:
+                        group_df = group_df.iloc[:cap]
+                    else:
+                        chosen = task_rng.choice(len(group_df), size=cap, replace=False)
+                        group_df = group_df.iloc[np.sort(chosen)]
+                yield tile_id, group_df
+
+    def fetch_tile(tile_id, sub_df) -> list[dict]:
+        if stop_event.is_set():
+            return []
+        if tile_id is None:
+            decode = partial(star.decode_row, dequantize_seed=dequantize_seed)
+            decoded = sub_df.map_rows(decode, columns=star.columns, infer_nesting=False)
+            return [rec for rec in decoded["record"].tolist() if rec is not None]
+        ra = sub_df[ra_col].to_numpy(dtype=np.float64, copy=False)
+        dec = sub_df[dec_col].to_numpy(dtype=np.float64, copy=False)
+        band_uris = resolver.resolve(tile_id, mcfg["bands"])
+        kept_idx, flux_cube, mask_cube, bands = slice_mosaic_cutouts(
+            band_uris,
+            ra,
+            dec,
+            cutout_size=mcfg["cutout_size"],
+            downsample_map=mcfg["downsample"],
+            storage_options=mcfg["storage_options"],
+            cache=cache,
+            chunk_bytes=mcfg["chunk_bytes"],
+            max_concurrency=mcfg["max_concurrency"],
+            max_gap_rows=mcfg["max_gap_rows"],
+            min_valid_fraction=mcfg["min_valid_fraction"],
+            stop_event=stop_event,
+        )
+        if stop_event.is_set():
+            return []
+        if not keep_non_mosaic:
+            if len(kept_idx) == 0:
+                return []
+            target_df = sub_df.iloc[kept_idx]
+            kept_map = {pos: pos for pos in range(len(kept_idx))}
+        else:
+            target_df = sub_df
+            kept_map = {int(orig_idx): pos for pos, orig_idx in enumerate(kept_idx)}
+        mapped_rows = _extract_mapped_rows(target_df, star)
+        records: list[dict] = []
+        for row_idx, mapped in enumerate(mapped_rows):
+            mosaic_images = None
+            if (cube_idx := kept_map.get(row_idx)) is not None:
+                # Copy per-galaxy arrays so one live record never pins the whole tile cube in RAM.
+                img: dict[str, Any] = {"flux": flux_cube[cube_idx].copy(), "band": list(bands)}
+                if mask_cube[cube_idx].any():
+                    img["fill_mask"] = mask_cube[cube_idx].copy()
+                mosaic_images = {mosaic_name: img}
+            rec = star.decode_row(
+                mapped, dequantize_seed=dequantize_seed, mosaic_images=mosaic_images
+            )["record"]
+            if rec is not None:
+                records.append(rec)
+        return records
+
+    if fixed_sample:
+        return _SequentialTileStream(tile_tasks(), fetch_tile), draw_size
+    ring = TileShuffleRing(
+        tile_tasks(),
+        fetch_tile,
+        ring_tiles=mcfg["ring_tiles"],
+        prefetch_tiles=mcfg["prefetch_tiles"],
+        min_initial_tiles=mcfg["min_initial_tiles"],
+        seed=seed,
+        stop_event=stop_event,
+    )
+    return ring, draw_size
 
 
 # -- mosaic config validation -------------------------------------------------
@@ -1118,7 +729,6 @@ _MOSAIC_ALLOWED_KEYS = frozenset({
     "max_objects_per_tile", "min_valid_fraction", "tile_column",
     "ra_column", "dec_column", "quality_filter", "cache_dir",
     "cache_max_bytes", "chunk_bytes", "max_concurrency", "max_gap_rows",
-    "array_path",
 })
 
 
@@ -1192,5 +802,4 @@ def normalize_mosaic_config(raw: Any, decoder: str) -> dict[str, Any]:
         "chunk_bytes": raw.get("chunk_bytes", _DEFAULT_CHUNK_BYTES),
         "max_concurrency": raw.get("max_concurrency", _DEFAULT_CONCURRENCY),
         "max_gap_rows": raw.get("max_gap_rows", _DEFAULT_MAX_GAP_ROWS),
-        "array_path": tuple(raw.get("array_path", ("roman", "data"))),
     }

@@ -7,6 +7,7 @@ import inspect
 import io
 import math
 import re
+import threading
 import time
 import zlib
 from contextlib import suppress
@@ -49,13 +50,7 @@ from .hf_listing import (
 )
 from .packing import has_modality
 from .scalar_registry import CATEGORICAL, QUALITY_GATES, _transforms
-from .tile_mosaic import (
-    BoundedFileCache,
-    TileMosaicResolver,
-    TileShuffleRing,
-    normalize_mosaic_config,
-    slice_mosaic_cutouts,
-)
+from .tile_mosaic import normalize_mosaic_config, open_mosaic_stream
 
 # Decoder names describe verified payload contracts, not arbitrary calibrations.
 _PROFILES = {
@@ -81,8 +76,26 @@ _IMAGE_SOURCE_DECODERS = {
 }
 # Catalogs whose identifier column is not ``object_id``.
 _ID_COLUMNS = {"rgb_png": "dr8_id"}
-# OS-seeded per process, so every DataLoader worker draws independent noise.
-_DEQUANTIZE = np.random.default_rng()
+# OS-seeded per thread/process, so concurrent prefetch threads never share a NumPy Generator.
+_DEQUANTIZE_LOCAL = threading.local()
+
+
+def _dequantize_rng() -> np.random.Generator:
+    rng = getattr(_DEQUANTIZE_LOCAL, "rng", None)
+    if rng is None:
+        rng = _DEQUANTIZE_LOCAL.rng = np.random.default_rng()
+    return rng
+
+
+def _mosaic_columns(mcfg: dict[str, Any], decoder: str, suffix: str = "") -> list[str]:
+    cols = [
+        f"{mcfg['ra_column']}{suffix}",
+        f"{mcfg['dec_column']}{suffix}",
+        f"{mcfg['tile_column']}{suffix}",
+    ]
+    if mcfg["quality_filter"] and decoder == "euclid_mer_mosaic":
+        cols.extend([f"vis_det{suffix}", f"det_quality_flag{suffix}"])
+    return cols
 _DEFAULTS = {
     "how": "outer", "radius_arcsec": 1.0,
     "partitions_per_chunk": 4, "worker_memory_limit": "auto",
@@ -150,13 +163,7 @@ class _Star:
                     "decoder": decoder,
                     "storage_options": catalog.get("storage_options"),
                 }
-                self.columns.extend([
-                    f"{mcfg['ra_column']}{suffix}",
-                    f"{mcfg['dec_column']}{suffix}",
-                    f"{mcfg['tile_column']}{suffix}",
-                ])
-                if mcfg["quality_filter"] and decoder == "euclid_mer_mosaic":
-                    self.columns.extend([f"vis_det{suffix}", f"det_quality_flag{suffix}"])
+                self.columns.extend(_mosaic_columns(mcfg, decoder, suffix))
             elif "mosaic" in catalog:
                 raise ValueError(f"catalog {name!r} mosaic config is only valid for mosaic decoders")
             elif payload:
@@ -264,7 +271,7 @@ class _Star:
                     rgb = np.asarray(png.convert("RGB"), dtype=np.float32)
                 # Uniform dequantization: a continuous likelihood on exact k/255 levels
                 # rewards piling density onto the 8-bit grid instead of modelling galaxies.
-                rng = _DEQUANTIZE if dequantize_seed is None else np.random.default_rng(
+                rng = _dequantize_rng() if dequantize_seed is None else np.random.default_rng(
                     zlib.crc32(f"{name}:{source_ids[name]}".encode(), dequantize_seed)
                 )
                 rgb = (rgb + rng.random(rgb.shape, dtype=np.float32)) / 255.0
@@ -653,118 +660,6 @@ class CatalogStream:
             streams.append(stream)
         return streams
 
-    def _open_mosaic_ring(self, star: _Star, reader, *, seed: int, fixed_sample: bool) -> tuple[TileShuffleRing, int]:
-        mosaic_name, mcfg = next(iter(star.mosaics.items()))
-        suffix = mcfg["suffix"]
-        tile_col = f"{mcfg['tile_column']}{suffix}"
-        ra_col = f"{mcfg['ra_column']}{suffix}"
-        dec_col = f"{mcfg['dec_column']}{suffix}"
-        resolver = TileMosaicResolver(
-            mcfg["root"],
-            layout=mcfg["layout"],
-            path_template=mcfg["path_template"],
-            storage_options=mcfg["storage_options"],
-        )
-        cache = (
-            BoundedFileCache(mcfg["cache_dir"], mcfg["cache_max_bytes"])
-            if mcfg["cache_dir"] is not None
-            else None
-        )
-        task_rng = np.random.default_rng(seed)
-        dequantize_seed = seed if fixed_sample else None
-
-        def tile_tasks():
-            while True:
-                frame = next(reader, None)
-                if frame is None:
-                    return
-                if frame.empty:
-                    continue
-                has_mosaic = frame[tile_col].notna() & frame[ra_col].notna() & frame[dec_col].notna()
-                if (~has_mosaic).any():
-                    yield None, frame.loc[~has_mosaic]
-                eligible = has_mosaic
-                if mcfg["quality_filter"] and mcfg["decoder"] == "euclid_mer_mosaic":
-                    vis_col, flag_col = f"vis_det{suffix}", f"det_quality_flag{suffix}"
-                    if vis_col in frame.columns:
-                        eligible = eligible & (frame[vis_col] == 1)
-                    if flag_col in frame.columns:
-                        eligible = eligible & (frame[flag_col] == 0)
-                sub = frame.loc[eligible]
-                if sub.empty:
-                    continue
-                groups = list(sub.groupby(tile_col, sort=False))
-                if len(groups) > 1 and not fixed_sample:
-                    order = task_rng.permutation(len(groups))
-                    groups = [groups[i] for i in order]
-                cap = mcfg["max_objects_per_tile"]
-                for tile_id, group_df in groups:
-                    if cap is not None and len(group_df) > cap:
-                        if fixed_sample:
-                            group_df = group_df.iloc[:cap]
-                        else:
-                            chosen = task_rng.choice(len(group_df), size=cap, replace=False)
-                            group_df = group_df.iloc[np.sort(chosen)]
-                    yield tile_id, group_df
-
-        def fetch_tile(tile_id, sub_df) -> list[dict]:
-            if tile_id is None:
-                decode = partial(star.decode_row, dequantize_seed=dequantize_seed)
-                decoded = sub_df.map_rows(decode, columns=star.columns, infer_nesting=False)
-                return [rec for rec in decoded["record"].tolist() if rec is not None]
-            ra = sub_df[ra_col].to_numpy(dtype=np.float64, copy=False)
-            dec = sub_df[dec_col].to_numpy(dtype=np.float64, copy=False)
-            band_uris = resolver.resolve(tile_id, mcfg["bands"])
-            kept_idx, flux_cube, mask_cube, bands = slice_mosaic_cutouts(
-                band_uris,
-                ra,
-                dec,
-                cutout_size=mcfg["cutout_size"],
-                downsample_map=mcfg["downsample"],
-                storage_options=mcfg["storage_options"],
-                cache=cache,
-                chunk_bytes=mcfg["chunk_bytes"],
-                max_concurrency=mcfg["max_concurrency"],
-                max_gap_rows=mcfg["max_gap_rows"],
-                min_valid_fraction=mcfg["min_valid_fraction"],
-                array_path=mcfg["array_path"],
-            )
-            if len(kept_idx) == 0:
-                return []
-            kept_df = sub_df.iloc[kept_idx]
-            if star.nested:
-                mapped_rows = kept_df.map_rows(
-                    lambda row: {"mapped": dict(row)}, columns=star.columns, infer_nesting=False
-                )["mapped"].tolist()
-            else:
-                cols = [c for c in star.columns if c in kept_df.columns]
-                col_values = [kept_df[c].tolist() for c in cols]
-                mapped_rows = [
-                    dict(zip(cols, vals, strict=True))
-                    for vals in zip(*col_values, strict=True)
-                ]
-            records: list[dict] = []
-            for j, mapped in enumerate(mapped_rows):
-                img: dict[str, Any] = {"flux": flux_cube[j], "band": list(bands)}
-                if mask_cube[j].any():
-                    img["fill_mask"] = mask_cube[j]
-                rec = star.decode_row(
-                    mapped, dequantize_seed=dequantize_seed, mosaic_images={mosaic_name: img}
-                )["record"]
-                if rec is not None:
-                    records.append(rec)
-            return records
-
-        ring = TileShuffleRing(
-            tile_tasks(),
-            fetch_tile,
-            ring_tiles=mcfg["ring_tiles"],
-            prefetch_tiles=mcfg["prefetch_tiles"],
-            min_initial_tiles=1 if fixed_sample else mcfg["min_initial_tiles"],
-            seed=seed,
-        )
-        return ring, mcfg["draw_size"]
-
     def draws(self, *, seed, rank, worker_id, shard=(0, 1), rows_per_draw=None):
         """Yield (epoch, finite records) with bounded transport retries, no cursor.
 
@@ -795,19 +690,15 @@ class CatalogStream:
                 ) as cluster, Client(cluster) as client:
                     opened = {}
                     anchor_names = {star.catalogs[0]["name"] for star in self.stars}
+                    mosaic_cfgs = {name: mcfg for star in self.stars for name, mcfg in star.mosaics.items()}
                     for catalog in self.catalogs:
                         decoder = catalog["decoder"]
                         payload, fields, family = _PROFILES[decoder]
                         if decoder in _MOSAIC_DECODERS:
-                            mcfg = normalize_mosaic_config(catalog["mosaic"], decoder)
                             columns = [
                                 _ID_COLUMNS.get(decoder, "object_id"),
-                                mcfg["ra_column"],
-                                mcfg["dec_column"],
-                                mcfg["tile_column"],
+                                *_mosaic_columns(mosaic_cfgs[catalog["name"]], decoder),
                             ]
-                            if mcfg["quality_filter"] and decoder == "euclid_mer_mosaic":
-                                columns.extend(["vis_det", "det_quality_flag"])
                         else:
                             columns = [_ID_COLUMNS.get(decoder, "object_id"), "ra", "dec"]
                             if payload and fields:
@@ -841,7 +732,7 @@ class CatalogStream:
                           f"generation={generation} catalogs={len(opened)} "
                           f"min_catalogs={self.spec['min_catalogs']}", flush=True)
                     readers = {}
-                    mosaic_rings: dict[int, tuple[TileShuffleRing, int]] = {}
+                    mosaic_rings: dict[int, tuple[Any, int]] = {}
                     try:
                         for star_index in _draw_paths(self.weights, reader_seed % len(streams)):
                             if star_index not in readers:
@@ -849,7 +740,7 @@ class CatalogStream:
                             star = self.stars[star_index]
                             if star.mosaics:
                                 if star_index not in mosaic_rings:
-                                    mosaic_rings[star_index] = self._open_mosaic_ring(
+                                    mosaic_rings[star_index] = open_mosaic_stream(
                                         star, readers[star_index],
                                         seed=seed if fixed_sample else (reader_seed + star_index) % 2**32,
                                         fixed_sample=fixed_sample,

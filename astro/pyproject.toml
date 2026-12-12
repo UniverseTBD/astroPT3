@@ -35,7 +35,6 @@ train = [
     "matplotlib>=3.8",  # eval sidecar sample panels (astropt3.eval.samples)
 ]
 dev = [
-    "asdf",
     "pytest>=8.0",
     "matplotlib>=3.8",  # scripts/generate.py sample plots
 ]
