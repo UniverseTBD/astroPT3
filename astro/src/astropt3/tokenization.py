@@ -13,6 +13,7 @@ Patchification is pinned to the verified MMU schemas:
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 
 import einops
@@ -42,6 +43,10 @@ FIXED_IMAGE_CATEGORIES = {
     "hsc_i": ("hsc", "hsc-i"),
     "hsc_z": ("hsc", "hsc-z"),
     "hsc_y": ("hsc", "hsc-y"),
+    "euclid_vis": ("euclid", "euclid-vis"),
+    "euclid_y": ("euclid", "euclid-y"),
+    "euclid_j": ("euclid", "euclid-j"),
+    "euclid_h": ("euclid", "euclid-h"),
 }
 # Frozen shared-interface blocks for unified 4D physical-coordinate flows (#119).
 # Placed above the 160-216 per-band/scalar range and inside the 256-row ladder vocab.
@@ -281,19 +286,27 @@ def spiral_index(n: int) -> np.ndarray:
     return a.reshape((n, n))
 
 
+@lru_cache(maxsize=32)
+def _spiral_indices(n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Cached ``(scatter_idx, gather_idx)`` for ``spiralise`` / ``antispiralise``."""
+    order = spiral_index(n).reshape(-1)
+    scatter = torch.from_numpy(order.copy())
+    gather = torch.empty_like(scatter)
+    gather[scatter] = torch.arange(n * n, dtype=scatter.dtype)
+    return scatter, gather
+
+
 def spiralise(patches: torch.Tensor) -> torch.Tensor:
     """Reorder raster-order ViT patches into spiral order (astroPT Fig. 8)."""
     n = math.isqrt(len(patches))
     assert n * n == len(patches), "spiralise needs a square-rootable patch count"
-    indices = spiral_index(n).reshape(-1)
-    out = torch.empty_like(patches)
-    out[indices] = patches
-    return out
+    _, gather = _spiral_indices(n)
+    return patches[gather.to(patches.device)]
 
 
 def antispiralise(patches: torch.Tensor) -> torch.Tensor:
     """Inverse of :func:`spiralise`."""
     n = math.isqrt(len(patches))
     assert n * n == len(patches), "antispiralise needs a square-rootable patch count"
-    indices = spiral_index(n).reshape(-1)
-    return patches[indices]
+    scatter, _ = _spiral_indices(n)
+    return patches[scatter.to(patches.device)]

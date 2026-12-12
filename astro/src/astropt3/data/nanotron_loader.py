@@ -212,6 +212,8 @@ _EXCEPTION_AS_DATA_SUBSCRIPT = re.compile(
 def _retryable(error: Exception) -> bool:
     if isinstance(error, (httpx.HTTPError, OSError, TimeoutError)):
         return True
+    if type(error).__module__.startswith(("aiohttp", "botocore")):
+        return True
     if isinstance(error, RuntimeError) and "client has been closed" in str(error):
         return True
     # fsspec can swallow a transport exception into parquet range bytes.
@@ -369,7 +371,7 @@ def build_astropt3_dataloader(
     )
     if dist.is_initialized():
         stream = dataset.catalog_stream
-        telemetry._REPO_TO_SOURCE.update({cat["repo"].split("@")[0]: cat["name"] for cat in stream.catalogs})
+        telemetry.register_catalog_sources(stream.catalogs)
         if dist.get_world_size() == 1 or dist.get_rank() == 0:
             install_byte_probe(dp_rank, None)
         stream.hf_listing = share_hf_listing(cat["repo"] for cat in stream.catalogs)

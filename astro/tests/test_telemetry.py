@@ -19,12 +19,20 @@ NORTH_G_ID = modality_token_ids("legacy_north_g")[1]
 
 @pytest.fixture(autouse=True)
 def _reset_counters(monkeypatch):
+    import fsspec.implementations.http as http_fs
+    import s3fs.core as s3fs_core
     from huggingface_hub.hf_file_system import HfFileSystemFile, HfFileSystemStreamFile
 
     monkeypatch.delenv("RANK", raising=False)
     monkeypatch.setattr(telemetry, "_probe_pid", None)
+    monkeypatch.setattr(telemetry, "_REPO_TO_SOURCE", dict(telemetry._REPO_TO_SOURCE))
     monkeypatch.setattr(HfFileSystemFile, "_fetch_range", HfFileSystemFile._fetch_range)
     monkeypatch.setattr(HfFileSystemStreamFile, "read", HfFileSystemStreamFile.read)
+    monkeypatch.setattr(s3fs_core.S3File, "_fetch_range", s3fs_core.S3File._fetch_range)
+    monkeypatch.setattr(s3fs_core.S3FileSystem, "_cat_file", s3fs_core.S3FileSystem._cat_file)
+    monkeypatch.setattr(http_fs.HTTPFile, "_fetch_range", http_fs.HTTPFile._fetch_range)
+    monkeypatch.setattr(http_fs.HTTPStreamFile, "read", http_fs.HTTPStreamFile.read)
+    monkeypatch.setattr(http_fs.HTTPFileSystem, "_cat_file", http_fs.HTTPFileSystem._cat_file)
     telemetry.drain_step()
     yield
     telemetry.drain_step()
@@ -176,3 +184,56 @@ def test_stream_probe_counts_returned_payload_not_requested_length(tmp_path, mon
     assert entry["bytes"] == 3
     assert entry["source"] == "desi"
     assert entry["worker"] is None
+
+
+def test_s3_and_http_byte_probes_record_wire_bytes_for_bench_report(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    import fsspec.implementations.http as http_fs
+    import s3fs.core as s3fs_core
+
+    monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(s3fs_core.S3File, "_fetch_range", lambda self, start, end: b"s" * (end - start))
+
+    async def fake_s3_cat(self, path, version_id=None, start=None, end=None, **kwargs):
+        return b"m" * ((end - start) if start is not None and end is not None else 64)
+
+    async def fake_http_cat(self, url, start=None, end=None, **kwargs):
+        return b"h" * ((end - start) if start is not None and end is not None else 32)
+
+    monkeypatch.setattr(s3fs_core.S3FileSystem, "_cat_file", fake_s3_cat)
+    monkeypatch.setattr(http_fs.HTTPFile, "_fetch_range", lambda self, start, end: b"r" * (end - start))
+    monkeypatch.setattr(http_fs.HTTPStreamFile, "read", lambda self, num=-1: b"xy")
+    monkeypatch.setattr(http_fs.HTTPFileSystem, "_cat_file", fake_http_cat)
+    telemetry.register_catalog_sources([
+        {"name": "euclid_dr1", "repo": "s3://nasa-irsa-euclid-dr1/contributed/dr1/hats/reformatted_catalogs/mer_catalogue_wide_survey",
+         "mosaic": {"root": "s3://nasa-irsa-euclid-dr1/dr1/MER"}},
+        {"name": "mirror", "repo": "https://archive.example.org/hats"},
+    ])
+    assert telemetry.install_byte_probe(rank=0, worker=1)
+
+    s3_file = SimpleNamespace(path="nasa-irsa-euclid-dr1/contributed/dr1/hats/reformatted_catalogs/mer_catalogue_wide_survey/part.parquet")
+    assert len(s3fs_core.S3File._fetch_range(s3_file, 0, 128)) == 128
+    assert len(asyncio.run(s3fs_core.S3FileSystem._cat_file(
+        object(), "nasa-irsa-euclid-dr1/dr1/MER/102152912/VIS/mosaic.fits", start=5760, end=6760
+    ))) == 1000
+    http_file = SimpleNamespace(url="https://archive.example.org/hats/Npix=0.parquet")
+    assert len(http_fs.HTTPFile._fetch_range(http_file, 10, 50)) == 40
+    assert http_fs.HTTPStreamFile.read(SimpleNamespace(url="https://archive.example.org/hats/hats.properties", loc=0), 10) == b"xy"
+    assert len(asyncio.run(http_fs.HTTPFileSystem._cat_file(
+        object(), "https://archive.example.org/hats/mosaic.fits", start=0, end=200
+    ))) == 200
+
+    import sys
+    sys.path.insert(0, str(tmp_path.parent))
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import bench_report
+
+    wire = bench_report.summarise_bytes(tmp_path)
+    assert wire["total_bytes"] == 128 + 1000 + 40 + 2 + 200
+    assert wire["by_source"]["euclid_dr1"]["bytes"] == 1128
+    assert wire["by_source"]["euclid_dr1"]["fetches"] == 2
+    assert wire["by_source"]["mirror"]["bytes"] == 242
+    assert wire["by_source"]["mirror"]["fetches"] == 3

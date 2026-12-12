@@ -20,6 +20,8 @@ dependencies = [
     "mocpy",
     "huggingface-hub",
     "pillow>=12.3.0",
+    "s3fs",
+    "astropy",
 ]
 
 [project.optional-dependencies]
@@ -33,7 +35,7 @@ train = [
     "matplotlib>=3.8",  # eval sidecar sample panels (astropt3.eval.samples)
 ]
 dev = [
-    "astropy",
+    "asdf",
     "pytest>=8.0",
     "matplotlib>=3.8",  # scripts/generate.py sample plots
 ]

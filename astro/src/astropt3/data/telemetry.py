@@ -2,11 +2,11 @@
 
 Two halves, because the numbers live in different processes:
 
-- **Byte probe** — measures returned ``HfFileSystemFile._fetch_range`` and
-  ``HfFileSystemStreamFile.read`` payloads, not request counts. The latter
-  includes whole-file metadata reads that bypass the range reader. It runs
-  inside each loader worker (or the main process with zero workers), writing
-  its own world-rank/worker byte log: one line per returned payload with
+- **Byte probe** — measures returned payloads from ``HfFileSystemFile._fetch_range``,
+  ``HfFileSystemStreamFile.read``, ``S3File._fetch_range`` / ``S3FileSystem._cat_file``,
+  and ``HTTPFile._fetch_range`` / ``HTTPStreamFile.read`` / ``HTTPFileSystem._cat_file``,
+  not request counts. It runs inside each loader worker (or the main process with zero
+  workers), writing its own world-rank/worker byte log: one line per returned payload with
   the fields §3 asks for — rank, worker, source, path, byte range, payload
   bytes, fetch wait.
 - **Step counters** — accumulated in the MAIN process by :class:`TelemetryLoader`,
@@ -46,11 +46,39 @@ _CATALOG_SOURCES = {
     "legacy": "hf://datasets/hugging-science/MMU_LegacySurvey_North_DR11",
     "desi": "hf://datasets/hugging-science/mmu_desi_DR1",
     "legacy_south": "hf://datasets/hugging-science/mmu_legacysurvey_dr10_south_21",
+    "euclid": "s3://nasa-irsa-euclid-dr1",
+    "roman": "s3://nasa-irsa-simulations/openuniverse2024",
 }
+
+
+def _normalize_source_prefix(uri: str) -> str:
+    prefix = uri
+    for scheme in ("hf://datasets/", "s3://", "https://", "http://", "gs://", "gcs://", "file://"):
+        if prefix.startswith(scheme):
+            prefix = prefix.removeprefix(scheme)
+            break
+    if uri.startswith("hf://") or "://" not in uri:
+        prefix = prefix.split("@")[0]
+    return prefix.rstrip("/")
+
+
 _REPO_TO_SOURCE = {
-    catalog.split("hf://datasets/")[-1].split("@")[0]: source
+    _normalize_source_prefix(catalog): source
     for source, catalog in _CATALOG_SOURCES.items()
 }
+
+
+def register_catalog_sources(catalogs) -> None:
+    """Register catalog repo and mosaic prefixes for per-source wire byte attribution."""
+    for cat in catalogs:
+        name = cat["name"]
+        if repo := cat.get("repo"):
+            if prefix := _normalize_source_prefix(repo):
+                _REPO_TO_SOURCE[prefix] = name
+        mosaic = cat.get("mosaic")
+        if isinstance(mosaic, dict) and (root := mosaic.get("root")):
+            if prefix := _normalize_source_prefix(root):
+                _REPO_TO_SOURCE[prefix] = name
 
 
 @lru_cache(maxsize=4)
@@ -71,11 +99,14 @@ def telemetry_dir() -> Path | None:
 
 
 def source_of_path(path: str) -> str:
-    """Attribute a hub path to a catalog source, for per-source byte totals."""
+    """Attribute a hub/S3/HTTP/local path to a catalog source, for per-source byte totals."""
+    best_source = "unknown"
+    best_len = -1
     for repo, source in _REPO_TO_SOURCE.items():
-        if repo in path:
-            return source
-    return "unknown"
+        if repo and repo in path and len(repo) > best_len:
+            best_source = source
+            best_len = len(repo)
+    return best_source
 
 
 # -- byte probe (runs inside each loader worker) ------------------------------
@@ -83,8 +114,12 @@ def source_of_path(path: str) -> str:
 _probe_pid: int | None = None
 
 
+def _unwrap_probe(fn):
+    return getattr(fn, "_astropt3_probe_orig", fn)
+
+
 def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
-    """Log returned range and streaming-read payloads, including duplicates.
+    """Log returned range and streaming-read payloads for HF, S3, and HTTP fsspec reads.
 
     Idempotent per process (each DataLoader worker is its own process and
     calls this once from :meth:`PackedMicroBatches.__iter__`). Returns whether
@@ -96,52 +131,129 @@ def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
     directory = telemetry_dir()
     if directory is None:
         return False
-    try:
-        from huggingface_hub.hf_file_system import (
-            HfFileSystemFile,
-            HfFileSystemStreamFile,
-        )
-    except ImportError:  # hub not installed (synthetic-only runs)
-        return False
 
     world_rank = int(os.environ.get("RANK", rank))
     consumer = "main" if worker is None else f"w{worker}"
     log_path = directory / f"bytes.rank{world_rank}.{consumer}.jsonl"
-    log_path.touch()  # an empty log still proves the probe was installed
     lock = Lock()
 
-    def record(file, payload, start, began, clock):
-        path = str(getattr(file, "path", ""))
+    def record_path(path: str, payload: bytes, start: int, began: float, clock: float) -> None:
         entry = {
             "t": began, "wait_s": time.perf_counter() - clock,
             "rank": world_rank, "dp_rank": rank, "worker": worker,
             "source": source_of_path(path), "path": path,
             "start": start, "end": start + len(payload), "bytes": len(payload),
         }
-        # Dask fetches several partitions concurrently in this process.
+        # Dask / concurrent tile readers fetch several ranges concurrently in this process.
         # pi-lens-ignore: unchecked-throwing-call-python -- failed logging must fail the benchmark
         with lock, open(log_path, "a") as log:
             log.write(json.dumps(entry) + "\n")
 
-    original = getattr(HfFileSystemFile._fetch_range, "__wrapped__", HfFileSystemFile._fetch_range)
-    original_read = getattr(HfFileSystemStreamFile.read, "__wrapped__", HfFileSystemStreamFile.read)
+    def _s3_path(raw: str) -> str:
+        return raw if raw.startswith("s3://") else f"s3://{raw.lstrip('/')}"
 
-    @wraps(original)
-    def _fetch_range(self, start: int, end: int) -> bytes:
-        began, clock = time.time(), time.perf_counter()
-        payload = original(self, start, end)
-        record(self, payload, start, began, clock)
-        return payload
+    hooked = False
 
-    @wraps(original_read)
-    def read(self, length=-1):
-        began, clock, start = time.time(), time.perf_counter(), self.loc
-        payload = original_read(self, length)
-        record(self, payload, start, began, clock)
-        return payload
+    try:
+        from huggingface_hub.hf_file_system import (
+            HfFileSystemFile,
+            HfFileSystemStreamFile,
+        )
+    except ImportError:
+        pass
+    else:
+        orig_hf_fetch = _unwrap_probe(HfFileSystemFile._fetch_range)
+        orig_hf_read = _unwrap_probe(HfFileSystemStreamFile.read)
 
-    HfFileSystemFile._fetch_range = _fetch_range
-    HfFileSystemStreamFile.read = read
+        @wraps(orig_hf_fetch)
+        def hf_fetch_range(self, start: int, end: int) -> bytes:
+            began, clock = time.time(), time.perf_counter()
+            payload = orig_hf_fetch(self, start, end)
+            record_path(str(getattr(self, "path", "")), payload, start, began, clock)
+            return payload
+
+        @wraps(orig_hf_read)
+        def hf_read(self, length=-1):
+            began, clock, start = time.time(), time.perf_counter(), self.loc
+            payload = orig_hf_read(self, length)
+            record_path(str(getattr(self, "path", "")), payload, start, began, clock)
+            return payload
+
+        hf_fetch_range._astropt3_probe_orig = orig_hf_fetch  # type: ignore[attr-defined]
+        hf_read._astropt3_probe_orig = orig_hf_read  # type: ignore[attr-defined]
+        HfFileSystemFile._fetch_range = hf_fetch_range
+        HfFileSystemStreamFile.read = hf_read
+        hooked = True
+
+    try:
+        import s3fs.core as s3fs_core
+    except ImportError:
+        pass
+    else:
+        orig_s3_fetch = _unwrap_probe(s3fs_core.S3File._fetch_range)
+        orig_s3_cat = _unwrap_probe(s3fs_core.S3FileSystem._cat_file)
+
+        @wraps(orig_s3_fetch)
+        def s3_fetch_range(self, start: int, end: int) -> bytes:
+            began, clock = time.time(), time.perf_counter()
+            payload = orig_s3_fetch(self, start, end)
+            record_path(_s3_path(str(getattr(self, "path", ""))), payload, start, began, clock)
+            return payload
+
+        @wraps(orig_s3_cat)
+        async def s3_cat_file(self, path, version_id=None, start=None, end=None, *args, **kwargs):
+            began, clock = time.time(), time.perf_counter()
+            payload = await orig_s3_cat(self, path, version_id=version_id, start=start, end=end, *args, **kwargs)
+            offset = int(start) if isinstance(start, int) and start >= 0 else 0
+            record_path(_s3_path(str(path)), payload, offset, began, clock)
+            return payload
+
+        s3_fetch_range._astropt3_probe_orig = orig_s3_fetch  # type: ignore[attr-defined]
+        s3_cat_file._astropt3_probe_orig = orig_s3_cat  # type: ignore[attr-defined]
+        s3fs_core.S3File._fetch_range = s3_fetch_range
+        s3fs_core.S3FileSystem._cat_file = s3_cat_file
+        hooked = True
+
+    try:
+        import fsspec.implementations.http as http_fs
+    except ImportError:
+        pass
+    else:
+        orig_http_fetch = _unwrap_probe(http_fs.HTTPFile._fetch_range)
+        orig_http_read = _unwrap_probe(http_fs.HTTPStreamFile.read)
+        orig_http_cat = _unwrap_probe(http_fs.HTTPFileSystem._cat_file)
+
+        def http_fetch_range(self, start: int, end: int) -> bytes:
+            began, clock = time.time(), time.perf_counter()
+            payload = orig_http_fetch(self, start, end)
+            record_path(str(getattr(self, "url", getattr(self, "path", ""))), payload, start, began, clock)
+            return payload
+
+        def http_read(self, num=-1):
+            began, clock, start = time.time(), time.perf_counter(), getattr(self, "loc", 0)
+            payload = orig_http_read(self, num)
+            record_path(str(getattr(self, "url", getattr(self, "path", ""))), payload, start, began, clock)
+            return payload
+
+        @wraps(orig_http_cat)
+        async def http_cat_file(self, url, start=None, end=None, **kwargs):
+            began, clock = time.time(), time.perf_counter()
+            payload = await orig_http_cat(self, url, start=start, end=end, **kwargs)
+            offset = int(start) if isinstance(start, int) and start >= 0 else 0
+            record_path(str(url), payload, offset, began, clock)
+            return payload
+
+        http_fetch_range._astropt3_probe_orig = orig_http_fetch  # type: ignore[attr-defined]
+        http_read._astropt3_probe_orig = orig_http_read  # type: ignore[attr-defined]
+        http_cat_file._astropt3_probe_orig = orig_http_cat  # type: ignore[attr-defined]
+        http_fs.HTTPFile._fetch_range = http_fetch_range
+        http_fs.HTTPStreamFile.read = http_read
+        http_fs.HTTPFileSystem._cat_file = http_cat_file
+        hooked = True
+
+    if not hooked:
+        return False
+    log_path.touch()  # an empty log still proves the probe was installed
     _probe_pid = os.getpid()
     return True
 

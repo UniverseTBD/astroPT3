@@ -45,6 +45,28 @@ JWST NIRCam, GOODS-South (``jwst-f090w`` ... ``jwst-f444w``)
     0.02/0.04 pixel scales are the ADR values — verify against the parquet
     ``image.scale`` field, since the 7 bands share one 96x96 grid and so may
     share a single common pixel scale.
+
+Euclid DR1 MER (``euclid-vis``, ``euclid-y``, ``euclid-j``, ``euclid-h``)
+    Nominal DR1 MER background-subtracted mosaic AB zeropoints from FITS
+    ``MAGZERO`` (``VIS = 24.5`` in ``ADU/s``, ``Y = 29.8``, ``J = 30.1``,
+    ``H = 30.0`` in ``ELECTRON/s``; per-tile ``MAGZERO`` variations such as
+    ``VIS = 24.4`` are rescaled to the nominal registry zeropoint at slice time).
+    Native pixel scales are ``0.10"/pix`` for VIS and ``0.30"/pix`` for NISP
+    ``Y/J/H`` (MER resamples NIR onto VIS's ``0.10"`` grid; the tile slicer
+    sums 3x3 blocks back to native ``0.30"/pix`` so total flux is conserved and
+    ``rescale_factors`` preserves surface brightness). ``m_bright`` is the
+    detector saturation ceiling (``15.5`` VIS, ``14.5`` NISP).
+    https://irsa.ipac.caltech.edu/data/Euclid/docs/overview_dr1.html
+
+Roman WFI (``roman-f062`` ... ``roman-f213``)
+    Level-3 ``romancal`` mosaics are calibrated in ``MJy/sr`` at ``0.11"/pix``.
+    On a ``0.11"`` pixel, ``1 MJy/sr`` equals ``(0.11 * pi / 648000)^2 * 1e6 /
+    3631 = 7.8327e-11`` of 3631 Jy, i.e. AB zeropoint ``25.2652``; multiplying
+    by ``pxscale = (0.262 / 0.11)^2`` yields exact nanomaggies per ``0.262"``
+    reference pixel. Filter pivot wavelengths and equivalent widths come from
+    the STScI WFI Optical Elements table; ``m_bright = 15.0`` is a placeholder
+    saturation ceiling until on-orbit calibration products land in 2027.
+    https://roman-docs.stsci.edu/roman-instruments-home/wfi-imaging-mode-user-guide/wfi-design/wfi-optical-elements
 """
 
 from __future__ import annotations
@@ -83,6 +105,21 @@ BAND_REGISTRY: dict[str, tuple[float, float, float]] = {
     "jwst-f277w": (28.9, 0.04, 15.48),
     "jwst-f356w": (28.9, 0.04, 14.76),
     "jwst-f444w": (28.9, 0.04, 13.82),
+    # Euclid DR1 MER (VIS 0.10"/pix; NISP Y/J/H native 0.30"/pix after 3x3 flux sum).
+    "euclid-vis": (24.5, 0.10, 15.5),
+    "euclid-y": (29.8, 0.30, 14.5),
+    "euclid-j": (30.1, 0.30, 14.5),
+    "euclid-h": (30.0, 0.30, 14.5),
+    # Roman WFI Level-3 mosaics (MJy/sr at 0.11"/pix -> AB ZP 25.2652).
+    # shortcut: placeholder m_bright=15.0 and MJy/sr ZP until 2027 on-orbit calibration lands.
+    "roman-f062": (25.2652, 0.11, 15.0),
+    "roman-f087": (25.2652, 0.11, 15.0),
+    "roman-f106": (25.2652, 0.11, 15.0),
+    "roman-f129": (25.2652, 0.11, 15.0),
+    "roman-f146": (25.2652, 0.11, 15.0),
+    "roman-f158": (25.2652, 0.11, 15.0),
+    "roman-f184": (25.2652, 0.11, 15.0),
+    "roman-f213": (25.2652, 0.11, 15.0),
 }
 
 # Physical bandpass and static survey-typical observing conditions for unified 4D
@@ -120,6 +157,20 @@ _SURVEY_BAND_4D_METADATA: dict[tuple[str | None, str], tuple[float, float, float
     (None, "jwst-f277w"): (27620.0, 6830.0, 0.092, 0.30),
     (None, "jwst-f356w"): (35680.0, 7810.0, 0.116, 0.30),
     (None, "jwst-f444w"): (44080.0, 10290.0, 0.145, 0.30),
+    # Euclid DR1 MER (VIS 0.16" PSF; NISP Y/J/H mosaic PSF; DR1 Wide sky-noise floors)
+    (None, "euclid-vis"): (7150.0, 3500.0, 0.16, 0.26),
+    (None, "euclid-y"): (10810.0, 2630.0, 0.33, 0.34),
+    (None, "euclid-j"): (13670.0, 3520.0, 0.36, 0.30),
+    (None, "euclid-h"): (17710.0, 4560.0, 0.38, 0.31),
+    # Roman WFI (STScI pivot wavelength, equivalent width, diffraction-limited PSF FWHM)
+    (None, "roman-f062"): (6291.0, 1856.0, 0.080, 0.30),
+    (None, "roman-f087"): (8696.0, 1490.0, 0.095, 0.30),
+    (None, "roman-f106"): (10567.0, 1823.0, 0.110, 0.30),
+    (None, "roman-f129"): (12901.0, 2223.0, 0.125, 0.30),
+    (None, "roman-f146"): (14429.0, 7712.0, 0.135, 0.30),
+    (None, "roman-f158"): (15744.0, 2644.0, 0.145, 0.30),
+    (None, "roman-f184"): (18415.0, 2229.0, 0.165, 0.30),
+    (None, "roman-f213"): (21226.0, 2335.0, 0.185, 0.30),
 }
 
 
@@ -145,7 +196,7 @@ def band_4d_metadata(
 # physical bands under the shared JetFormer noise schedule and flow bounds.
 # Named by channel (rgb-*), not by file format, since the encoding (PNG/JPG) is
 # irrelevant once decoded to pixels. Deliberately separate from BAND_REGISTRY:
-# unknown bands (e.g. euclid-*) must still raise.
+# unknown bands (e.g. euclid-g) must still raise.
 RGB_CHANNELS = ("rgb-r", "rgb-g", "rgb-b")
 RAW_BANDS = frozenset(RGB_CHANNELS)
 RGB_SCALE = 5.0
@@ -190,7 +241,7 @@ def physical_factors(
     batches thereof ``(..., C, H, W)``. ``rescale = zpscale * pxscale`` maps
     raw flux to nanomaggies; ``clamp`` is the per-band bright ceiling. Raises
     ``NotImplementedError`` for any band without a physical entry (e.g.
-    ``euclid-*``).
+    ``euclid-g``).
     """
     validate_physical_bands(bands)
     rescale = []

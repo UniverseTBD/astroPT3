@@ -385,6 +385,36 @@ def modality_plan(modalities: list[dict] | tuple[dict, ...] | None) -> ModalityP
     )
 
 
+def jet_noise_fraction(
+    step: int,
+    train_steps: int,
+    *,
+    branch_step: int = 0,
+    branch_frac: float = 0.0,
+) -> float:
+    """Monotonic JetFormer noise-schedule progress in ``[branch_frac, 1.0]``.
+
+    Prevents a backward noise jump when branching mid-training past the parent
+    run's ``train_steps`` (e.g. resuming an 80k/100k WSD plateau checkpoint with
+    ``branch_step=80_000, branch_frac=0.80`` toward ``train_steps=120_000``).
+    Pinning ``branch_frac=1.0`` keeps noise off when continuing from a cooled
+    checkpoint.
+    """
+    if train_steps < 1:
+        raise ValueError(f"train_steps must be >= 1, got {train_steps}")
+    if branch_step < 0 or branch_step > train_steps:
+        raise ValueError(f"branch_step ({branch_step}) must be in [0, {train_steps}]")
+    if not (math.isfinite(branch_frac) and 0.0 <= branch_frac <= 1.0):
+        raise ValueError(f"branch_frac must be in [0, 1], got {branch_frac!r}")
+    if branch_frac >= 1.0 or step >= train_steps:
+        return 1.0
+    if step <= branch_step:
+        return float(branch_frac)
+    span = train_steps - branch_step
+    frac = branch_frac + (1.0 - branch_frac) * ((step - branch_step) / span)
+    return min(max(frac, float(branch_frac)), 1.0)
+
+
 def noise_sigmas(frac: float, noise_max: float, noise_min: float, training: bool) -> tuple[float, float]:
     """Return ``(pre_flow_scale, latent_sigma)`` for the current curriculum position."""
     if not training:
