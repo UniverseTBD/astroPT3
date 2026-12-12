@@ -213,6 +213,8 @@ _RETRYABLE_BOTOCORE = frozenset({"ConnectionError", "HTTPClientError", "Incomple
 
 
 def _retryable(error: Exception) -> bool:
+    if isinstance(error, (FileNotFoundError, PermissionError)):
+        return False
     if isinstance(error, (httpx.HTTPError, OSError, TimeoutError)):
         return True
     mod = type(error).__module__

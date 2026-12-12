@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from contextlib import closing
@@ -334,7 +335,7 @@ def test_rolling_row_window_slicer_handles_boundary_straddle_with_zero_re_reads(
     np.testing.assert_allclose(roll_flux, ref_flux, atol=0, rtol=0)
 
 
-def test_bounded_file_cache_lru_eviction(tmp_path):
+def test_bounded_file_cache_lru_eviction(tmp_path, monkeypatch):
     cache = mio.BoundedFileCache(tmp_path / "ring", max_bytes=200)
     k1, k2, k3 = cache.key_for("u", "1"), cache.key_for("u", "2"), cache.key_for("u", "3")
     cache.put(k1, b"a" * 90)
@@ -344,6 +345,32 @@ def test_bounded_file_cache_lru_eviction(tmp_path):
     remaining = [p.stat().st_size for p in (tmp_path / "ring").glob("*.bin")]
     assert sum(remaining) <= 200
     assert cache.get(k3) == b"c" * 90
+
+    # Concurrent eviction: if another worker already deleted the oldest file, do not evict a second one.
+    cache2 = mio.BoundedFileCache(tmp_path / "race", max_bytes=200)
+    r1, r2, r3 = cache2.key_for("r", "1"), cache2.key_for("r", "2"), cache2.key_for("r", "3")
+    cache2.put(r1, b"1" * 90)
+    cache2.put(r2, b"2" * 90)
+    p1, p2 = cache2._entry_path(r1), cache2._entry_path(r2)
+    os.utime(p1, (1000.0, 1000.0))
+    os.utime(p2, (2000.0, 2000.0))
+    orig_unlink = Path.unlink
+    unlinked: list[str] = []
+
+    def racing_unlink(self, missing_ok=False):
+        unlinked.append(self.name)
+        if self == p1:
+            orig_unlink(self, missing_ok=True)  # simulate sibling worker deleting p1 first
+            if not missing_ok:
+                raise FileNotFoundError(self)
+            return
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", racing_unlink)
+    cache2.put(r3, b"3" * 90)
+    assert unlinked == [p1.name]
+    assert cache2.get(r2) == b"2" * 90
+    assert cache2.get(r3) == b"3" * 90
 
 
 def test_mosaic_partner_preserves_anchor_rows_on_flagged_or_edge_cutouts(tmp_path):
@@ -570,6 +597,146 @@ def test_bounded_file_cache_grid_alignment_and_tmp_cleanup(tmp_path, monkeypatch
     assert not list((tmp_path / "cache").glob(".*.tmp"))
 
 
+def test_short_or_empty_range_reads_raise_retryable_oserror_without_poisoning_cache(tmp_path):
+    path = tmp_path / "short.fits"
+    plane = np.full((64, 64), 7.5, dtype=np.float32)
+    fits.PrimaryHDU(data=plane, header=_make_tan_header(10.0, 0.0, 64, 0.10, 24.5, "VIS")).writeto(path, overwrite=True)
+    fs, fpath = mio.open_fs_and_path(str(path))
+    info = mio.read_fits_plane_info(fs, fpath)
+    orig_cat = fs.cat_file
+    cache = mio.BoundedFileCache(tmp_path / "short_cache", max_bytes=1024 * 1024)
+
+    for bad_payload in (b"", b"\x00" * 100):
+        fs.cat_file = lambda p, start=None, end=None, _b=bad_payload, **kw: _b
+        with pytest.raises(OSError, match="short range read") as exc:
+            mio.read_decoded_row_block(fs, fpath, info, 0, 16, cache=cache, max_concurrency=1)
+        assert loader._retryable(exc.value)
+        assert not list((tmp_path / "short_cache").glob("*.bin"))
+
+    # A stale wrong-length cache entry is ignored and replaced by a valid remote read.
+    row_bytes = info.width * info.dtype.itemsize
+    key = cache.key_for(fpath, f"{info.data_offset}:{info.data_offset + 64 * row_bytes}")
+    cache.put(key, b"bad")
+    fs.cat_file = orig_cat
+    decoded = mio.read_decoded_row_block(fs, fpath, info, 0, 16, cache=cache, max_concurrency=1)
+    np.testing.assert_array_equal(decoded, plane[:16])
+
+
+def test_fixed_sample_draws_do_not_starve_mosaic_cutouts_behind_non_mosaic_rows(tmp_path, monkeypatch):
+    mosaic_root = tmp_path / "mer"
+    # 2 tiles -> 6 clean Euclid rows + 2 flagged rows; add 2 more flagged -> 4 flagged rows (>= rows_per_draw=4).
+    # Starving mosaic rows behind non-mosaic rows would fill all 4 slots with flagged rows and emit 0 images.
+    df = _write_synthetic_euclid_tiles(mosaic_root, [(102000071, 25.0, 5.0, 24.5), (102000072, 25.4, 5.0, 24.5)])
+    df = df[df["object_id"] % 10 != 9].reset_index(drop=True)  # drop out-of-bounds edge rows
+    flagged = df[df["det_quality_flag"] == 4].iloc[[0]]
+    df = pd.concat([df, flagged.assign(object_id=1020000710 + 101), flagged.assign(object_id=1020000710 + 102)], ignore_index=True)
+    df["ebv_val"] = 0.05
+    hats_dir = tmp_path / "euclid_val_scalars_hats"
+    from_dataframe(df, catalog_name="euclid", lowest_order=5, margin_threshold=None).write_catalog(
+        hats_dir, as_collection=False, progress_bar=False, should_write_skymap=False
+    )
+    spec = {
+        "anchors": [{
+            "name": "euclid", "draw_weight": 1, "repo": str(hats_dir),
+            "decoder": "euclid_mer_mosaic", "record_key": "euclid_image",
+            "scalar_columns": {"ebv": "ebv_val"},
+            "mosaic": {"root": str(mosaic_root), "ring_tiles": 1, "prefetch_tiles": 1, "draw_size": 4},
+        }],
+        "catalogs": [],
+        "split": "validation",
+    }
+    monkeypatch.setattr(streaming, "_split_sky", lambda split: streaming._data_coverage(
+        streaming.open_catalog(str(hats_dir))
+    ))
+    config = AstroPT3Config(modalities=[
+        *EUCLID_MODALITIES,
+        {"name": "ebv", "family": "scalar", "source": "euclid", "record_keys": ["ebv"],
+         "input_size": 1, "patch_size": 1, "max_positions": 1},
+    ])
+    stream = streaming.CatalogStream(spec, config)
+    with closing(stream.draws(seed=76, rank=0, worker_id=0, rows_per_draw=4)) as draws:
+        _, recs = next(draws)
+        items = list(recs)
+    assert len(items) == 4
+    assert sum("euclid_image" in r for r in items) >= 2
+
+    # Direct order check: clean rows before flagged rows yield 100% mosaic cutouts without over-fetching.
+    ordered = pd.concat([df[df["det_quality_flag"] == 0].iloc[:3], df[df["det_quality_flag"] == 4].iloc[:3]], ignore_index=True)
+    calls: list[tuple[object, int]] = []
+    mcfg = mstream.normalize_mosaic_config({"root": str(mosaic_root)}, "euclid_mer_mosaic")
+
+    def fake_fetch(tid, sub):
+        calls.append((tid, len(sub)))
+        return [{"tile": tid, "id": oid} for oid in sub["object_id"].tolist()]
+
+    with closing(mstream._fixed_sample_draws(
+        iter([ordered]), mcfg=mcfg, fetch_tile=fake_fetch, keep_non_mosaic=True,
+        rows_per_draw=3, stop_event=threading.Event(),
+    )) as fixed:
+        batch = next(fixed)
+    assert len(batch) == 3 and all(r["tile"] is not None for r in batch)
+    assert sum(n for _, n in calls) == 3
+
+
+def test_roman_template_layout_reads_multiextension_scaled_int16_sci_hdu(tmp_path):
+    # Empty PrimaryHDU + WEIGHT ImageHDU + scaled int16 SCI ImageHDU streamed via layout='template'.
+    size = 160
+    ra0, dec0 = 12.0, -30.0
+    sci_hdr = _make_tan_header(ra0, dec0, size, 0.11, 25.2652, "F158")
+    wcs = WCS(sci_hdr)
+    raw_i16 = np.full((size, size), 100, dtype=np.int16)
+    raw_i16[80, 80] = 250
+    bscale, bzero = 0.25, 10.0  # expected physical values: 35.0 background, 72.5 at center
+    hdu_primary = fits.PrimaryHDU()
+    hdu_weight = fits.ImageHDU(data=np.ones((size, size), dtype=np.float32), name="WEIGHT")
+    # Write unscaled int16 payload with explicit BSCALE/BZERO keywords so reader applies scaling.
+    hdu_sci = fits.ImageHDU(data=raw_i16, header=sci_hdr, name="SCI")
+    hdu_sci.header["BSCALE"] = bscale
+    hdu_sci.header["BZERO"] = bzero
+    tiles_root = tmp_path / "roman_tiles"
+    (tiles_root / "tile42").mkdir(parents=True)
+    fits.HDUList([hdu_primary, hdu_weight, hdu_sci]).writeto(
+        tiles_root / "tile42" / "roman-f158.fits", overwrite=True
+    )
+
+    ra, dec = wcs.pixel_to_world_values(80.0, 80.0)
+    df = pd.DataFrame([{"object_id": "rom-1", "ra": float(ra), "dec": float(dec), "skycell": "tile42"}])
+    hats_dir = tmp_path / "roman_hats"
+    from_dataframe(df, catalog_name="roman", lowest_order=5, margin_threshold=None).write_catalog(
+        hats_dir, as_collection=False, progress_bar=False, should_write_skymap=False
+    )
+    spec = {
+        "anchors": [{
+            "name": "roman", "draw_weight": 1, "repo": str(hats_dir),
+            "decoder": "roman_wfi_mosaic", "record_key": "roman_image",
+            "mosaic": {
+                "root": str(tiles_root),
+                "layout": "template",
+                "path_template": "{root}/{tileid}/{band}.fits",
+                "bands": ["roman-f158"],
+                "tile_column": "skycell",
+                "ring_tiles": 1,
+                "prefetch_tiles": 1,
+                "draw_size": 1,
+            },
+        }],
+        "catalogs": [],
+    }
+    config = AstroPT3Config(modalities=[{
+        "name": "roman_f158", "family": "image", "source": "roman", "record_keys": ["roman_image"],
+        "band": "roman-f158", "input_size": 64, "patch_size": 8, "max_positions": 144, "image_crop": 96,
+    }])
+    stream = streaming.CatalogStream(spec, config)
+    with closing(stream.draws(seed=0, rank=0, worker_id=0)) as draws:
+        _, recs = next(draws)
+        items = list(recs)
+    assert len(items) == 1
+    flux = items[0]["roman_image"]["flux"]
+    assert flux.shape == (1, 96, 96)
+    assert float(flux[0, 48, 48]) == pytest.approx(250 * bscale + bzero)
+    assert float(flux[0, 10, 10]) == pytest.approx(100 * bscale + bzero)
+
+
 def test_tile_shuffle_ring_bounds_active_ring_signals_stop_and_classifies_s3_errors():
     import aiohttp
     import botocore.exceptions
@@ -582,6 +749,8 @@ def test_tile_shuffle_ring_bounds_active_ring_signals_stop_and_classifies_s3_err
     assert not loader._retryable(botocore.exceptions.NoCredentialsError())
     assert not loader._retryable(botocore.exceptions.ProfileNotFound(profile="missing"))
     assert not loader._retryable(botocore.exceptions.ParamValidationError(report="bad param"))
+    assert not loader._retryable(FileNotFoundError("missing tile"))
+    assert not loader._retryable(PermissionError("AccessDenied"))
 
     # Ring must never grow beyond ring_tiles active buckets even when prefetch futures finish early.
     ring_bounded = mstream.TileShuffleRing(

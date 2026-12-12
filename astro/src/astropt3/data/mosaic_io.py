@@ -101,11 +101,8 @@ class BoundedFileCache:
                     break
                 if child.name == keep:
                     continue
-                try:
-                    child.unlink()
-                    total -= size
-                except FileNotFoundError:
-                    continue
+                child.unlink(missing_ok=True)
+                total -= size
 
 
 def open_fs_and_path(
@@ -128,15 +125,20 @@ def read_byte_range(
     stop_event: threading.Event | None = None,
 ) -> bytes:
     """Read byte range ``[start, end)`` through ``fs.cat_file`` with optional disk caching."""
-    if end <= start or (stop_event is not None and stop_event.is_set()):
+    expected = end - start
+    if expected <= 0 or (stop_event is not None and stop_event.is_set()):
         return b""
     cache_key = None
     if cache is not None:
         cache_key = cache.key_for(cache_uri or path, f"{start}:{end}")
-        if (cached := cache.get(cache_key)) is not None:
+        if (cached := cache.get(cache_key)) is not None and len(cached) == expected:
             return cached
     data = bytes(fs.cat_file(path, start=start, end=end))
-    if cache is not None and cache_key is not None and (stop_event is None or not stop_event.is_set()):
+    if stop_event is not None and stop_event.is_set():
+        return b""
+    if len(data) != expected:
+        raise OSError(f"short range read on {path!r}: got {len(data)} of {expected} bytes")
+    if cache is not None and cache_key is not None:
         cache.put(cache_key, data)
     return data
 
@@ -288,7 +290,7 @@ def read_decoded_row_block(
             cache_uri=cache_uri,
             stop_event=stop_event,
         )
-        if not buf or (stop_event is not None and stop_event.is_set()):
+        if stop_event is not None and stop_event.is_set():
             return
         arr = np.frombuffer(buf, dtype=info.dtype, count=(b1 - b0) * info.width).reshape(b1 - b0, info.width)
         ov0, ov1 = max(y0, b0), min(y1, b1)

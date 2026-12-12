@@ -4,7 +4,7 @@ Two halves, because the numbers live in different processes:
 
 - **Byte probe** — measures returned payloads from ``HfFileSystemFile._fetch_range``,
   ``HfFileSystemStreamFile.read``, ``S3File._fetch_range`` / ``S3FileSystem._cat_file``,
-  and ``HTTPFile._fetch_range`` / ``HTTPStreamFile.read`` / ``HTTPFileSystem._cat_file``,
+  and ``HTTPFile._fetch_range`` / ``HTTPFile._fetch_all`` / ``HTTPStreamFile.read`` / ``HTTPFileSystem._cat_file``,
   not request counts. It runs inside each loader worker (or the main process with zero
   workers), writing its own world-rank/worker byte log: one line per returned payload with
   the fields §3 asks for — rank, worker, source, path, byte range, payload
@@ -224,11 +224,27 @@ def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
 
     try:
         import fsspec.implementations.http as http_fs
+        from fsspec.caching import AllBytes
     except ImportError:
         pass
     else:
         http_path = lambda self: str(getattr(self, "url", getattr(self, "path", "")))
         _wrap_fetch(http_fs.HTTPFile, http_path)
+        orig_fetch_all = _unwrap_probe(http_fs.HTTPFile._fetch_all)
+
+        @wraps(orig_fetch_all)
+        def wrapped_fetch_all(self):
+            already_cached = isinstance(getattr(self, "cache", None), AllBytes)
+            began, clock = time.time(), time.perf_counter()
+            result = orig_fetch_all(self)
+            if not already_cached:
+                data = getattr(getattr(self, "cache", None), "data", None)
+                if isinstance(data, (bytes, bytearray, memoryview)):
+                    record_path(http_path(self), data, 0, began, clock)
+            return result
+
+        wrapped_fetch_all._astropt3_probe_orig = orig_fetch_all  # type: ignore[attr-defined]
+        http_fs.HTTPFile._fetch_all = wrapped_fetch_all
         _wrap_read(http_fs.HTTPStreamFile, http_path)
         _wrap_async_cat(http_fs.HTTPFileSystem, lambda u: str(u), start_arg_idx=0)
         hooked = True

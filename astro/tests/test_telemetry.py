@@ -31,6 +31,7 @@ def _reset_counters(monkeypatch):
     monkeypatch.setattr(s3fs_core.S3File, "_fetch_range", s3fs_core.S3File._fetch_range)
     monkeypatch.setattr(s3fs_core.S3FileSystem, "_cat_file", s3fs_core.S3FileSystem._cat_file)
     monkeypatch.setattr(http_fs.HTTPFile, "_fetch_range", http_fs.HTTPFile._fetch_range)
+    monkeypatch.setattr(http_fs.HTTPFile, "_fetch_all", http_fs.HTTPFile._fetch_all)
     monkeypatch.setattr(http_fs.HTTPStreamFile, "read", http_fs.HTTPStreamFile.read)
     monkeypatch.setattr(http_fs.HTTPFileSystem, "_cat_file", http_fs.HTTPFileSystem._cat_file)
     telemetry.drain_step()
@@ -276,3 +277,34 @@ def test_byte_probe_rebinds_already_cached_s3_and_http_filesystems(tmp_path, mon
     finally:
         s3fs_core.S3FileSystem.clear_instance_cache()
         http_fs.HTTPFileSystem.clear_instance_cache()
+
+
+def test_http_byte_probe_records_whole_file_fetch_all_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import fsspec.implementations.http as http_fs
+    from fsspec.caching import AllBytes
+
+    monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
+
+    def fake_fetch_all(self):
+        if not isinstance(getattr(self, "cache", None), AllBytes):
+            payload = b"f" * 1024
+            self.cache = AllBytes(size=len(payload), fetcher=None, blocksize=None, data=payload)
+            self.size = len(payload)
+
+    monkeypatch.setattr(http_fs.HTTPFile, "_fetch_all", fake_fetch_all)
+    telemetry.register_catalog_sources([{"name": "mirror", "repo": "https://archive.example.org/hats"}])
+    assert telemetry.install_byte_probe(rank=0, worker=None)
+
+    handle = http_fs.HTTPFile(
+        fs=SimpleNamespace(),
+        url="https://archive.example.org/hats/point_map.fits",
+        size=1024,
+        block_size=512,
+    )
+    assert len(handle.read()) == 1024
+    # Calling _fetch_all again once AllBytes is already populated must not double-log.
+    handle._fetch_all()
+    records = [json.loads(line) for line in (tmp_path / "bytes.rank0.main.jsonl").read_text().splitlines()]
+    assert [(r["source"], r["start"], r["bytes"]) for r in records] == [("mirror", 0, 1024)]

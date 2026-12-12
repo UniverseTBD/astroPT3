@@ -402,22 +402,37 @@ def _fixed_sample_draws(
             if frame.empty:
                 yield []
                 continue
-            batch: list[dict] = []
             eligible = _eligible_mask(frame, mcfg)
-            non_mosaic = ~eligible
-            if non_mosaic.any() and keep_non_mosaic:
-                batch.extend(fetch_tile(None, frame.loc[non_mosaic].iloc[:rows_per_draw]))
-            if len(batch) < rows_per_draw:
-                sub = frame.loc[eligible]
-                for tile_id, group_df in sub.groupby(tile_col, sort=False):
-                    if cap is not None and len(group_df) > cap:
-                        group_df = group_df.iloc[:cap]
-                    for start in range(0, len(group_df), rows_per_draw):
-                        batch.extend(fetch_tile(tile_id, group_df.iloc[start : start + rows_per_draw]))
-                        if len(batch) >= rows_per_draw:
-                            break
-                    if len(batch) >= rows_per_draw:
-                        break
+            candidates = frame if keep_non_mosaic else frame.loc[eligible]
+            cand_eligible = eligible.to_numpy(dtype=bool, copy=False) if keep_non_mosaic else None
+            batch: list[dict] = []
+            tile_seen: dict[Any, int] = {}
+            offset = 0
+            while offset < len(candidates) and len(batch) < rows_per_draw:
+                need = rows_per_draw - len(batch)
+                chunk = candidates.iloc[offset : offset + need]
+                if cand_eligible is None:
+                    elig_df = chunk
+                else:
+                    mask = cand_eligible[offset : offset + len(chunk)]
+                    if mask.all():
+                        elig_df = chunk
+                    elif not mask.any():
+                        batch.extend(fetch_tile(None, chunk))
+                        elig_df = None
+                    else:
+                        batch.extend(fetch_tile(None, chunk.loc[~mask]))
+                        elig_df = chunk.loc[mask]
+                offset += len(chunk)
+                if elig_df is not None and not elig_df.empty:
+                    for tile_id, group_df in elig_df.groupby(tile_col, sort=False):
+                        if cap is not None:
+                            room = cap - tile_seen.get(tile_id, 0)
+                            if room <= 0:
+                                continue
+                            group_df = group_df.iloc[:room]
+                            tile_seen[tile_id] = tile_seen.get(tile_id, 0) + len(group_df)
+                        batch.extend(fetch_tile(tile_id, group_df))
             yield batch[:rows_per_draw]
     finally:
         stop_event.set()
