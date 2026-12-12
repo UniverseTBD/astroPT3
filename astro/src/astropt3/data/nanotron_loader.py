@@ -219,7 +219,8 @@ def _retryable(error: Exception) -> bool:
         return True
     mod = type(error).__module__
     if mod.startswith("aiohttp") and type(error).__name__ != "InvalidURL":
-        return True
+        status = getattr(error, "status", None)
+        return not (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
     if mod.startswith("botocore") and any(
         cls.__name__ in _RETRYABLE_BOTOCORE for cls in type(error).__mro__
     ):

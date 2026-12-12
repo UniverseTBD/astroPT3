@@ -606,18 +606,38 @@ def test_short_or_empty_range_reads_raise_retryable_oserror_without_poisoning_ca
     orig_cat = fs.cat_file
     cache = mio.BoundedFileCache(tmp_path / "short_cache", max_bytes=1024 * 1024)
 
-    for bad_payload in (b"", b"\x00" * 100):
-        fs.cat_file = lambda p, start=None, end=None, _b=bad_payload, **kw: _b
-        with pytest.raises(OSError, match="short range read") as exc:
-            mio.read_decoded_row_block(fs, fpath, info, 0, 16, cache=cache, max_concurrency=1)
-        assert loader._retryable(exc.value)
-        assert not list((tmp_path / "short_cache").glob("*.bin"))
+    try:
+        for bad_payload in (b"", b"\x00" * 100):
+            fs.cat_file = lambda p, start=None, end=None, _b=bad_payload, **kw: _b
+            with pytest.raises(OSError, match="short range read") as exc:
+                mio.read_fits_plane_info(fs, fpath)
+            assert loader._retryable(exc.value)
+            with pytest.raises(OSError, match="short range read") as exc:
+                mio.read_decoded_row_block(fs, fpath, info, 0, 16, cache=cache, max_concurrency=1)
+            assert loader._retryable(exc.value)
+            assert not list((tmp_path / "short_cache").glob("*.bin"))
+    finally:
+        fs.cat_file = orig_cat
+
+    # Permanently truncated FITS headers or science planes fail fast with non-retryable ValueError.
+    trunc_hdr = tmp_path / "trunc_hdr.fits"
+    trunc_hdr.write_bytes(path.read_bytes()[:160])
+    fs_th, p_th = mio.open_fs_and_path(str(trunc_hdr))
+    with pytest.raises(ValueError, match="truncated FITS header") as exc:
+        mio.read_fits_plane_info(fs_th, p_th)
+    assert not loader._retryable(exc.value)
+
+    trunc_data = tmp_path / "trunc_data.fits"
+    trunc_data.write_bytes(path.read_bytes()[: info.data_offset + 128])
+    fs_td, p_td = mio.open_fs_and_path(str(trunc_data))
+    with pytest.raises(ValueError, match="truncated FITS science plane") as exc:
+        mio.read_fits_plane_info(fs_td, p_td)
+    assert not loader._retryable(exc.value)
 
     # A stale wrong-length cache entry is ignored and replaced by a valid remote read.
     row_bytes = info.width * info.dtype.itemsize
     key = cache.key_for(fpath, f"{info.data_offset}:{info.data_offset + 64 * row_bytes}")
     cache.put(key, b"bad")
-    fs.cat_file = orig_cat
     decoded = mio.read_decoded_row_block(fs, fpath, info, 0, 16, cache=cache, max_concurrency=1)
     np.testing.assert_array_equal(decoded, plane[:16])
 
@@ -676,6 +696,28 @@ def test_fixed_sample_draws_do_not_starve_mosaic_cutouts_behind_non_mosaic_rows(
         batch = next(fixed)
     assert len(batch) == 3 and all(r["tile"] is not None for r in batch)
     assert sum(n for _, n in calls) == 3
+
+    # Nullable PyArrow quality flags (<NA>) must be treated as False (not dropped or crashing validation).
+    na_df = pd.DataFrame({
+        "object_id": [1, 2, 3],
+        "tileid": pd.Series([102000071, 102000071, 102000071], dtype="int64[pyarrow]"),
+        "ra": pd.Series([25.0, 25.01, 25.02], dtype="double[pyarrow]"),
+        "dec": pd.Series([5.0, 5.01, 5.02], dtype="double[pyarrow]"),
+        "vis_det": pd.Series([1, pd.NA, 1], dtype="int64[pyarrow]"),
+        "det_quality_flag": pd.Series([0, 0, pd.NA], dtype="int64[pyarrow]"),
+    })
+    elig = mstream._eligible_mask(na_df, mcfg)
+    assert elig.dtype == bool and elig.tolist() == [True, False, False]
+    tasks = list(mstream._iter_tile_tasks(iter([na_df]), mcfg, keep_non_mosaic=True, rng=np.random.default_rng(0)))
+    assert [(tid, sub["object_id"].tolist()) for tid, sub in tasks] == [(None, [2, 3]), (102000071, [1])]
+    with closing(mstream._fixed_sample_draws(
+        iter([na_df]), mcfg=mcfg, fetch_tile=fake_fetch, keep_non_mosaic=True,
+        rows_per_draw=3, stop_event=threading.Event(),
+    )) as fixed_na:
+        na_batch = next(fixed_na)
+    assert sorted((r["tile"] is not None, r["id"]) for r in na_batch) == [
+        (False, 2), (False, 3), (True, 1),
+    ]
 
 
 def test_roman_template_layout_reads_multiextension_scaled_int16_sci_hdu(tmp_path):
@@ -743,6 +785,14 @@ def test_tile_shuffle_ring_bounds_active_ring_signals_stop_and_classifies_s3_err
 
     assert loader._retryable(aiohttp.ClientError("reset"))
     assert not loader._retryable(aiohttp.InvalidURL("http://[bad"))
+    for status in (400, 401, 403, 404):
+        assert not loader._retryable(
+            aiohttp.ClientResponseError(request_info=None, history=(), status=status, message="err")  # type: ignore[arg-type]
+        )
+    for status in (408, 429, 503):
+        assert loader._retryable(
+            aiohttp.ClientResponseError(request_info=None, history=(), status=status, message="retry")  # type: ignore[arg-type]
+        )
     assert loader._retryable(botocore.exceptions.EndpointConnectionError(endpoint_url="https://s3.amazonaws.com"))
     assert loader._retryable(botocore.exceptions.ReadTimeoutError(endpoint_url="https://s3.amazonaws.com"))
     assert loader._retryable(botocore.exceptions.IncompleteReadError(actual_bytes=1, expected_bytes=10))

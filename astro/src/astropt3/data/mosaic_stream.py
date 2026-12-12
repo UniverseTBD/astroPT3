@@ -285,7 +285,7 @@ def _eligible_mask(frame, mcfg: MosaicConfig):
             eligible = eligible & (frame[vis_col] == 1)
         if flag_col in frame.columns:
             eligible = eligible & (frame[flag_col] == 0)
-    return eligible
+    return eligible.fillna(False).astype(bool)
 
 
 def _iter_tile_tasks(

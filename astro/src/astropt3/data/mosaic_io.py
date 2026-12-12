@@ -174,16 +174,18 @@ class MosaicPlaneInfo:
     magzero: float | None = None
 
 
-def _parse_fits_header_at(fs: fsspec.AbstractFileSystem, path: str, offset: int) -> tuple[fits.Header, int]:
+def _parse_fits_header_at(
+    fs: fsspec.AbstractFileSystem, path: str, offset: int, file_size: int
+) -> tuple[fits.Header, int]:
     """Read only the 2880-byte-aligned FITS header starting at ``offset``."""
     raw = bytearray()
     step = 4 * _FITS_BLOCK
     pos = offset
     while True:
-        chunk = bytes(fs.cat_file(path, start=pos, end=pos + step))
-        if not chunk:
+        if pos >= file_size:
             raise ValueError(f"truncated FITS header at byte {offset} in {path!r}")
-        raw.extend(chunk)
+        end = min(pos + step, file_size)
+        raw.extend(read_byte_range(fs, path, pos, end))
         end_pos = -1
         for i in range(0, len(raw) - 79, 80):
             if raw[i : i + 4] == b"END " and raw[i + 4 : i + 80] == b" " * 76:
@@ -191,11 +193,13 @@ def _parse_fits_header_at(fs: fsspec.AbstractFileSystem, path: str, offset: int)
                 break
         if end_pos >= 0:
             header_bytes = ((end_pos + 80 + _FITS_BLOCK - 1) // _FITS_BLOCK) * _FITS_BLOCK
+            if offset + header_bytes > file_size:
+                raise ValueError(f"truncated FITS header at byte {offset} in {path!r}")
             if len(raw) < header_bytes:
-                raw.extend(fs.cat_file(path, start=offset + len(raw), end=offset + header_bytes))
+                raw.extend(read_byte_range(fs, path, offset + len(raw), offset + header_bytes))
             hdr = fits.Header.fromstring(bytes(raw[:header_bytes]).decode("ascii", errors="replace"))
             return hdr, offset + header_bytes
-        pos += len(chunk)
+        pos = end
         if pos - offset > 4 * 1024 * 1024:
             raise ValueError(f"FITS header exceeds 4 MiB without END card in {path!r}")
 
@@ -217,7 +221,7 @@ def read_fits_plane_info(fs: fsspec.AbstractFileSystem, path: str) -> MosaicPlan
     offset = 0
     file_size = int(fs.size(path))
     while offset < file_size:
-        hdr, data_offset = _parse_fits_header_at(fs, path, offset)
+        hdr, data_offset = _parse_fits_header_at(fs, path, offset, file_size)
         naxis = int(hdr.get("NAXIS", 0))
         extname = str(hdr.get("EXTNAME", "")).strip().upper()
         xtension = str(hdr.get("XTENSION", "IMAGE")).strip().upper()
@@ -225,13 +229,21 @@ def read_fits_plane_info(fs: fsspec.AbstractFileSystem, path: str) -> MosaicPlan
             bitpix = int(hdr["BITPIX"])
             if bitpix not in _BITPIX_TO_DTYPE:
                 raise ValueError(f"unsupported FITS BITPIX={bitpix} in {path!r}")
+            width, height = int(hdr["NAXIS1"]), int(hdr["NAXIS2"])
+            dtype = np.dtype(_BITPIX_TO_DTYPE[bitpix])
+            plane_bytes = width * height * dtype.itemsize
+            if width < 1 or height < 1 or data_offset + plane_bytes > file_size:
+                raise ValueError(
+                    f"truncated FITS science plane in {path!r}: "
+                    f"need {data_offset + plane_bytes} bytes, file has {file_size}"
+                )
             wcs = WCS(hdr, naxis=2)
             if not wcs.has_celestial:
                 raise ValueError(f"FITS science HDU in {path!r} has no celestial sky WCS")
             return MosaicPlaneInfo(
-                width=int(hdr["NAXIS1"]),
-                height=int(hdr["NAXIS2"]),
-                dtype=np.dtype(_BITPIX_TO_DTYPE[bitpix]),
+                width=width,
+                height=height,
+                dtype=dtype,
                 data_offset=data_offset,
                 wcs=wcs,
                 bscale=float(hdr.get("BSCALE", 1.0)),
