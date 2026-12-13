@@ -140,7 +140,11 @@ def test_partition_chunk_defaults(recipe, count, override, expected):
 
 
 def _png(index, size=256):
-    pixels = (np.arange(size * size * 3, dtype=np.uint32).reshape(size, size, 3) * (index + 1)) % 256
+    # Include a vertical gradient so row-order flips cannot hide behind identical rows.
+    pixels = (
+        np.arange(size * size * 3, dtype=np.uint32).reshape(size, size, 3) * (index + 1)
+        + np.arange(size, dtype=np.uint32)[:, None, None]
+    ) % 256
     buffer = io.BytesIO()
     Image.fromarray(pixels.astype(np.uint8)).save(buffer, format="PNG")
     return buffer.getvalue()
@@ -753,8 +757,10 @@ def test_galaxies_with_hats_png_scalars_and_sentinels(recipe):
     image = record["galaxy_image"]
     assert image["band"] == ["rgb-r", "rgb-g", "rgb-b"]
     assert image["flux"].shape == (3, 256, 256)
-    # dequantized: each value lies uniformly inside its own 8-bit bin [k, k + 1) / 255
-    pixels = np.asarray(Image.open(io.BytesIO(row["image"]["bytes"])).convert("RGB")).transpose(2, 0, 1)
+    # dequantized and vertically flipped (PNG row 0 = North -> FITS row 0 = South)
+    raw_pixels = np.asarray(Image.open(io.BytesIO(row["image"]["bytes"])).convert("RGB"))
+    assert not np.array_equal(raw_pixels[0], raw_pixels[-1])
+    pixels = raw_pixels[::-1].transpose(2, 0, 1)
     offsets = image["flux"].astype(np.float64) * 255 - pixels
     assert offsets.min() > -1e-4 and offsets.max() < 1 + 1e-4  # float32 rounding at the bin top
     assert 0.45 < offsets.mean() < 0.55 and offsets.std() > 0.25
