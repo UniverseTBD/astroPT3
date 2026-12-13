@@ -73,7 +73,7 @@ class TileShuffleRing:
 
     def __init__(
         self,
-        tile_tasks: Iterator[tuple[Any, Any] | None],
+        tile_tasks: Iterator[tuple[Any, Any]],
         fetch_fn: Callable[[Any, Any], list[dict]],
         *,
         ring_tiles: int = 4,
@@ -238,28 +238,52 @@ def _fixed_sample_draws(
                 continue
             eligible = _eligible_mask(frame, mcfg)
             candidates = frame if keep_non_mosaic else frame.loc[eligible]
+            elig_arr = eligible.to_numpy(dtype=bool, copy=False) if keep_non_mosaic else None
+            taken = np.zeros(len(candidates), dtype=bool)
             batch = []
             tile_seen = {}
-            offset = 0
-            while offset < len(candidates) and len(batch) < rows_per_draw:
-                # Keep the partition order when choosing candidates, then group only
-                # this draw's rows by tile to avoid reading unnecessary cutouts.
-                end = offset + rows_per_draw - len(batch)
-                chunk = candidates.iloc[offset:end]
-                if keep_non_mosaic:
-                    mask = eligible.iloc[offset:end]
-                    if not mask.all():
-                        batch.extend(fetch_tile(None, chunk.loc[~mask]))
-                        chunk = chunk.loc[mask]
-                offset = end
-                for tile_id, group in chunk.groupby(tile_col, sort=False):
-                    if cap is not None:
-                        seen = tile_seen.get(tile_id, 0)
-                        if seen >= cap:
-                            continue
-                        group = group.iloc[:cap - seen]
-                        tile_seen[tile_id] = seen + len(group)
-                    batch.extend(fetch_tile(tile_id, group))
+            while len(batch) < rows_per_draw:
+                # Keep partition order when picking candidates, then group by tile.
+                remaining = np.flatnonzero(~taken)
+                if not len(remaining):
+                    break
+                pos = remaining[: rows_per_draw - len(batch)]
+                taken[pos] = True
+                if elig_arr is not None:
+                    elig_pos = elig_arr[pos]
+                    if not elig_pos.all():
+                        batch.extend(fetch_tile(None, candidates.iloc[pos[~elig_pos]]))
+                    pos = pos[elig_pos]
+                if not len(pos):
+                    continue
+                groups: dict[Any, list[int]] = {}
+                for idx, tile_id in zip(pos.tolist(), candidates[tile_col].iloc[pos].tolist(), strict=True):
+                    groups.setdefault(tile_id, []).append(idx)
+                for tile_id, group_pos in groups.items():
+                    if len(batch) >= rows_per_draw:
+                        break
+                    seen = tile_seen.get(tile_id, 0)
+                    limit = None if cap is None else cap - seen
+                    if limit is not None and limit <= 0:
+                        continue
+                    if limit is not None:
+                        group_pos = group_pos[:limit]
+                    # Pull a small same-tile buffer so dropped cutouts do not re-download this tile.
+                    extra_need = min(rows_per_draw, max(16, len(group_pos) // 2))
+                    if limit is not None:
+                        extra_need = min(extra_need, max(0, limit - len(group_pos)))
+                    if extra_need > 0:
+                        same = (~taken) & (candidates[tile_col] == tile_id).fillna(False).to_numpy(
+                            dtype=bool, copy=False
+                        )
+                        if elig_arr is not None:
+                            same &= elig_arr
+                        extra = np.flatnonzero(same)[:extra_need]
+                        if len(extra):
+                            taken[extra] = True
+                            group_pos = [*group_pos, *extra.tolist()]
+                    tile_seen[tile_id] = seen + len(group_pos)
+                    batch.extend(fetch_tile(tile_id, candidates.iloc[group_pos]))
             yield batch[:rows_per_draw]
     finally:
         stop_event.set()
@@ -296,9 +320,8 @@ def open_mosaic_draws(
         for frame in reader:
             frames_read += 1
             yield from _iter_tile_tasks(frame, mcfg, keep_non_mosaic=keep_non_mosaic, rng=rng)
-            # At the limit pause submission; a populated in-flight tile resets the budget.
-            while frames_read >= _MAX_EMPTY_FRAMES:
-                yield None
+            if frames_read >= _MAX_EMPTY_FRAMES:
+                return
 
     ring = TileShuffleRing(
         tasks(), fetch_tile, ring_tiles=mcfg.ring_tiles,

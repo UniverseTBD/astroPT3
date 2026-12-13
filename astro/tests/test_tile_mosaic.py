@@ -429,6 +429,27 @@ def test_fixed_sample_draws_do_not_starve_mosaic_cutouts_behind_non_mosaic_rows(
         (False, 2), (False, 3), (True, 1),
     ]
 
+    # Dropped cutouts in a single tile must not trigger a second fetch of that same tile.
+    tile_df = pd.DataFrame({
+        "object_id": range(24), "tileid": [102000071] * 24,
+        "ra": [25.0] * 24, "dec": [5.0] * 24,
+        "vis_det": [1] * 24, "det_quality_flag": [0] * 24,
+    })
+    tile_calls: list[tuple[object, int]] = []
+    dropped = {1, 4, 8}
+
+    def dropping_fetch(tid, sub):
+        tile_calls.append((tid, len(sub)))
+        return [{"tile": tid, "id": oid} for oid in sub["object_id"].tolist() if oid not in dropped]
+
+    with closing(mstream._fixed_sample_draws(
+        iter([tile_df]), mcfg=mcfg, fetch_tile=dropping_fetch, keep_non_mosaic=False,
+        rows_per_draw=10, stop_event=threading.Event(),
+    )) as fixed:
+        drawn = next(fixed)
+    assert [r["id"] for r in drawn] == [0, 2, 3, 5, 6, 7, 9, 10, 11, 12]
+    assert len(tile_calls) == 1 and tile_calls[0][0] == 102000071
+
 
 def test_unsigned_fits_preserves_small_values_and_reversed_sky_axes(tmp_path):
     path = tmp_path / "unsigned.fits"
@@ -590,6 +611,7 @@ def test_http_metadata_error_retry(status, retry):
 def test_s3_and_http_retry_classification():
     import aiohttp
     import botocore.exceptions
+    import botocore.parsers
 
     assert loader._retryable(aiohttp.ClientError("reset"))
     assert not loader._retryable(aiohttp.InvalidURL("http://[bad"))
@@ -604,6 +626,7 @@ def test_s3_and_http_retry_classification():
     assert loader._retryable(botocore.exceptions.EndpointConnectionError(endpoint_url="https://s3.amazonaws.com"))
     assert loader._retryable(botocore.exceptions.ReadTimeoutError(endpoint_url="https://s3.amazonaws.com"))
     assert loader._retryable(botocore.exceptions.IncompleteReadError(actual_bytes=1, expected_bytes=10))
+    assert loader._retryable(botocore.parsers.ResponseParserError("truncated xml"))
     assert not loader._retryable(botocore.exceptions.NoCredentialsError())
     assert not loader._retryable(botocore.exceptions.ProfileNotFound(profile="missing"))
     assert not loader._retryable(botocore.exceptions.ParamValidationError(report="bad param"))

@@ -46,15 +46,16 @@ def resolve_catalog_uri(repo: str) -> str:
         return repo
 
     parsed = urlsplit(repo)
-    if parsed.scheme not in FSSPEC_SCHEMES:
-        raise ValueError(f"unsupported catalog URI scheme {parsed.scheme!r} in {repo!r}")
-    if parsed.scheme == "hf":
+    scheme = repo.split("://", 1)[0]
+    if scheme not in FSSPEC_SCHEMES:
+        raise ValueError(f"unsupported catalog URI scheme {scheme!r} in {repo!r}")
+    if scheme == "hf":
         raise ValueError(f"Hugging Face catalog URI must be 'hf://datasets/namespace/name[@rev]': {repo!r}")
     if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
         raise ValueError("catalog URI must not include credentials, query strings, or fragments")
-    if parsed.scheme == "file":
-        if not parsed.path or parsed.path == "/":
-            raise ValueError(f"catalog file:// URI needs a path: {repo!r}")
+    if scheme == "file":
+        if parsed.netloc or not parsed.path or parsed.path == "/":
+            raise ValueError(f"catalog file:// URI needs an absolute path (file:///...): {repo!r}")
     elif not parsed.netloc:
         raise ValueError(f"catalog URI {repo!r} is missing host or bucket")
     return repo

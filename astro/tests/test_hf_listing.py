@@ -151,6 +151,7 @@ def test_non_hf_uris_bypass_hf_listing_and_hats_metadata(monkeypatch):
 
     for bad in (
         "", "not-a-repo", "ftp://bad/path", "gs://bucket/path", "s3://", "https://",
+        "S3://bucket/path", "file://tmp/local_hats", "file://localhost/tmp/local_hats",
         "hf://models/org/name", "hf://datasets/", "hf://datasets/onlyone", "/",
         "https://user:secret@archive.example.org/hats",
         "https://archive.example.org/hats?sig=secret",

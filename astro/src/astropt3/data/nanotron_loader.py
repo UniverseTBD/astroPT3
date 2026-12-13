@@ -209,7 +209,9 @@ _EXCEPTION_AS_DATA_SUBSCRIPT = re.compile(
 )
 
 
-_RETRYABLE_BOTOCORE = frozenset({"ConnectionError", "HTTPClientError", "IncompleteReadError"})
+_RETRYABLE_BOTOCORE = frozenset({
+    "ConnectionError", "HTTPClientError", "IncompleteReadError", "ResponseParserError",
+})
 
 
 def _retryable(error: Exception) -> bool:
