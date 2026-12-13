@@ -1,0 +1,13 @@
+# The panel selects the model's Euclid bands and record key at load time.
+split: validation
+partitions_per_chunk: 1
+worker_memory_limit: 64GiB
+anchors:
+  - name: euclid
+    draw_weight: 1
+    repo: s3://nasa-irsa-euclid-dr1/contributed/dr1/hats/reformatted_catalogs/mer_catalogue_wide_survey
+    decoder: euclid_mer_mosaic
+    record_key: euclid_image
+    mosaic:
+      root: s3://nasa-irsa-euclid-dr1/dr1/MER
+catalogs: []

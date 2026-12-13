@@ -173,13 +173,23 @@ Every shipped training recipe scores a fixed panel of 1024 unique held-out objec
 completed optimizer steps, including on resume. Set `tokens.validation_objects: 0`
 to disable it. The panel has its own
 [pinned catalog spec](../src/astropt3/data/validation_catalogs.yaml), fixed seed,
-and `split: validation`; it does not use the training seed, stream, or echo mix.
-For models with HSC modalities, the panel reserves `min(128, objects // 8)` slots
+and `split: validation`. Its draws are independent of the training seed, stream,
+and echo mix.
+For mixed models with Euclid images, the panel reserves
+`min(128, max(1, objects // 8))` slots for independent
+[Euclid DR1 MER draws](../src/astropt3/data/validation_euclid.yaml) in the
+model's active bands. Euclid-only models use the entire panel for MER.
+For models with HSC modalities, the Hub portion reserves `min(128, hub_objects // 8)` slots
 for HSC images crossmatched with the other catalogs. HSC scalar targets are
 scored only when present and valid.
 Use the same modalities and tokenization when comparing curves.
 
-Rank zero streams the panel from HF once at startup, replaying the whole load
+To specify a different fixed panel, set `ASTROPT3_VALIDATION_CATALOGS` to a YAML
+file containing a complete catalog stream with `split: validation`, `anchors`
+and `catalogs`. This replaces the default draws and quotas. Use this option for
+Roman WFI validation with a held-out HATS catalog and FITS path template.
+
+Rank zero streams the panel once at startup, replaying the whole load
 up to twice after a transport error; each DP replica retains
 its shard in CPU memory and TP peers score identical inputs. No payloads are
 saved. `<checkpoints_path>/validation-panel.json` records the seed and ordered

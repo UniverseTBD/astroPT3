@@ -7,7 +7,6 @@ from collections.abc import Callable, Generator, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from functools import partial
-from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -21,9 +20,11 @@ from .tile_mosaic import (
     EUCLID_MER_DOWNSAMPLE,
     EUCLID_MER_PATTERNS,
     TileMosaicResolver,
+    validate_downsample,
 )
 
 DEFAULT_MAX_OBJECTS_PER_TILE = 2048
+_MAX_EMPTY_FRAMES = 64
 
 _MOSAIC_ALLOWED_KEYS = frozenset({
     "root", "layout", "path_template", "bands", "cutout_size", "downsample",
@@ -75,10 +76,7 @@ class MosaicConfig:
             raise ValueError(f"mosaic.bands contains unsupported Euclid MER band(s): {list(self.bands)!r}")
         if type(self.cutout_size) is not int or self.cutout_size < 8 or self.cutout_size % 2:
             raise ValueError("mosaic.cutout_size must be an even integer >= 8")
-        if not isinstance(self.downsample, Mapping) or any(
-            not isinstance(k, str) or type(v) is not int or v < 1 for k, v in self.downsample.items()
-        ):
-            raise ValueError("mosaic.downsample must map band names to positive integers")
+        validate_downsample(self.downsample)
         for key in ("ring_tiles", "prefetch_tiles", "draw_size"):
             val = getattr(self, key)
             if type(val) is not int or val < 1:
@@ -481,8 +479,24 @@ def open_mosaic_draws(
         )
 
     def ring_draws() -> Generator[list[dict], None, None]:
+        # Count upstream draws because a single partition can have many empty
+        # partner chunks. Allow the ring to prime and refill before its first record.
+        frames_read = 0
+        limit = _MAX_EMPTY_FRAMES + mcfg.ring_tiles + mcfg.prefetch_tiles
+
+        def checked_frames():
+            nonlocal frames_read
+            for frame in reader:
+                frames_read += 1
+                if frames_read > limit:
+                    raise RuntimeError(
+                        f"Mosaic catalog {mosaic_name!r} produced no records in {limit} consecutive "
+                        "draws. Check shard coverage, quality flags, WCS and min_valid_fraction."
+                    )
+                yield frame
+
         ring = TileShuffleRing(
-            _iter_tile_tasks(reader, mcfg, keep_non_mosaic=keep_non_mosaic, rng=np.random.default_rng(seed)),
+            _iter_tile_tasks(checked_frames(), mcfg, keep_non_mosaic=keep_non_mosaic, rng=np.random.default_rng(seed)),
             fetch_tile,
             ring_tiles=mcfg.ring_tiles,
             prefetch_tiles=mcfg.prefetch_tiles,
@@ -491,7 +505,14 @@ def open_mosaic_draws(
             stop_event=stop_event,
         )
         try:
-            while batch := list(islice(ring, mcfg.draw_size)):
+            batch: list[dict] = []
+            for record in ring:
+                frames_read = 0
+                batch.append(record)
+                if len(batch) == mcfg.draw_size:
+                    yield batch
+                    batch = []
+            if batch:
                 yield batch
         finally:
             ring.close()

@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+import yaml
 from astropy.io import fits
 from astropy.wcs import WCS
 from legacy_fixture import make_record, nested_frame
@@ -24,6 +25,7 @@ from astropt3.data import mosaic_stream as mstream
 from astropt3.data import nanotron_loader as loader
 from astropt3.data import tile_mosaic as tm
 from astropt3.data.packing import ObjectSequencer
+from astropt3.data.validation_panel import load_validation_panel
 
 EUCLID_MODALITIES = [
     {"name": "euclid_vis", "family": "image", "source": "euclid", "record_keys": ["euclid_image"],
@@ -183,7 +185,7 @@ def test_local_hats_euclid_mer_mosaic_end_to_end_and_zero_hf_hooks(tmp_path, mon
     tile_ids_first8 = {int(r["source_ids"]["euclid"]) // 10 for r in records[:8]}
     assert len(tile_ids_first8) >= 3
     # Disk read-through cache was populated.
-    assert any(cache_dir.glob("*.bin"))
+    assert any((cache_dir / "astropt3-mosaic").glob("*.bin"))
 
     # Check MAGZERO alignment and ensure per-record arrays own their memory (no whole-tile view pinning).
     by_id = {int(r["source_ids"]["euclid"]): r for r in records}
@@ -337,14 +339,20 @@ def test_rolling_row_window_slicer_handles_boundary_straddle_with_zero_re_reads(
 
 def test_bounded_file_cache_lru_eviction(tmp_path, monkeypatch):
     cache = mio.BoundedFileCache(tmp_path / "ring", max_bytes=200)
+    unrelated = [tmp_path / "ring" / "checkpoint.bin", cache.directory / "other.bin"]
+    for path in unrelated:
+        path.write_bytes(b"x" * 300)
     k1, k2, k3 = cache.key_for("u", "1"), cache.key_for("u", "2"), cache.key_for("u", "3")
     cache.put(k1, b"a" * 90)
     cache.put(k2, b"b" * 90)
+    os.utime(cache._entry_path(k2), (1000.0, 1000.0))
     assert cache.get(k1) == b"a" * 90  # refreshes k1 mtime -> k2 becomes oldest
     cache.put(k3, b"c" * 90)  # total 270 > 200 -> evicts oldest
-    remaining = [p.stat().st_size for p in (tmp_path / "ring").glob("*.bin")]
-    assert sum(remaining) <= 200
+    assert cache.get(k1) == b"a" * 90
+    assert cache.get(k2) is None
     assert cache.get(k3) == b"c" * 90
+    for path in unrelated:
+        assert path.read_bytes() == b"x" * 300
 
     # Concurrent eviction: if another worker already deleted the oldest file, do not evict a second one.
     cache2 = mio.BoundedFileCache(tmp_path / "race", max_bytes=200)
@@ -594,7 +602,7 @@ def test_bounded_file_cache_grid_alignment_and_tmp_cleanup(tmp_path, monkeypatch
     monkeypatch.setattr("astropt3.data.mosaic_io.os.replace", boom_replace)
     with pytest.raises(OSError, match="disk full"):
         cache.put(cache.key_for("u", "fail"), b"hello")
-    assert not list((tmp_path / "cache").glob(".*.tmp"))
+    assert not list(cache.directory.glob(".*.tmp"))
 
 
 def test_short_or_empty_range_reads_raise_retryable_oserror_without_poisoning_cache(tmp_path):
@@ -615,7 +623,7 @@ def test_short_or_empty_range_reads_raise_retryable_oserror_without_poisoning_ca
             with pytest.raises(OSError, match="short range read") as exc:
                 mio.read_decoded_row_block(fs, fpath, info, 0, 16, cache=cache, max_concurrency=1)
             assert loader._retryable(exc.value)
-            assert not list((tmp_path / "short_cache").glob("*.bin"))
+            assert not list(cache.directory.glob("*.bin"))
     finally:
         fs.cat_file = orig_cat
 
@@ -720,7 +728,28 @@ def test_fixed_sample_draws_do_not_starve_mosaic_cutouts_behind_non_mosaic_rows(
     ]
 
 
-def test_roman_template_layout_reads_multiextension_scaled_int16_sci_hdu(tmp_path):
+@pytest.mark.parametrize("blank", [-32768, 0])
+def test_integer_blank_is_masked_before_scaling_and_quality_filter(tmp_path, blank):
+    path = tmp_path / "blank.fits"
+    hdr = _make_tan_header(12.0, -30.0, 160, 0.11, 25.2652, "F158")
+    raw = np.full((160, 160), blank, dtype=np.int16)
+    raw[80, 80] = 100
+    hdu = fits.PrimaryHDU(data=raw, header=hdr)
+    hdu.header["BLANK"] = blank
+    hdu.header["BSCALE"] = 0.25
+    hdu.header["BZERO"] = 10
+    hdu.writeto(path)
+    ra, dec = WCS(hdr).pixel_to_world_values([80.0], [80.0])
+    uris = {"roman-f158": str(path)}
+    kept, *_ = tm.slice_mosaic_cutouts(uris, ra, dec)
+    assert not len(kept)
+    _, flux, mask, _ = tm.slice_mosaic_cutouts(uris, ra, dec, min_valid_fraction=0)
+    assert (~mask).sum() == 1
+    assert flux[0, 0, 48, 48] == 35
+    assert (flux[mask] == 0).all()
+
+
+def test_roman_template_layout_reads_multiextension_scaled_int16_sci_hdu(tmp_path, monkeypatch):
     # Empty PrimaryHDU + WEIGHT ImageHDU + scaled int16 SCI ImageHDU streamed via layout='template'.
     size = 160
     ra0, dec0 = 12.0, -30.0
@@ -778,6 +807,55 @@ def test_roman_template_layout_reads_multiextension_scaled_int16_sci_hdu(tmp_pat
     assert float(flux[0, 48, 48]) == pytest.approx(250 * bscale + bzero)
     assert float(flux[0, 10, 10]) == pytest.approx(100 * bscale + bzero)
 
+    # The trainer can use the same FITS layout with a separately selected held-out sky.
+    panel_path = tmp_path / "roman_validation.yaml"
+    panel_path.write_text(yaml.safe_dump({**spec, "split": "validation"}))
+    monkeypatch.setenv("ASTROPT3_VALIDATION_CATALOGS", str(panel_path))
+    monkeypatch.setattr(streaming, "_split_sky", lambda split: streaming._data_coverage(
+        streaming.open_catalog(str(hats_dir))
+    ))
+    ids, shards = load_validation_panel(config, 1, 1024, 1, 1)
+    assert ids == ["roman:rom-1"]
+    assert shards[0][0]["roman_f158_values"].shape == (144, 64)
+
+
+@pytest.mark.parametrize("reason", ["empty", "flagged", "no_cutouts"])
+def test_mosaic_training_bounds_draws_without_records(monkeypatch, reason):
+    monkeypatch.setattr(mstream, "_MAX_EMPTY_FRAMES", 3)
+    spec = {
+        "anchors": [{
+            "name": "euclid", "draw_weight": 1, "repo": "/tmp/hats",
+            "decoder": "euclid_mer_mosaic", "record_key": "euclid_image",
+            "mosaic": {"root": "/tmp/mer", "ring_tiles": 1, "draw_size": 1},
+        }],
+        "catalogs": [],
+    }
+    star = streaming.CatalogStream(spec, AstroPT3Config(modalities=EUCLID_MODALITIES)).stars[0]
+    frame = pd.DataFrame({
+        "object_id": [1], "tileid": [1], "ra": [10.], "dec": [20.],
+        "vis_det": [1], "det_quality_flag": [int(reason == "flagged")],
+    })
+    if reason == "empty":
+        frame = frame.iloc[:0]
+
+    def reader():
+        for _ in range(10):
+            yield frame
+        pytest.fail("a filtered shard kept reading past the empty draw budget")
+
+    monkeypatch.setattr(mstream, "_fetch_mosaic_tile", lambda *args, **kwargs: [])
+    with closing(mstream.open_mosaic_draws(star, reader(), seed=0)) as draws:
+        with pytest.raises(RuntimeError, match="euclid.*no records") as exc:
+            next(draws)
+        assert not loader._retryable(exc.value)
+
+    # Progress resets the limit even if the next draw includes filtered frames.
+    if reason == "no_cutouts":
+        monkeypatch.setattr(mstream, "_fetch_mosaic_tile", lambda *args, **kwargs: [{"object_id": 1}])
+        intermittent = iter([frame, frame.iloc[:0]] * 10)
+        with closing(mstream.open_mosaic_draws(star, intermittent, seed=0)) as draws:
+            assert len(list(draws)) == 10
+
 
 def test_tile_shuffle_ring_bounds_active_ring_signals_stop_and_classifies_s3_errors():
     import aiohttp
@@ -834,6 +912,18 @@ def test_tile_shuffle_ring_bounds_active_ring_signals_stop_and_classifies_s3_err
     assert started.wait(timeout=2.0)
     ring.close()
     assert saw_stop.wait(timeout=2.0)
+
+
+@pytest.mark.parametrize("band,factor", [("euclid-y", 1), ("euclid-vis", 3), ("roman-f158", 2)])
+def test_mosaic_downsample_must_preserve_registered_scale(band, factor):
+    cfg = {"root": "/tmp", "bands": [band], "downsample": {band: factor}}
+    decoder = "euclid_mer_mosaic" if band.startswith("euclid-") else "roman_wfi_mosaic"
+    if decoder == "roman_wfi_mosaic":
+        cfg["path_template"] = "{root}/{tileid}/{band}.fits"
+    with pytest.raises(ValueError, match="calibrated pixel scale"):
+        mstream.normalize_mosaic_config(cfg, decoder)
+    with pytest.raises(ValueError, match="calibrated pixel scale"):
+        tm.slice_mosaic_cutouts({band: "/not-read.fits"}, np.array([1.]), np.array([2.]), downsample_map={band: factor})
 
 
 def test_mosaic_config_validation_rejects_bad_configs():

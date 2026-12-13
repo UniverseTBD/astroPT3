@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
+import stat
 import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +37,7 @@ _BITPIX_TO_DTYPE: dict[int, str] = {
     -64: ">f8",
 }
 _SCIENCE_EXTNAMES = frozenset({"", "SCI", "SCIENCE", "DATA", "IMAGE"})
+_CACHE_ENTRY = re.compile(r"[0-9a-f]{64}\.bin")
 
 
 class BoundedFileCache:
@@ -43,7 +46,7 @@ class BoundedFileCache:
     def __init__(self, directory: str | Path, max_bytes: int):
         if max_bytes < 1:
             raise ValueError("cache_max_bytes must be a positive integer when cache_dir is set")
-        self.directory = Path(directory)
+        self.directory = Path(directory) / "astropt3-mosaic"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.max_bytes = int(max_bytes)
         self._lock = threading.Lock()
@@ -85,14 +88,16 @@ class BoundedFileCache:
             entries: list[tuple[float, int, Path]] = []
             total = 0
             for child in self.directory.iterdir():
-                if child.name.startswith(".") or not child.name.endswith(".bin"):
+                if not _CACHE_ENTRY.fullmatch(child.name):
                     continue
                 try:
-                    stat = child.stat()
+                    entry = child.lstat()
                 except FileNotFoundError:
                     continue
-                entries.append((stat.st_mtime, stat.st_size, child))
-                total += stat.st_size
+                if not stat.S_ISREG(entry.st_mode):
+                    continue
+                entries.append((entry.st_mtime, entry.st_size, child))
+                total += entry.st_size
             if total <= self.max_bytes:
                 return
             entries.sort(key=lambda item: item[0])
@@ -172,6 +177,7 @@ class MosaicPlaneInfo:
     bscale: float = 1.0
     bzero: float = 0.0
     magzero: float | None = None
+    blank: int | None = None
 
 
 def _parse_fits_header_at(
@@ -249,6 +255,7 @@ def read_fits_plane_info(fs: fsspec.AbstractFileSystem, path: str) -> MosaicPlan
                 bscale=float(hdr.get("BSCALE", 1.0)),
                 bzero=float(hdr.get("BZERO", 0.0)),
                 magzero=float(hdr["MAGZERO"]) if "MAGZERO" in hdr else None,
+                blank=int(hdr["BLANK"]) if bitpix > 0 and "BLANK" in hdr else None,
             )
         offset = data_offset + _fits_hdu_data_bytes(hdr)
     raise ValueError(f"no 2D science image HDU found in {path!r}")
@@ -307,10 +314,15 @@ def read_decoded_row_block(
         arr = np.frombuffer(buf, dtype=info.dtype, count=(b1 - b0) * info.width).reshape(b1 - b0, info.width)
         ov0, ov1 = max(y0, b0), min(y1, b1)
         sub = arr[ov0 - b0 : ov1 - b0]
+        # FITS BLANK is a stored integer. Compare before scaling or losing int32 precision.
+        missing = sub == info.blank if info.blank is not None else None
+        dest = out[ov0 - y0 : ov1 - y0]
         if scale_needed:
-            out[ov0 - y0 : ov1 - y0] = sub.astype(np.float32) * bscale + bzero
+            dest[:] = sub.astype(np.float32) * bscale + bzero
         else:
-            out[ov0 - y0 : ov1 - y0] = sub
+            dest[:] = sub
+        if missing is not None:
+            dest[missing] = np.nan
 
     if len(spans) == 1 or max_concurrency <= 1:
         for span in spans:

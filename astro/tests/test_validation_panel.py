@@ -11,11 +11,61 @@ from astropt3.data.nanotron_loader import hf_config_from_modalities
 from legacy_fixture import make_record
 
 
+@pytest.fixture(autouse=True)
+def _default_panel(monkeypatch):
+    monkeypatch.delenv("ASTROPT3_VALIDATION_CATALOGS", raising=False)
+
+
 @pytest.fixture
 def panel_config():
     config_path = Path(__file__).parents[1] / "configs/nanotron/astropt3-85m.yaml"
     recipe = yaml.safe_load(config_path.read_text())
     return hf_config_from_modalities(recipe["model"]["model_config"]["modalities"])
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_euclid_validation_packs_active_bands_and_replays_across_shards(monkeypatch, mixed):
+    recipe = yaml.safe_load((Path(__file__).parents[1] / "configs/nanotron/astropt3-15m.yaml").read_text())
+    modalities = recipe["model"]["model_config"]["modalities"] if mixed else []
+    modalities.append({
+        "name": "euclid_vis", "family": "image", "source": "euclid", "band": "euclid-vis",
+        "record_keys": ["mer"], "input_size": 64, "patch_size": 8, "max_positions": 144,
+    })
+    config = hf_config_from_modalities(modalities)
+    seen = []
+
+    def draws(self, *, seed, rank, worker_id, rows_per_draw):
+        assert self.spec["split"] == "validation" and seed == panel.PANEL_SEED
+        anchor = self.spec["anchors"][0]
+        seen.append(anchor["name"])
+        if anchor["name"] == "euclid":
+            assert rows_per_draw == (2 if mixed else 16)
+            assert anchor["record_key"] == "mer"
+            assert anchor["mosaic"]["bands"] == ["euclid-vis"]
+            image = {"band": ["euclid-vis"], "flux": torch.ones(1, 96, 96)}
+            yield 0, [{"object_id": f"euclid:{i}", "mer": image} for i in range(16)]
+        elif anchor["name"] == "hsc":
+            image = {"band": [f"hsc-{b}" for b in "grizy"], "flux": torch.ones(5, 160, 160)}
+            yield 0, [{"object_id": "hsc:1", "source_ids": {"hsc": "1"}, "hsc_image": image}]
+        else:
+            yield 0, [make_record(i, image_only_fraction=1.0) for i in range(16)]
+
+    monkeypatch.setattr(panel.CatalogStream, "draws", draws)
+    ids, shards = panel.load_validation_panel(config, 16, 2048, 2, 2)
+    assert seen == (["legacy", "hsc", "euclid"] if mixed else ["euclid"])
+    assert len(ids) == 16
+    expected = 2 if mixed else 16
+    assert ids[-expected:] == [f"euclid:{i}" for i in range(expected)]
+    assert sum(len(batch["euclid_vis_values"]) for shard in shards for batch in shard) == expected * 144
+    assert panel.load_validation_panel(config, 16, 2048, 1, 1)[0] == ids
+
+
+def test_validation_catalog_override_rejects_training_split(tmp_path, monkeypatch, panel_config):
+    path = tmp_path / "train.yaml"
+    path.write_text("split: train\n")
+    monkeypatch.setenv("ASTROPT3_VALIDATION_CATALOGS", str(path))
+    with pytest.raises(ValueError, match="split: validation"):
+        panel.load_validation_panel(panel_config, 16, 2048, 2, 1)
 
 
 def test_validation_panel_replays_and_keeps_every_target(monkeypatch, tmp_path, panel_config):

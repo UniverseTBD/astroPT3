@@ -12,7 +12,7 @@ from huggingface_hub.utils import _http
 from lsdb.loaders.dataframe.from_dataframe import from_dataframe
 
 from astropt3.configuration_astropt3 import DEFAULT_MODALITIES
-from astropt3.data import nanotron_loader as loader
+from astropt3.data import catalog_uri, nanotron_loader as loader
 from astropt3.data.hf_listing import share_hats_metadata, share_hf_listing
 
 SHA = "a" * 40
@@ -131,6 +131,23 @@ def test_hats_metadata_skips_unpinned_and_publishes_failure(monkeypatch):
     assert calls == [([None], 0)]
 
 
+def test_s3_anonymous_default_respects_explicit_authentication(monkeypatch):
+    for var in catalog_uri._AWS_CRED_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    uri = "s3://example/catalog"
+    for opts in (
+        {"key": "example", "secret": "example"},
+        {"profile": "example"},
+        {"session": object()},
+        {"client_kwargs": {"aws_access_key_id": "example", "aws_secret_access_key": "example"}},
+        {"key": "example", "anon": True},
+    ):
+        assert catalog_uri.default_storage_options(uri, opts) == opts
+    assert catalog_uri.default_storage_options(uri, {"use_ssl": True}) == {"anon": True, "use_ssl": True}
+    monkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/example/token")
+    assert catalog_uri.default_storage_options(uri) == {}
+
+
 def test_non_hf_uris_bypass_hf_listing_and_hats_metadata(monkeypatch):
     from astropt3.data.catalog_uri import default_storage_options, is_hf_catalog, resolve_catalog_uri
 
@@ -156,10 +173,8 @@ def test_non_hf_uris_bypass_hf_listing_and_hats_metadata(monkeypatch):
         with pytest.raises(ValueError):
             resolve_catalog_uri(bad)
 
-    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
-    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
-    monkeypatch.delenv("AWS_PROFILE", raising=False)
-    monkeypatch.delenv("AWS_SHARED_CREDENTIALS_FILE", raising=False)
+    for var in catalog_uri._AWS_CRED_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
     assert default_storage_options("s3://nasa-irsa-euclid-dr1/dr1") == {"anon": True}
     assert default_storage_options("s3://private/bucket", {"anon": False}) == {"anon": False}
     assert default_storage_options("https://archive.example.org/hats") == {}

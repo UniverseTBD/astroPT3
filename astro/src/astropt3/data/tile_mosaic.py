@@ -44,6 +44,18 @@ EUCLID_MER_PATTERNS: dict[str, tuple[str, str]] = {
 }
 
 
+def validate_downsample(downsample: Mapping[str, int]) -> None:
+    """The band registry fixes both flux per pixel and each patch's sky extent."""
+    if not isinstance(downsample, Mapping):
+        raise ValueError("mosaic.downsample must map band names to positive integers")
+    for band, factor in downsample.items():
+        if band not in BAND_REGISTRY:
+            raise ValueError(f"mosaic.downsample has unknown band {band!r}")
+        expected = EUCLID_MER_DOWNSAMPLE.get(band, 1)
+        if type(factor) is not int or factor != expected:
+            raise ValueError(f"mosaic.downsample for {band!r} must be {expected} for its calibrated pixel scale")
+
+
 def downsample_flux_sum(
     raw: np.ndarray, valid: np.ndarray, factor: int
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -239,9 +251,8 @@ def slice_mosaic_cutouts(
         return empty
     ra_arr = np.asarray(ra, dtype=np.float64)
     dec_arr = np.asarray(dec, dtype=np.float64)
-    ds_map = dict(EUCLID_MER_DOWNSAMPLE)
-    if downsample_map:
-        ds_map.update(downsample_map)
+    if downsample_map is not None:
+        validate_downsample(downsample_map)
 
     n = len(ra_arr)
     flux_cube = np.zeros((n, len(bands), cutout_size, cutout_size), dtype=np.float32)
@@ -252,7 +263,7 @@ def slice_mosaic_cutouts(
         if stop_event is not None and stop_event.is_set():
             return empty
         uri = band_uris[band]
-        ds = int(ds_map.get(band, 1))
+        ds = EUCLID_MER_DOWNSAMPLE.get(band, 1)
         fs, path = open_fs_and_path(uri, storage_options)
         info = read_fits_plane_info(fs, path)
 

@@ -15,7 +15,14 @@ _AWS_CRED_ENV_VARS = (
     "AWS_SESSION_TOKEN",
     "AWS_PROFILE",
     "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
 )
+_S3_AUTH_OPTIONS = frozenset({
+    "key", "secret", "token", "profile", "profile_name", "session",
+    "aws_access_key_id", "aws_secret_access_key", "aws_session_token",
+})
 
 
 def is_hf_catalog(repo: str) -> bool:
@@ -79,6 +86,11 @@ def default_storage_options(
     """Return fsspec storage options, defaulting public ``s3://`` URIs to anonymous access."""
     opts = dict(overrides) if overrides else {}
     if uri.startswith("s3://") and "anon" not in opts:
-        if not any(os.environ.get(var) for var in _AWS_CRED_ENV_VARS):
+        # s3fs drops credentials supplied directly or via client_kwargs in anonymous mode.
+        has_auth = any(
+            isinstance(options, Mapping) and not _S3_AUTH_OPTIONS.isdisjoint(options)
+            for options in (opts, opts.get("client_kwargs"))
+        )
+        if not has_auth and not any(os.environ.get(var) for var in _AWS_CRED_ENV_VARS):
             opts["anon"] = True
     return opts
