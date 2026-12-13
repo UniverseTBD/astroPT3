@@ -169,6 +169,18 @@ class MosaicPlaneInfo:
     bzero: float = 0.0
     magzero: float | None = None
     blank: int | None = None
+    cache_version: str | None = None
+
+
+def _cache_version(metadata: Mapping[str, Any]) -> str | None:
+    """Use content validators when available. Size alone cannot identify a file."""
+    for key in ("ETag", "etag", "Content-MD5", "Digest", "generation", "VersionId"):
+        value = metadata.get(key)
+        if value and value != "null" and not str(value).startswith("W/"):
+            return f"{key}={value}"
+    if "mtime" in metadata and "ino" in metadata:
+        return f"{metadata['ino']}:{metadata['mtime']}:{metadata.get('created')}:{metadata['size']}"
+    return None
 
 
 def _parse_fits_header_at(
@@ -193,10 +205,15 @@ def _parse_fits_header_at(
     raise ValueError(f"truncated FITS header at byte {offset} in {path!r}")
 
 
-def read_fits_plane_info(fs: fsspec.AbstractFileSystem, path: str) -> MosaicPlaneInfo:
+def read_fits_plane_info(
+    fs: fsspec.AbstractFileSystem, path: str, *, refresh: bool = False
+) -> MosaicPlaneInfo:
     """Range-read only FITS header blocks to locate the 2D science image plane."""
     offset = 0
-    file_size = int(fs.size(path))
+    # s3fs can otherwise reuse stale directory listings. HTTP forwards kwargs to aiohttp.
+    kwargs = {"refresh": True} if refresh and "s3" in fs.protocol else {}
+    metadata = fs.info(path, **kwargs)
+    file_size = int(metadata["size"])
     while offset < file_size:
         hdr, data_offset = _parse_fits_header_at(fs, path, offset, file_size)
         naxis = int(hdr.get("NAXIS", 0))
@@ -229,6 +246,7 @@ def read_fits_plane_info(fs: fsspec.AbstractFileSystem, path: str) -> MosaicPlan
             bzero=float(hdr.get("BZERO", 0.0)),
             magzero=float(hdr["MAGZERO"]) if "MAGZERO" in hdr else None,
             blank=int(hdr["BLANK"]) if bitpix > 0 and "BLANK" in hdr else None,
+            cache_version=_cache_version(metadata),
         )
     raise ValueError(f"no 2D science image HDU found in {path!r}")
 
@@ -259,6 +277,10 @@ def read_decoded_row_block(
         out = np.empty((nrows, info.width), dtype=np.float32)
     row_bytes = info.width * info.dtype.itemsize
     rows_per_chunk = max(1, chunk_bytes // row_bytes) if chunk_bytes > 0 else nrows
+    if info.cache_version is None:
+        cache = None
+    else:
+        cache_uri = f"{cache_uri or path}|{info.cache_version}"
     aligned = cache is not None and chunk_bytes > 0
     first = y0 - y0 % rows_per_chunk if aligned else y0
     starts = range(first, y1, rows_per_chunk)
@@ -279,14 +301,16 @@ def read_decoded_row_block(
         arr = np.frombuffer(buf, dtype=info.dtype).reshape(-1, info.width)
         ov0, ov1 = max(y0, b0), min(y1, b1)
         sub = arr[ov0 - b0 : ov1 - b0]
-        # FITS BLANK is a stored integer. Compare before scaling or losing int32 precision.
         dest = out[ov0 - y0 : ov1 - y0]
-        dest[:] = sub
+        # Unsigned FITS integers can have a large offset (e.g. BZERO=2**31).
+        # Round only the physical value to float32, and test BLANK in stored units.
+        if info.bscale == 1 and info.bzero == 0:
+            dest[:] = sub
+        else:
+            scaled = sub if info.bscale == 1 else np.multiply(sub, info.bscale, dtype=np.float64)
+            np.add(scaled, info.bzero, dtype=np.float64, out=dest)
         if info.blank is not None:
             dest[sub == info.blank] = np.nan
-        if info.bscale != 1.0 or info.bzero != 0.0:
-            dest *= np.float32(info.bscale)
-            dest += np.float32(info.bzero)
 
     if len(starts) == 1 or max_concurrency <= 1:
         for start in starts:

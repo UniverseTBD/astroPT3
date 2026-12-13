@@ -235,6 +235,24 @@ def test_s3_and_http_probe_reports_cached_filesystem_reads(tmp_path, monkeypatch
         assert wire["by_source"][name]["fetches"] == count
 
 
+def test_byte_probe_strips_url_credentials_without_changing_request(tmp_path, monkeypatch):
+    uri = "https://user:private@archive.example.org/hats/mosaic.fits?signature=private#private"
+
+    async def cat(self, path, **kwargs):
+        assert path == uri
+        return b"abc"
+
+    monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(HTTPFileSystem, "_cat_file", cat)
+    telemetry.register_catalog_sources([{"name": "mirror", "repo": uri}])
+    assert telemetry.install_byte_probe()
+    assert HTTPFileSystem().cat_file(uri) == b"abc"
+    entry = json.loads((tmp_path / "bytes.rank0.main.jsonl").read_text())
+    assert entry["source"] == "mirror"
+    assert entry["path"] == "https://archive.example.org/hats/mosaic.fits"
+    assert "private" not in str(telemetry._REPO_TO_SOURCE)
+
+
 def test_http_byte_probe_records_whole_file_fetch_all_once(tmp_path, monkeypatch):
     monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
 

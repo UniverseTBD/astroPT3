@@ -15,6 +15,7 @@ from typing import Any
 
 import fsspec
 import numpy as np
+from astropy.coordinates import SkyCoord
 
 from .band_registry import BAND_REGISTRY
 from .mosaic_io import (
@@ -75,15 +76,18 @@ def downsample_flux_sum(
     return flux, fill_mask
 
 
-def _cutout(strip: np.ndarray, x: int, y: int, size: int, factor: int):
-    """Zero-pad at image edges before combining native pixels."""
+def _cutout(strip: np.ndarray, x: int, y: int, size: int, factor: int, *, zero_is_missing: bool):
+    """Mark padding independently of measured zeros before combining native pixels."""
     raw = strip[max(0, y) : y + size, max(0, x) : x + size]
     if raw.shape != (size, size):
-        padded = np.zeros((size, size), dtype=np.float32)
+        padded = np.full((size, size), np.nan, dtype=np.float32)
         dy, dx = max(-y, 0), max(-x, 0)
         padded[dy : dy + raw.shape[0], dx : dx + raw.shape[1]] = raw
         raw = padded
-    return downsample_flux_sum(raw, np.isfinite(raw) & (raw != 0), factor)
+    valid = np.isfinite(raw)
+    if zero_is_missing:
+        valid &= raw != 0
+    return downsample_flux_sum(raw, valid, factor)
 
 
 def _row_windows(
@@ -157,8 +161,8 @@ def slice_mosaic_cutouts(
     )
     if not bands or len(ra) == 0 or (stop_event is not None and stop_event.is_set()):
         return empty
-    ra = np.asarray(ra, dtype=np.float64)
-    dec = np.asarray(dec, dtype=np.float64)
+    # A bad latitude must not prevent projecting the other objects in the tile.
+    sky = SkyCoord(ra, np.where(np.abs(dec) <= 90, dec, np.nan), unit="deg", frame="icrs")
     if downsample_map is not None:
         validate_downsample(downsample_map)
 
@@ -171,9 +175,9 @@ def slice_mosaic_cutouts(
         if stop_event is not None and stop_event.is_set():
             return empty
         fs, path = open_fs_and_path(uri, storage_options)
-        info = read_fits_plane_info(fs, path)
+        info = read_fits_plane_info(fs, path, refresh=cache is not None)
 
-        px, py = info.wcs.world_to_pixel_values(ra, dec)
+        px, py = info.wcs.world_to_pixel(sky)
         in_bounds &= (px >= 0) & (px < info.width) & (py >= 0) & (py < info.height)
         if not in_bounds.any():
             break
@@ -186,6 +190,8 @@ def slice_mosaic_cutouts(
 
         indices = np.flatnonzero(in_bounds)
         factor = EUCLID_MER_DOWNSAMPLE.get(band, 1)
+        # Only floating-point Euclid MER maps use zero as a no-coverage sentinel.
+        zero_is_missing = band in EUCLID_MER_BANDS and info.dtype.kind == "f"
         size = cutout_size * factor
         left = np.rint(px[indices]).astype(np.int64) - size // 2
         top = np.rint(py[indices]).astype(np.int64) - size // 2
@@ -196,7 +202,9 @@ def slice_mosaic_cutouts(
         )
         for origin, strip, ready in windows:
             for i in ready:
-                flux, mask = _cutout(strip, int(left[i]), int(top[i]) - origin, size, factor)
+                flux, mask = _cutout(
+                    strip, int(left[i]), int(top[i]) - origin, size, factor, zero_is_missing=zero_is_missing
+                )
                 if zp_scale != 1.0:
                     flux *= np.float32(zp_scale)
                 flux_cube[indices[i], b_idx] = flux

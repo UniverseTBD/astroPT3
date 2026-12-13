@@ -552,6 +552,7 @@ class CatalogStream:
         self.hf_listing: bytes | None = None
         self.hats_metadata: bytes | None = None
         registry = config.modality_registry()
+        self.modality_names = frozenset(registry.names())
         self.stars = [_Star([anchor, *partners], registry) for anchor in anchors]
         if len({c['name'] for c in self.catalogs}) != len(self.catalogs):
             raise ValueError("catalog names must be unique identifiers")

@@ -124,7 +124,7 @@ class TileShuffleRing:
 
     def __init__(
         self,
-        tile_tasks: Iterator[tuple[Any, Any]],
+        tile_tasks: Iterator[tuple[Any, Any] | None],
         fetch_fn: Callable[[Any, Any], list[dict]],
         *,
         ring_tiles: int = 4,
@@ -149,7 +149,7 @@ class TileShuffleRing:
     def _submit_up_to_capacity(self) -> None:
         while len(self._ring) + len(self._in_flight) < self._capacity:
             task = next(self._tasks, None)
-            if task is None:
+            if task is None:  # Paused or exhausted. Drain outstanding work before reading further.
                 break
             self._in_flight.append(self._pool.submit(self._fetch_fn, *task))
 
@@ -218,26 +218,25 @@ def _eligible_mask(frame, mcfg: MosaicConfig):
 
 
 def _iter_tile_tasks(
-    reader, mcfg: MosaicConfig, *, keep_non_mosaic: bool, rng: np.random.Generator
+    frame, mcfg: MosaicConfig, *, keep_non_mosaic: bool, rng: np.random.Generator
 ) -> Iterator[tuple[Any, Any]]:
     tile_col = mcfg.tile_column + mcfg.suffix
     cap = mcfg.max_objects_per_tile
-    for frame in reader:
-        if frame.empty:
-            continue
-        eligible = _eligible_mask(frame, mcfg)
-        if keep_non_mosaic and not eligible.all():
-            others = frame.loc[~eligible]
-            for start in range(0, len(others), mcfg.draw_size):
-                yield None, others.iloc[start : start + mcfg.draw_size]
-            del others
-        groups = list(frame.loc[eligible].groupby(tile_col, sort=False))
-        del frame
-        rng.shuffle(groups)
-        for tile_id, group in groups:
-            if cap is not None and len(group) > cap:
-                group = group.iloc[np.sort(rng.choice(len(group), size=cap, replace=False))]
-            yield tile_id, group
+    if frame.empty:
+        return
+    eligible = _eligible_mask(frame, mcfg)
+    if keep_non_mosaic and not eligible.all():
+        others = frame.loc[~eligible]
+        for start in range(0, len(others), mcfg.draw_size):
+            yield None, others.iloc[start : start + mcfg.draw_size]
+        del others
+    groups = list(frame.loc[eligible].groupby(tile_col, sort=False))
+    del frame
+    rng.shuffle(groups)
+    for tile_id, group in groups:
+        if cap is not None and len(group) > cap:
+            group = group.iloc[np.sort(rng.choice(len(group), size=cap, replace=False))]
+        yield tile_id, group
 
 
 def _fetch_mosaic_tile(
@@ -264,7 +263,9 @@ def _fetch_mosaic_tile(
         # Each record owns its cutout so a single record cannot pin a whole tile.
         for j, i in enumerate(kept):
             images[i] = {"flux": flux[j].copy(), "band": list(bands)}
-            if mask[j].any():
+            # Without a mask the sequencer treats exact zeros as missing, including
+            # measured zeros and fully valid subpixels whose sum cancels.
+            if mask[j].any() or (flux[j] == 0).any():
                 images[i]["fill_mask"] = mask[j].copy()
         del flux, mask
 
@@ -344,24 +345,21 @@ def open_mosaic_draws(
         )
         return
 
-    # Bound upstream draws without records, allowing the ring to prime and refill.
     frames_read = 0
-    limit = _MAX_EMPTY_FRAMES + mcfg.ring_tiles + mcfg.prefetch_tiles
+    rng = np.random.default_rng(seed)
 
-    def checked_frames():
+    def tasks():
         nonlocal frames_read
         for frame in reader:
             frames_read += 1
-            if frames_read > limit:
-                raise RuntimeError(
-                    f"Mosaic catalog {mcfg.name!r} produced no records in {limit} consecutive "
-                    "draws. Check shard coverage, quality flags, WCS and min_valid_fraction."
-                )
-            yield frame
+            yield from _iter_tile_tasks(frame, mcfg, keep_non_mosaic=keep_non_mosaic, rng=rng)
+            # At the limit pause submission. The ring can still emit records from
+            # these frames, resetting the budget before we read another frame.
+            while frames_read >= _MAX_EMPTY_FRAMES:
+                yield None
 
-    tasks = _iter_tile_tasks(checked_frames(), mcfg, keep_non_mosaic=keep_non_mosaic, rng=np.random.default_rng(seed))
     ring = TileShuffleRing(
-        tasks, fetch_tile, ring_tiles=mcfg.ring_tiles, prefetch_tiles=mcfg.prefetch_tiles,
+        tasks(), fetch_tile, ring_tiles=mcfg.ring_tiles, prefetch_tiles=mcfg.prefetch_tiles,
         min_initial_tiles=mcfg.min_initial_tiles, seed=seed, stop_event=stop_event,
     )
     with closing(ring):
@@ -372,5 +370,10 @@ def open_mosaic_draws(
             if len(batch) == mcfg.draw_size:
                 yield batch
                 batch = []
+        if frames_read >= _MAX_EMPTY_FRAMES:
+            raise RuntimeError(
+                f"Mosaic catalog {mcfg.name!r} produced no records in {_MAX_EMPTY_FRAMES} consecutive "
+                "draws. Check shard coverage, quality flags, WCS and min_valid_fraction."
+            )
         if batch:
             yield batch

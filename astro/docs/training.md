@@ -73,6 +73,17 @@ not injected by the script (see §9).
 and split masks; LSDB applies footprint filtering and matching, pinned by
 `uv.lock`; AstroPT applies calibration and quality gates.
 
+For authenticated catalogs, prefer credentials from the environment. The
+training and throughput scripts pass the full catalog settings to the loader.
+Saved recipes and reports omit URL credentials, query strings and fragments
+and retain only the boolean `anon`, `use_ssl`, `requester_pays` and
+`version_aware` storage options. Keep the original recipe for reruns.
+
+Mosaic cutouts mask padding, non-finite values and FITS `BLANK` pixels.
+Floating-point Euclid MER maps also use zero for missing coverage. The disk
+cache reuses pixel ranges only when the file has a version identifier, such
+as an S3 ETag or local inode and timestamps.
+
 Governing knobs, top to bottom:
 
 ```yaml

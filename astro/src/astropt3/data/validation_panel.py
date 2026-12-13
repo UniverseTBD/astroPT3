@@ -105,7 +105,10 @@ def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
                             object_id = record["object_id"]
                             if object_id in panel:
                                 continue
-                            panel[object_id] = sequencer.build(record, epoch=PANEL_SEED)
+                            # Independent draws can reuse a record key for different surveys.
+                            panel[object_id] = sequencer.build(
+                                record, epoch=PANEL_SEED, only_modalities=stream.modality_names
+                            )
                             if hsc_id is not None:
                                 seen_hsc_ids.add(hsc_id)
                             if len(panel) == target:

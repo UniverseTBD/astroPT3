@@ -154,6 +154,7 @@ def capture_flop_estimate(trainer) -> dict:
 
 def capture_context(torch, trainer, loader) -> dict:
     import psutil
+    from astropt3.data.catalog_uri import public_catalog_spec
 
     device = torch.cuda.get_device_properties(torch.cuda.current_device())
     cpuinfo = Path("/proc/cpuinfo")
@@ -178,7 +179,7 @@ def capture_context(torch, trainer, loader) -> dict:
         "code": {"astropt3": revision(REPO), "nanotron": revision(REPO / "nanotron")},
         "num_loading_workers": loader.num_workers,
         "loader": {
-            "catalog_stream": dataset.catalog_stream.spec,
+            "catalog_stream": public_catalog_spec(dataset.catalog_stream.spec),
             "modalities": dataset.config.modalities,
         },
         "init_method": trainer.config.model.init_method.__class__.__name__,
@@ -186,10 +187,13 @@ def capture_context(torch, trainer, loader) -> dict:
     }
 
 
-def run_training(output: Path, warmup_steps: int, steps: int, state: dict, started: float) -> None:
+def run_training(
+    output: Path, warmup_steps: int, steps: int, state: dict, started: float, *, runtime_stream=None
+) -> None:
     """Reuse nanotron setup and train; exceptions remain failures for torchrun."""
     import torch
     import torch.distributed as dist
+    from astropt3.data.nanotron_loader import load_with_catalog_access
 
     sys.path.insert(0, str(REPO / "nanotron"))
     from run_train import (  # pyright: ignore[reportMissingImports] -- checkout path above
@@ -201,7 +205,7 @@ def run_training(output: Path, warmup_steps: int, steps: int, state: dict, start
         trainer = DistributedTrainer(str(output / "effective.yaml"), benchmark=True)
         if trainer.config.checkpoints.resume_checkpoint_path and trainer.init_checkpoint_path is None:
             raise ValueError("explicit resume could not be resolved; refusing random initialization")
-        dataloaders = get_dataloader(trainer)
+        dataloaders = load_with_catalog_access(trainer, get_dataloader, runtime_stream)
         state.update(
             start_step=trainer.metadata.last_train_step,
             dp_rank=dist.get_rank(trainer.parallel_context.dp_pg),
@@ -214,7 +218,8 @@ def run_training(output: Path, warmup_steps: int, steps: int, state: dict, start
         state.update(status="complete", startup_s=trainer.telemetry_started_at - started,
                      whole_run_s=time.perf_counter() - started, ended_at=time.time())
     except BaseException as error:
-        state.update(status="failed", error=f"{type(error).__name__}: {error}")
+        message = type(error).__name__ if runtime_stream is not None else f"{type(error).__name__}: {error}"
+        state.update(status="failed", error=message)
         raise
     finally:
         write_json(output / f"rank{state['rank']}.json", state)
@@ -222,6 +227,8 @@ def run_training(output: Path, warmup_steps: int, steps: int, state: dict, start
 
 def main(argv=None):
     started = time.perf_counter()
+    from astropt3.data.catalog_uri import separate_catalog_access
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="new directory on shared output storage")
@@ -237,6 +244,10 @@ def main(argv=None):
     baseline = yaml.safe_load(baseline_text)
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     effective, overrides = prepare_config(baseline, output, world, args.warmup_steps, args.steps)
+    runtime_stream = separate_catalog_access(baseline)
+    if runtime_stream is not None:
+        separate_catalog_access(effective)
+        baseline_text = yaml.safe_dump(baseline, sort_keys=False)
     manifest = {
         "schema_version": 1, "world_size": world,
         "parallelism": {key: baseline["parallelism"].get(key, 1) for key in
@@ -266,7 +277,7 @@ def main(argv=None):
             raise RuntimeError(publication[0])
         validate_output(output, manifest)
         os.environ["ASTROPT3_TELEMETRY_DIR"] = str(output)
-        run_training(output, args.warmup_steps, args.steps, {"rank": rank}, started)
+        run_training(output, args.warmup_steps, args.steps, {"rank": rank}, started, runtime_stream=runtime_stream)
         dist.barrier()
     finally:
         if rank == 0 and not publication[0]:

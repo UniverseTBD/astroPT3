@@ -25,6 +25,51 @@ _S3_AUTH_OPTIONS = frozenset({
 })
 
 
+def public_uri(uri: str) -> str:
+    """Remove userinfo, signed query parameters and fragments from logged paths."""
+    path = uri.partition("?")[0].partition("#")[0]
+    if "://" not in path:
+        return path
+    scheme, rest = path.split("://", 1)
+    authority, slash, tail = rest.partition("/")
+    return f"{scheme}://{authority.rpartition('@')[2]}{slash}{tail}"
+
+
+def public_catalog_spec(spec: dict) -> dict:
+    """Build a reportable copy without arbitrary backend credentials or headers."""
+    def public_catalog(catalog):
+        result = dict(catalog)
+        if "storage_options" in result:
+            result["storage_options"] = {
+                key: value for key, value in result["storage_options"].items()
+                if key in {"anon", "use_ssl", "requester_pays", "version_aware"} and type(value) is bool
+            }
+        result["repo"] = public_uri(result["repo"])
+        if "mosaic" in result:
+            mosaic = result["mosaic"] = dict(result["mosaic"])
+            for key in ("root", "path_template"):
+                if mosaic.get(key):
+                    mosaic[key] = public_uri(mosaic[key])
+        return result
+
+    public = dict(spec)
+    for key in ("anchors", "catalogs"):
+        if key in spec:
+            public[key] = [public_catalog(catalog) for catalog in spec[key]]
+    return public
+
+
+def separate_catalog_access(config: dict) -> dict | None:
+    """Sanitize a single-stage runner config in place and retain private access only for loading."""
+    dataset = config["data_stages"][0]["data"]["dataset"]
+    stream = dataset["catalog_stream"]
+    public = public_catalog_spec(stream)
+    if public == stream:
+        return None
+    dataset["catalog_stream"] = public
+    return stream
+
+
 def hf_repo_path(repo: str) -> str | None:
     """Extract namespace/name[@revision] from HF shorthand or a dataset URI."""
     if not isinstance(repo, str):

@@ -60,6 +60,26 @@ def test_euclid_validation_packs_active_bands_and_replays_across_shards(monkeypa
     assert panel.load_validation_panel(config, 16, 2048, 1, 1)[0] == ids
 
 
+def test_independent_surveys_can_reuse_image_key(monkeypatch, panel_config):
+    spectra = next(m for m in panel_config.modalities if m["name"] == "spectra")
+    config = hf_config_from_modalities([spectra, {
+        "name": "euclid_vis", "family": "image", "source": "euclid", "band": "euclid-vis",
+        "record_keys": ["image"], "input_size": 64, "patch_size": 8, "max_positions": 144,
+    }])
+
+    def draws(self, **kwargs):
+        if self.spec["anchors"][0]["name"] == "euclid":
+            yield 0, [{"object_id": "euclid:1", "image": {"band": ["euclid-vis"], "flux": torch.ones(1, 96, 96)}}]
+        else:
+            yield 0, [make_record(3, image_only_fraction=0.)]  # DESI + Legacy under "image"
+
+    monkeypatch.setattr(panel.CatalogStream, "draws", draws)
+    ids, shards = panel.load_validation_panel(config, 2, 1024, 1, 1)
+    assert len(ids) == 2 and ids[-1] == "euclid:1"
+    assert shards[0][0]["euclid_vis_values"].shape == (144, 64)
+    assert len(shards[0][0]["spectra_values"]) > 0
+
+
 def test_validation_catalog_override_rejects_training_split(tmp_path, monkeypatch, panel_config):
     path = tmp_path / "train.yaml"
     path.write_text("split: train\n")
