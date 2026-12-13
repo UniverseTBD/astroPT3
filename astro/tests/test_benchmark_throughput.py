@@ -85,46 +85,6 @@ def test_output_must_be_new_and_retains_exact_baseline(baseline, tmp_path):
     assert (output / "baseline.yaml").read_text() == text
 
 
-def test_private_catalog_options_only_reach_loader(baseline, tmp_path, monkeypatch):
-    import torch
-    import torch.distributed as dist
-    from astropt3.data.nanotron_loader import load_with_catalog_access
-
-    stream = baseline["data_stages"][0]["data"]["dataset"]["catalog_stream"]
-    stream["anchors"][0].update(
-        repo="https://user:TEST_SECRET_138@host/catalog?key=TEST_SECRET_138",
-        storage_options={"anon": False, "secret": "TEST_SECRET_138", "client_kwargs": {"aws_session_token": "TEST_SECRET_138"}},
-        mosaic={"root": "https://host/data?sig=TEST_SECRET_138", "path_template": "{root}/{tileid}?sig=TEST_SECRET_138"},
-    )
-    recipe = tmp_path / "input.yaml"
-    recipe.write_text(yaml.safe_dump(baseline))
-    output = tmp_path / "run"
-    for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE"):
-        monkeypatch.setenv(name, "1" if name == "WORLD_SIZE" else "0")
-    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
-    monkeypatch.setattr(dist, "init_process_group", lambda **kw: None)
-    monkeypatch.setattr(dist, "broadcast_object_list", lambda *args, **kw: None)
-    monkeypatch.setattr(dist, "destroy_process_group", lambda: None)
-
-    def train(*args, runtime_stream):
-        assert runtime_stream == stream
-        saved = yaml.safe_load((output / "effective.yaml").read_text())
-        dataset = SimpleNamespace(**saved["data_stages"][0]["data"]["dataset"])
-        assert dataset.catalog_stream["anchors"][0]["storage_options"] == {"anon": False}
-        data = SimpleNamespace(dataset=dataset)
-        trainer = SimpleNamespace(config=SimpleNamespace(data_stages=[SimpleNamespace(data=data)]))
-        captured = load_with_catalog_access(trainer, lambda t: t.config.data_stages[0].data.dataset, runtime_stream)
-        assert captured.catalog_stream == stream
-        assert data.dataset is dataset and "TEST_SECRET_138" not in str(dataset)
-        raise RuntimeError("stop before training")
-
-    monkeypatch.setattr(bench, "run_training", train)
-    with pytest.raises(RuntimeError, match="stop before training"):
-        bench.main(["--config-file", str(recipe), "--output", str(output)])
-    for path in output.iterdir():
-        assert "TEST_SECRET_138" not in path.read_text(), path
-
-
 def test_stale_node_local_output_is_rejected(tmp_path):
     old_manifest = {"schema_version": 1, "run_id": "previous-invocation"}
     (tmp_path / "run.json").write_text(json.dumps(old_manifest))
@@ -246,7 +206,4 @@ def test_capture_reports_actual_catalog_policy(monkeypatch):
     report = context["loader"]
     assert report["modalities"] == dataset.config.modalities
     assert report["catalog_stream"] == spec
-    spec["catalogs"][0]["storage_options"] = {"headers": {"Authorization": "private"}}
-    context = bench.capture_context(fake_torch, trainer, SimpleNamespace(dataset=dataset, num_workers=0))
-    assert "private" not in json.dumps(context)
     assert not {"legacy_catalog", "legacy_columns", "desi_catalog", "desi_columns"} & report.keys()

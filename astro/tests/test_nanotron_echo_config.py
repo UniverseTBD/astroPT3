@@ -67,29 +67,6 @@ def test_default_recipe_round_trips_catalog_stream(tmp_path):
     assert restored.model.model_config.modalities == raw["model"]["model_config"]["modalities"]
 
 
-def test_checkpoint_yaml_excludes_private_loader_settings(tmp_path):
-    from astropt3.data.catalog_uri import separate_catalog_access
-    from astropt3.data.nanotron_loader import load_with_catalog_access
-
-    baseline = Path(__file__).resolve().parents[1] / "configs/nanotron/astropt3-85m.yaml"
-    raw = yaml.safe_load(baseline.read_text())
-    stream = raw["data_stages"][0]["data"]["dataset"]["catalog_stream"]
-    stream["anchors"][0]["storage_options"] = {"token": "TEST_SECRET_138"}
-    private = separate_catalog_access(raw)
-    config = nanotron_config.get_config_from_dict(raw)
-
-    def fail_after_access(trainer):
-        runtime = trainer.config.data_stages[0].data.dataset.catalog_stream
-        assert runtime == stream
-        raise RuntimeError("loader failed")
-
-    with pytest.raises(RuntimeError, match="loader failed"):
-        load_with_catalog_access(SimpleNamespace(config=config), fail_after_access, private)
-    path = tmp_path / "config.yaml"
-    config.save_as_yaml(path)
-    assert "TEST_SECRET_138" not in path.read_text()
-
-
 def test_derived_gpu_smoke_keeps_tiny_training_contract(tmp_path):
     from test_nanotron_gpu import smoke_config
 

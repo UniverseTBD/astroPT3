@@ -25,7 +25,6 @@ import yaml
 from astropt3.data import nanotron_loader as loader
 from astropt3.data import telemetry
 from astropt3.data.catalog_stream import CatalogStream
-from astropt3.data.catalog_uri import separate_catalog_access
 from astropt3.data.echo import validate_echo_factor
 
 REPO = Path(__file__).resolve().parents[2]
@@ -203,7 +202,6 @@ def main():
             raise ValueError(f"max-steps must be in 1..{target_steps}")
     except (OSError, ValueError, KeyError, TypeError, NotImplementedError, yaml.YAMLError) as error:
         parser.error(f"Invalid configuration or resume: {error}")
-    runtime_stream = separate_catalog_access(config)
     output.mkdir(parents=True, exist_ok=False)
     effective = output / "effective.yaml"
     effective.write_text(yaml.safe_dump(config, sort_keys=False))
@@ -262,7 +260,7 @@ def main():
         if trainer.rng_restored:
             state["rng_restored"] = True
         trainer.config.save_as_yaml(output / "resolved.yaml")
-        dataloaders = loader.load_with_catalog_access(trainer, get_dataloader, runtime_stream)
+        dataloaders = get_dataloader(trainer)
         throughput = Throughput(
             [modality["name"] for modality in config["model"]["model_config"]["modalities"]],
             target_steps, trainer.metadata.last_train_step,
@@ -307,10 +305,7 @@ def main():
                 raise RuntimeError(f"Training ended before the requested {target_steps} steps")
             run.summary.update({key: state[key] for key in ("status", "start_step", "completed_steps", "parameters")})
     except BaseException as error:
-        # Backend exceptions may echo request headers or signed URLs.
-        private = runtime_stream is not None or os.environ.get("ASTROPT3_VALIDATION_CATALOGS")
-        message = type(error).__name__ if private else f"{type(error).__name__}: {error}"
-        state.update(status="failed", error=message)
+        state.update(status="failed", error=f"{type(error).__name__}: {error}")
         raise
     finally:
         (output / "run.json").write_text(json.dumps(state, indent=2) + "\n")

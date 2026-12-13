@@ -116,7 +116,7 @@ class _Star:
         names = set()
         for index, catalog in enumerate(self.catalogs):
             if not isinstance(catalog, dict) or set(catalog) - {
-                "name", "repo", "decoder", "record_key", "scalar_columns", "how", "storage_options", "mosaic",
+                "name", "repo", "decoder", "record_key", "scalar_columns", "how", "mosaic",
             }:
                 raise ValueError("catalog entry has unknown fields or is not a mapping")
             name = catalog.get("name")
@@ -125,8 +125,6 @@ class _Star:
             names.add(name)
             repo = catalog.get("repo")
             resolve_catalog_uri(repo)
-            if "storage_options" in catalog and not isinstance(catalog["storage_options"], dict):
-                raise ValueError(f"catalog {name!r} storage_options must be a mapping")
             decoder = catalog.get("decoder")
             if not isinstance(decoder, str) or decoder not in _PROFILES:
                 raise ValueError(f"catalog {name!r} has unsupported decoder {decoder!r}")
@@ -146,8 +144,7 @@ class _Star:
                 if "mosaic" not in catalog:
                     raise ValueError(f"catalog {name!r} with decoder {decoder!r} requires a 'mosaic' mapping")
                 self.mosaic = normalize_mosaic_config(
-                    catalog["mosaic"], decoder, name=name, suffix=suffix,
-                    record_key=catalog["record_key"], storage_options=catalog.get("storage_options"),
+                    catalog["mosaic"], decoder, name=name, suffix=suffix, record_key=catalog["record_key"],
                 )
                 self.columns.extend(self.mosaic.catalog_columns(with_suffix=True))
             elif "mosaic" in catalog:
@@ -692,7 +689,7 @@ class CatalogStream:
                         else:
                             uri = resolve_catalog_uri(catalog["repo"])
                             open_kwargs: dict[str, Any] = {"columns": dedup_cols}
-                            if storage_options := default_storage_options(uri, catalog.get("storage_options")):
+                            if storage_options := default_storage_options(uri):
                                 open_kwargs["storage_options"] = storage_options
                             opened_cat = open_catalog(uri, **open_kwargs)
                             if catalog["name"] in anchor_names:

@@ -6,7 +6,6 @@ because nanotron only moves top-level tensors to the device.
 
 from __future__ import annotations
 
-import copy
 import math
 import re
 import zlib
@@ -344,21 +343,6 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
                 counts["tokens_nonpad"] += len(obj)
         if flush_tail and any(used):
             yield flatten(self.collator.collate_rows(rows))
-
-
-def load_with_catalog_access(trainer, get_dataloader, runtime_stream):
-    """Keep private catalog options out of Nanotron's saved config and checkpoints."""
-    if runtime_stream is None:
-        return get_dataloader(trainer)
-    data = trainer.config.data_stages[0].data
-    original = data.dataset
-    # TP may defer building the loader via a partial that captures the dataset args.
-    data.dataset = copy.copy(original)
-    try:
-        data.dataset.catalog_stream = runtime_stream
-        return get_dataloader(trainer)
-    finally:
-        data.dataset = original
 
 
 def build_astropt3_dataloader(

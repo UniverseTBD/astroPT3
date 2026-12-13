@@ -38,7 +38,7 @@ from threading import Lock
 from typing import Any
 
 from ..tokenization import BOS_ID, PAD_ID
-from .catalog_uri import hf_repo_path, public_uri
+from .catalog_uri import hf_repo_path
 from .echo import ECHO_METADATA
 
 TELEMETRY_DIR_ENV = "ASTROPT3_TELEMETRY_DIR"
@@ -56,7 +56,7 @@ _CATALOG_SOURCES = {
 def _normalize_source_prefix(uri: str) -> str:
     if hf_path := hf_repo_path(uri):
         return hf_path.partition("@")[0]
-    return public_uri(uri).split("://", 1)[-1].rstrip("/")
+    return uri.split("://", 1)[-1].rstrip("/")
 
 
 _REPO_TO_SOURCE = {_normalize_source_prefix(uri): name for name, uri in _CATALOG_SOURCES.items()}
@@ -122,7 +122,6 @@ def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
     lock = Lock()
 
     def record_path(path: str, payload: bytes, start: int, began: float, clock: float) -> None:
-        path = public_uri(path)
         entry = {
             "t": began, "wait_s": time.perf_counter() - clock,
             "rank": world_rank, "dp_rank": rank, "worker": worker,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 from contextlib import closing
@@ -161,11 +160,7 @@ def test_local_hats_euclid_mer_mosaic_end_to_end_and_zero_hf_hooks(tmp_path, mon
     for fn_name in ("seed_hf_listing", "enable_hf_concurrent_ranges", "enable_hf_coalesced_parquet_reads"):
         monkeypatch.setattr(streaming, fn_name, Mock(side_effect=AssertionError(fn_name)))
 
-    cache_dir = tmp_path / "nvme_cache"
-    spec = _euclid_spec(
-        tmp_path, ring_tiles=4, prefetch_tiles=2, draw_size=12,
-        cache_dir=str(cache_dir), cache_max_bytes=64 * 1024 * 1024,
-    )
+    spec = _euclid_spec(tmp_path, ring_tiles=4, prefetch_tiles=2, draw_size=12)
     tiny = dict(
         hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=2,
         num_key_value_heads=2, jetformer_flow_steps=2, jetformer_flow_hidden=16,
@@ -178,8 +173,6 @@ def test_local_hats_euclid_mer_mosaic_end_to_end_and_zero_hf_hooks(tmp_path, mon
     # Spatial decorrelation: first 8 records span multiple distinct tiles (not single-tile order).
     tile_ids_first8 = {int(r["source_ids"]["euclid"]) // 10 for r in records[:8]}
     assert len(tile_ids_first8) >= 3
-    # Disk read-through cache was populated.
-    assert any((cache_dir / "astropt3-mosaic").glob("*.bin"))
 
     # Per-record arrays must own their memory, and VIS peaks must agree across zeropoints.
     flux = {int(r["source_ids"]["euclid"]): r["euclid_image"]["flux"] for r in records}
@@ -263,7 +256,7 @@ def test_rolling_row_window_slicer_handles_boundary_straddle_with_zero_re_reads(
     mosaic_root = tmp_path / "mer_roll"
     df = _write_synthetic_euclid_tiles(mosaic_root, [(102000099, 15.0, 5.0, 24.5)])
     clean = df[df["det_quality_flag"] == 0].iloc[:3]
-    resolver = tm.TileMosaicResolver(str(mosaic_root), layout="euclid_mer")
+    resolver = tm.TileMosaicResolver(str(mosaic_root))
     band_uris = resolver.resolve(102000099, tm.EUCLID_MER_BANDS)
     args = band_uris, clean["ra"].to_numpy(), clean["dec"].to_numpy()
     reference = tm.slice_mosaic_cutouts(*args)
@@ -275,37 +268,6 @@ def test_rolling_row_window_slicer_handles_boundary_straddle_with_zero_re_reads(
         assert len(spans) > 1 and all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
     for actual, expected in zip(rolling, reference, strict=True):
         np.testing.assert_array_equal(actual, expected)
-
-
-@pytest.mark.parametrize("concurrent_delete", [False, True])
-def test_bounded_file_cache_lru_eviction(tmp_path, monkeypatch, concurrent_delete):
-    cache = mio.BoundedFileCache(tmp_path / "ring", max_bytes=200)
-    unrelated = [tmp_path / "ring" / "checkpoint.bin", cache.directory / "other.bin"]
-    for path in unrelated:
-        path.write_bytes(b"x" * 300)
-    k1, k2, k3 = [cache.key_for("u", str(i)) for i in range(3)]
-    cache.put(k1, b"a" * 90)
-    cache.put(k2, b"b" * 90)
-    for i, key in enumerate((k1, k2)):
-        os.utime(cache._entry_path(key), (1000 + i, 1000 + i))
-    assert cache.get(k1) == b"a" * 90  # Refreshing k1 makes k2 the eviction target.
-
-    if concurrent_delete:
-        unlink = Path.unlink
-
-        def racing_unlink(path, **kwargs):
-            assert path == cache._entry_path(k2)
-            unlink(path)  # A sibling worker deleted this entry first.
-            unlink(path, **kwargs)
-
-        monkeypatch.setattr(Path, "unlink", racing_unlink)
-
-    cache.put(k3, b"c" * 90)
-    assert cache.get(k1) == b"a" * 90
-    assert cache.get(k2) is None
-    assert cache.get(k3) == b"c" * 90
-    for path in unrelated:
-        assert path.read_bytes() == b"x" * 300
 
 
 def test_fixed_sample_mosaic_stream_is_deterministic_across_tile_latencies(tmp_path, monkeypatch):
@@ -342,7 +304,7 @@ def test_fixed_sample_mosaic_stream_is_deterministic_across_tile_latencies(tmp_p
 def test_file_uri_mosaic_resolver_and_missing_wcs_rejected(tmp_path):
     mosaic_root = tmp_path / "mer"
     _write_synthetic_euclid_tiles(mosaic_root, [(102000031, 15.0, -10.0, 24.5)])
-    resolver = tm.TileMosaicResolver(f"file://{mosaic_root}", layout="euclid_mer")
+    resolver = tm.TileMosaicResolver(f"file://{mosaic_root}")
     resolved = resolver.resolve(102000031, ["euclid-vis"])
     assert resolved["euclid-vis"].startswith("file:///")
     fs, fpath = mio.open_fs_and_path(resolved["euclid-vis"])
@@ -386,43 +348,20 @@ def test_fixed_sample_mosaic_draws_advance_across_partitions(tmp_path, monkeypat
     assert len(tiles0) == 1 and len(tiles1) == 1 and tiles0 != tiles1
 
 
-def test_bounded_file_cache_grid_alignment_and_tmp_cleanup(tmp_path, monkeypatch):
-    # Aligned cache chunks hit even when a second read starts on a shifted row.
-    path = tmp_path / "grid.fits"
-    plane = np.arange(320 * 160, dtype=np.float32).reshape(320, 160) + 1.0
-    fits.PrimaryHDU(data=plane, header=_make_tan_header(10.0, 0.0, 160, 0.10, 24.5, "VIS")).writeto(path, overwrite=True)
-    fs, fpath = mio.open_fs_and_path(str(path))
-    info = mio.read_fits_plane_info(fs, fpath)
-    cache = mio.BoundedFileCache(tmp_path / "cache", max_bytes=10 * 1024 * 1024)
-    # A 64,000-byte cache block holds 100 rows. Both reads fall in block zero.
-    with patch.object(fs, "cat_file", wraps=fs.cat_file) as reads:
-        for start in (10, 15):
-            block = mio.read_decoded_row_block(fs, fpath, info, start, start + 80, cache=cache, chunk_bytes=64000)
-            np.testing.assert_array_equal(block, plane[start : start + 80])
-            reads.assert_called_once()
-
-    monkeypatch.setattr(os, "replace", Mock(side_effect=OSError("disk full")))
-    with pytest.raises(OSError, match="disk full"):
-        cache.put(cache.key_for("u", "fail"), b"hello")
-    assert not list(cache.directory.glob(".*.tmp"))
-
-
-def test_short_or_empty_range_reads_raise_retryable_oserror_without_poisoning_cache(tmp_path):
+def test_short_or_empty_range_reads_raise_retryable_oserror(tmp_path):
     path = tmp_path / "short.fits"
     plane = np.full((64, 64), 7.5, dtype=np.float32)
     fits.PrimaryHDU(data=plane, header=_make_tan_header(10.0, 0.0, 64, 0.10, 24.5, "VIS")).writeto(path, overwrite=True)
     fs, fpath = mio.open_fs_and_path(str(path))
     info = mio.read_fits_plane_info(fs, fpath)
-    cache = mio.BoundedFileCache(tmp_path / "short_cache", max_bytes=1024 * 1024)
     for bad_payload in (b"", b"x" * 100):
         with patch.object(fs, "cat_file", return_value=bad_payload):
             with pytest.raises(OSError, match="short range read") as exc:
                 mio.read_fits_plane_info(fs, fpath)
             assert loader._retryable(exc.value)
             with pytest.raises(OSError, match="short range read") as exc:
-                mio.read_decoded_row_block(fs, fpath, info, 0, 16, cache=cache)
+                mio.read_decoded_row_block(fs, fpath, info, 0, 16)
             assert loader._retryable(exc.value)
-            assert not list(cache.directory.glob("*.bin"))
 
     # Permanent file truncation must fail immediately.
     for size, part in [(160, "header"), (info.data_offset + 128, "science plane")]:
@@ -431,49 +370,6 @@ def test_short_or_empty_range_reads_raise_retryable_oserror_without_poisoning_ca
         with pytest.raises(ValueError, match=f"truncated FITS {part}") as exc:
             mio.read_fits_plane_info(fs, str(truncated))
         assert not loader._retryable(exc.value)
-
-    # A stale wrong-length cache entry is ignored and replaced by a valid remote read.
-    row_bytes = info.width * info.dtype.itemsize
-    key = cache.key_for(f"{fpath}|{info.cache_version}", f"{info.data_offset}:{info.data_offset + 64 * row_bytes}")
-    cache.put(key, b"bad")
-    decoded = mio.read_decoded_row_block(fs, fpath, info, 0, 16, cache=cache, max_concurrency=1)
-    np.testing.assert_array_equal(decoded, plane[:16])
-    assert len(cache.get(key)) == 64 * row_bytes
-
-
-def test_cached_pixels_follow_replaced_file_and_skip_unversioned_reads(tmp_path):
-    path = tmp_path / "replaced.fits"
-    cache = mio.BoundedFileCache(tmp_path, 1024 * 1024)
-    hdr = _make_tan_header(10., 20., 160, 0.11, 25.2652, "F158")
-    ra, dec = WCS(hdr).pixel_to_world_values([80.], [80.])
-    for value in (1, 2):
-        replacement = tmp_path / "next.fits"
-        fits.PrimaryHDU(np.full((160, 160), value, dtype=np.float32), hdr).writeto(replacement)
-        replacement.replace(path)
-        _, flux, *_ = tm.slice_mosaic_cutouts({"roman-f158": str(path)}, ra, dec, cache=cache)
-        np.testing.assert_array_equal(flux, value)
-    fs, fpath = mio.open_fs_and_path(str(path))
-    with patch.object(fs, "info", return_value={"size": path.stat().st_size}):
-        info = mio.read_fits_plane_info(fs, fpath)
-    with patch.object(fs, "cat_file", wraps=fs.cat_file) as reads:
-        for _ in range(2):
-            mio.read_decoded_row_block(fs, fpath, info, 0, 1, cache=cache)
-        assert reads.call_count == 2
-
-
-def test_s3_cache_refreshes_etag_for_same_size_replacement(tmp_path):
-    path = tmp_path / "tile.fits"
-    cache = mio.BoundedFileCache(tmp_path, 1024 * 1024)
-    hdr = _make_tan_header(10., 20., 160, 0.11, 25.2652, "F158")
-    fs, fpath = mio.open_fs_and_path(str(path))
-    s3 = Mock(wraps=fs, protocol=("s3", "s3a"))
-    for value in (1, 2):
-        fits.PrimaryHDU(np.full((160, 160), value, dtype=np.int16), hdr).writeto(path, overwrite=True)
-        s3.info.return_value = {"size": path.stat().st_size, "ETag": f'"v{value}"'}
-        info = mio.read_fits_plane_info(s3, fpath, refresh=True)
-        s3.info.assert_called_with(fpath, refresh=True)
-        assert info.cache_version
-        np.testing.assert_array_equal(mio.read_decoded_row_block(s3, fpath, info, 0, 1, cache=cache), value)
 
 
 def test_fixed_sample_draws_do_not_starve_mosaic_cutouts_behind_non_mosaic_rows(tmp_path, monkeypatch):
@@ -553,8 +449,7 @@ def test_measured_zero_survives_downsampling_and_packing(tmp_path):
     hdu.header["BLANK"] = -32768
     hdu.writeto(path)
     ra, dec = WCS(hdr).pixel_to_world_values([150.], [150.])
-    spec = _euclid_spec(tmp_path, draw_size=1, bands=["euclid-y"], layout="template",
-                        path_template="{root}/{tileid}.fits")
+    spec = _euclid_spec(tmp_path, draw_size=1, bands=["euclid-y"], path_template="{root}/{tileid}.fits")
     config = AstroPT3Config(modalities=[EUCLID_MODALITIES[1]])
     star = streaming.CatalogStream(spec, config).stars[0]
     df = pd.DataFrame(dict(object_id=[1], tileid=[1], ra=ra, dec=dec, vis_det=[1], det_quality_flag=[0]))
@@ -613,7 +508,7 @@ def test_roman_template_layout_reads_multiextension_scaled_int16_sci_hdu(tmp_pat
             "name": "roman", "draw_weight": 1, "repo": path,
             "decoder": "roman_wfi_mosaic", "record_key": "roman_image",
             "mosaic": {
-                "root": str(tiles_root), "layout": "template", "path_template": "{root}/{tileid}/{band}.fits",
+                "root": str(tiles_root), "path_template": "{root}/{tileid}/{band}.fits",
                 "bands": ["roman-f158"], "tile_column": "skycell", "ring_tiles": 1, "draw_size": 1,
             },
         }],
@@ -670,13 +565,32 @@ def test_mosaic_training_bounds_draws_without_records(monkeypatch, reason):
 
 def test_sparse_frames_drain_prefetch_before_enforcing_empty_budget(monkeypatch):
     monkeypatch.setattr(mstream, "_MAX_EMPTY_FRAMES", 4)
-    spec = _euclid_spec(Path("/tmp"), draw_size=1, ring_tiles=4, min_initial_tiles=1)
+    spec = _euclid_spec(Path("/tmp"), draw_size=1, ring_tiles=4)
     star = streaming.CatalogStream(spec, AstroPT3Config(modalities=EUCLID_MODALITIES)).stars[0]
     frame = pd.DataFrame(dict(object_id=[1], tileid=[1], ra=[10.], dec=[20.], vis_det=[1], det_quality_flag=[0]))
     frames = iter([frame, *[frame.iloc[:0]] * 3] * 5)
     monkeypatch.setattr(mstream, "_fetch_mosaic_tile", lambda *args, **kwargs: [{"object_id": 1}])
     with closing(mstream.open_mosaic_draws(star, frames, seed=0)) as draws:
         assert len(list(draws)) == 5
+
+    # Popping records from one already-loaded tile must not reset the empty-frame budget.
+    reads = 0
+
+    def one_tile_then_empty():
+        nonlocal reads
+        reads += 1
+        yield frame
+        while True:
+            reads += 1
+            yield frame.iloc[:0]
+
+    monkeypatch.setattr(
+        mstream, "_fetch_mosaic_tile", lambda *args, **kwargs: [{"object_id": i} for i in range(50)]
+    )
+    with closing(mstream.open_mosaic_draws(star, one_tile_then_empty(), seed=0)) as draws:
+        with pytest.raises(RuntimeError, match="euclid.*no records"):
+            list(draws)
+    assert reads <= 2 * mstream._MAX_EMPTY_FRAMES
 
 
 @pytest.mark.parametrize("status,retry", [(403, False), (404, False), (429, True), (503, True)])
@@ -746,24 +660,16 @@ def test_shuffle_ring_bounds_active_tiles_and_signals_stop():
     assert saw_stop.wait(timeout=2.0)
 
 
-@pytest.mark.parametrize("band,factor", [("euclid-y", 1), ("euclid-vis", 3), ("roman-f158", 2)])
-def test_mosaic_downsample_must_preserve_registered_scale(band, factor):
-    cfg = {"root": "/tmp", "bands": [band], "downsample": {band: factor}}
-    decoder = "euclid_mer_mosaic" if band.startswith("euclid-") else "roman_wfi_mosaic"
-    if decoder == "roman_wfi_mosaic":
-        cfg["path_template"] = "{root}/{tileid}/{band}.fits"
-    with pytest.raises(ValueError, match="calibrated pixel scale"):
-        mstream.normalize_mosaic_config(cfg, decoder)
-    with pytest.raises(ValueError, match="calibrated pixel scale"):
-        tm.slice_mosaic_cutouts({band: "/not-read.fits"}, np.array([1.]), np.array([2.]), downsample_map={band: factor})
-
-
 @pytest.mark.parametrize("options,match", [
     ({"bands": ["unknown-x"]}, "mosaic.bands"),
     ({"bands": ["des-g"]}, "Euclid MER"),
-    ({"cache_dir": "/tmp/c"}, "cache_max_bytes"),
+    ({"root": "https://user:secret@host/data"}, "credentials"),
+    ({"root": "https://host/data?sig=secret"}, "query"),
+    ({"root": "https://host/data", "path_template": "{root}/{tileid}.fits?sig=secret"}, "query"),
+    ({"path_template": "{root}/{missing}.fits"}, "path_template"),
     ({"tile_column": ""}, "tile_column"),
-    ({"quality_filter": "yes"}, "quality_filter"),
+    ({"downsample": {"euclid-y": 1}}, "unknown fields"),
+    ({"cache_dir": "/tmp/c"}, "unknown fields"),
     ({"chunk_bytes": 1024}, "unknown fields"),
 ])
 def test_mosaic_config_rejects_invalid_options(options, match):
@@ -791,7 +697,7 @@ def test_live_euclid_dr1_s3_tile_slice_smoke():
     """Live anonymous S3 smoke test against NASA IRSA Euclid DR1 HATS + MER FITS."""
     spec = yaml.safe_load(Path(mstream.__file__).with_name("validation_euclid.yaml").read_text())
     spec.pop("split")
-    spec["anchors"][0]["mosaic"].update(ring_tiles=1, min_initial_tiles=1, max_objects_per_tile=8, draw_size=4)
+    spec["anchors"][0]["mosaic"].update(ring_tiles=1, max_objects_per_tile=8, draw_size=4)
     config = AstroPT3Config(modalities=EUCLID_MODALITIES)
     _euclid_batch(config, spec, seed=0)
 

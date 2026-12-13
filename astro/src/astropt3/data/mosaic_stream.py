@@ -3,23 +3,28 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
 from functools import partial
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from . import tile_mosaic
 from .band_registry import BAND_REGISTRY
-from .mosaic_io import BoundedFileCache
+from .catalog_uri import resolve_catalog_uri
 
 DEFAULT_MAX_OBJECTS_PER_TILE = 2048
 _MAX_EMPTY_FRAMES = 64
 _EUCLID_QUALITY = {"vis_det": 1, "det_quality_flag": 0}
+
+
+def _validate_mosaic_uri(uri: Any, label: str) -> str:
+    if not isinstance(uri, str) or ("://" not in uri and not uri.startswith("/")):
+        raise ValueError(f"{label} must be an fsspec URI or absolute path")
+    return resolve_catalog_uri(uri)
 
 
 @dataclass(frozen=True)
@@ -27,75 +32,54 @@ class MosaicConfig:
     """Validated configuration for one sky-tile mosaic catalog."""
 
     root: str
-    layout: str
     bands: tuple[str, ...]
     path_template: str | None = None
-    cutout_size: int = 96
-    downsample: Mapping[str, int] = field(default_factory=dict)
+    tile_column: str = "tileid"
     ring_tiles: int = 4
     prefetch_tiles: int = 1
-    min_initial_tiles: int | None = None
     draw_size: int = 224
     max_objects_per_tile: int | None = DEFAULT_MAX_OBJECTS_PER_TILE
-    min_valid_fraction: float = 0.5
-    tile_column: str = "tileid"
-    ra_column: str = "ra"
-    dec_column: str = "dec"
-    quality_filter: bool = False
-    cache_dir: str | None = None
-    cache_max_bytes: int = 0
     name: str = ""
     suffix: str = ""
     record_key: str = ""
     decoder: str = ""
-    storage_options: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.root, str) or not self.root.strip():
-            raise ValueError("mosaic.root must be a nonempty URI or local path")
-        if self.layout not in ("euclid_mer", "template"):
-            raise ValueError(f"mosaic.layout must be 'euclid_mer' or 'template', got {self.layout!r}")
-        if self.layout == "template" and not (isinstance(self.path_template, str) and self.path_template):
-            raise ValueError("mosaic.path_template is required when mosaic.layout == 'template'")
+        resolved_root = _validate_mosaic_uri(self.root, "mosaic.root")
         if not isinstance(self.bands, tuple) or not self.bands or not all(
             isinstance(b, str) and b in BAND_REGISTRY for b in self.bands
         ):
             raise ValueError(f"mosaic.bands must name registered physical bands, got {self.bands!r}")
-        if self.layout == "euclid_mer" and any(b not in tile_mosaic.EUCLID_MER_BANDS for b in self.bands):
-            raise ValueError(f"mosaic.bands contains unsupported Euclid MER band(s): {list(self.bands)!r}")
-        if type(self.cutout_size) is not int or self.cutout_size < 8 or self.cutout_size % 2:
-            raise ValueError("mosaic.cutout_size must be an even integer >= 8")
-        tile_mosaic.validate_downsample(self.downsample)
-        for key in ("ring_tiles", "prefetch_tiles", "draw_size", "min_initial_tiles", "max_objects_per_tile"):
+        if self.decoder == "roman_wfi_mosaic" and self.path_template is None:
+            raise ValueError("mosaic.path_template is required for roman_wfi_mosaic")
+        if self.path_template is None:
+            if any(b not in tile_mosaic.EUCLID_MER_BANDS for b in self.bands):
+                raise ValueError(f"mosaic.bands contains unsupported Euclid MER band(s): {list(self.bands)!r}")
+        else:
+            if not isinstance(self.path_template, str) or not self.path_template:
+                raise ValueError("mosaic.path_template must be a nonempty format string")
+            try:
+                sample = self.path_template.format(root=resolved_root.rstrip("/"), tileid="0", band=self.bands[0])
+            except (KeyError, ValueError, IndexError) as exc:
+                raise ValueError(f"invalid mosaic.path_template {self.path_template!r}") from exc
+            _validate_mosaic_uri(sample, "mosaic.path_template")
+        for key in ("ring_tiles", "prefetch_tiles", "draw_size", "max_objects_per_tile"):
             val = getattr(self, key)
-            if val is None and key in ("min_initial_tiles", "max_objects_per_tile"):
+            if val is None and key == "max_objects_per_tile":
                 continue
             if type(val) is not int or val < 1:
                 raise ValueError(f"mosaic.{key} must be a positive integer")
-        if type(self.min_valid_fraction) not in (int, float) or not 0 <= self.min_valid_fraction <= 1:
-            raise ValueError("mosaic.min_valid_fraction must be in [0, 1]")
-        for key in ("tile_column", "ra_column", "dec_column"):
-            col = getattr(self, key)
-            if not isinstance(col, str) or not col or "." in col:
-                raise ValueError(f"mosaic.{key} must be a nonempty flat column name")
-        if type(self.quality_filter) is not bool:
-            raise ValueError("mosaic.quality_filter must be a boolean")
-        if self.cache_dir is not None:
-            if not isinstance(self.cache_dir, str) or not self.cache_dir:
-                raise ValueError("mosaic.cache_dir must be a nonempty path string")
-            if type(self.cache_max_bytes) is not int or self.cache_max_bytes < 1:
-                raise ValueError("mosaic.cache_max_bytes must be a positive integer when cache_dir is set")
+        if not isinstance(self.tile_column, str) or not self.tile_column or "." in self.tile_column:
+            raise ValueError("mosaic.tile_column must be a nonempty flat column name")
 
     def catalog_columns(self, *, with_suffix: bool = False) -> list[str]:
-        columns = [self.ra_column, self.dec_column, self.tile_column]
-        if self.quality_filter and self.decoder == "euclid_mer_mosaic":
+        columns = ["ra", "dec", self.tile_column]
+        if self.decoder == "euclid_mer_mosaic":
             columns.extend(_EUCLID_QUALITY)
         return [col + self.suffix for col in columns] if with_suffix else columns
 
 
-_MOSAIC_ALLOWED_KEYS = {f.name for f in fields(MosaicConfig)} - {
-    "name", "suffix", "record_key", "decoder", "storage_options",
-}
+_MOSAIC_ALLOWED_KEYS = {f.name for f in fields(MosaicConfig)} - {"name", "suffix", "record_key", "decoder"}
 
 
 def normalize_mosaic_config(raw: Any, decoder: str, **catalog) -> MosaicConfig:
@@ -105,17 +89,11 @@ def normalize_mosaic_config(raw: Any, decoder: str, **catalog) -> MosaicConfig:
     is_euclid = decoder == "euclid_mer_mosaic"
     params = {
         "root": "",
-        "layout": "euclid_mer" if is_euclid else "template",
         "bands": tile_mosaic.EUCLID_MER_BANDS if is_euclid else (),
-        "quality_filter": is_euclid,
         **raw,
     }
     if isinstance(params["bands"], list):
         params["bands"] = tuple(params["bands"])
-    if is_euclid and isinstance(params.get("downsample", {}), dict):
-        params["downsample"] = {**tile_mosaic.EUCLID_MER_DOWNSAMPLE, **params.get("downsample", {})}
-    if isinstance(params.get("cache_dir"), Path):
-        params["cache_dir"] = str(params["cache_dir"])
     return MosaicConfig(**params, decoder=decoder, **catalog)
 
 
@@ -129,9 +107,9 @@ class TileShuffleRing:
         *,
         ring_tiles: int = 4,
         prefetch_tiles: int = 1,
-        min_initial_tiles: int | None = None,
         seed: int = 0,
         stop_event: threading.Event | None = None,
+        on_tile: Callable[[], None] | None = None,
     ):
         if ring_tiles < 1 or prefetch_tiles < 1:
             raise ValueError("ring_tiles and prefetch_tiles must be >= 1")
@@ -139,9 +117,10 @@ class TileShuffleRing:
         self._fetch_fn = fetch_fn
         self._ring_tiles = ring_tiles
         self._capacity = ring_tiles + prefetch_tiles
-        self._minimum = ring_tiles if min_initial_tiles is None else max(1, min(min_initial_tiles, ring_tiles))
+        self._minimum = ring_tiles
         self._rng = np.random.default_rng(seed)
         self._stop = stop_event or threading.Event()
+        self._on_tile = on_tile
         self._pool = ThreadPoolExecutor(max_workers=prefetch_tiles, thread_name_prefix="tile-prefetch")
         self._in_flight: list[Future[list[dict]]] = []
         self._ring: list[list[dict]] = []
@@ -169,6 +148,8 @@ class TileShuffleRing:
             self._in_flight.remove(ready)
             if records := ready.result():
                 self._ring.append(records)
+                if self._on_tile is not None:
+                    self._on_tile()
             elif len(self._ring) < self._minimum:
                 self._submit_up_to_capacity()
         if not self._ring:
@@ -209,8 +190,8 @@ def _extract_mapped_rows(df, star) -> list[dict[str, Any]]:
 def _eligible_mask(frame, mcfg: MosaicConfig):
     suffix = mcfg.suffix
     eligible = frame[mcfg.tile_column + suffix].notna()
-    eligible &= frame[mcfg.ra_column + suffix].notna() & frame[mcfg.dec_column + suffix].notna()
-    if mcfg.quality_filter and mcfg.decoder == "euclid_mer_mosaic":
+    eligible &= frame["ra" + suffix].notna() & frame["dec" + suffix].notna()
+    if mcfg.decoder == "euclid_mer_mosaic":
         for name, expected in _EUCLID_QUALITY.items():
             if name + suffix in frame:
                 eligible &= frame[name + suffix] == expected
@@ -240,7 +221,7 @@ def _iter_tile_tasks(
 
 
 def _fetch_mosaic_tile(
-    tile_id, frame, *, star, resolver, cache, keep_non_mosaic, dequantize_seed, stop_event,
+    tile_id, frame, *, star, resolver, keep_non_mosaic, dequantize_seed, stop_event,
 ) -> list[dict]:
     if stop_event.is_set():
         return []
@@ -249,11 +230,9 @@ def _fetch_mosaic_tile(
     if tile_id is not None:
         kept, flux, mask, bands = tile_mosaic.slice_mosaic_cutouts(
             resolver.resolve(tile_id, mcfg.bands),
-            frame[mcfg.ra_column + mcfg.suffix].to_numpy(dtype=np.float64, copy=False),
-            frame[mcfg.dec_column + mcfg.suffix].to_numpy(dtype=np.float64, copy=False),
-            cutout_size=mcfg.cutout_size, downsample_map=mcfg.downsample,
-            storage_options=mcfg.storage_options, cache=cache,
-            min_valid_fraction=mcfg.min_valid_fraction, stop_event=stop_event,
+            frame["ra" + mcfg.suffix].to_numpy(dtype=np.float64, copy=False),
+            frame["dec" + mcfg.suffix].to_numpy(dtype=np.float64, copy=False),
+            stop_event=stop_event,
         )
         if stop_event.is_set() or (not keep_non_mosaic and not len(kept)):
             return []
@@ -329,13 +308,10 @@ def open_mosaic_draws(
     """Adapt an LSDB star-partition iterator into finite closeable mosaic record draws."""
     mcfg = star.mosaic
     keep_non_mosaic = len(star.catalogs) > 1 or bool(star.catalogs[0]["scalar_columns"])
-    resolver = tile_mosaic.TileMosaicResolver(
-        mcfg.root, layout=mcfg.layout, path_template=mcfg.path_template, storage_options=mcfg.storage_options,
-    )
-    cache = BoundedFileCache(mcfg.cache_dir, mcfg.cache_max_bytes) if mcfg.cache_dir else None
+    resolver = tile_mosaic.TileMosaicResolver(mcfg.root, path_template=mcfg.path_template)
     stop_event = threading.Event()
     fetch_tile = partial(
-        _fetch_mosaic_tile, star=star, resolver=resolver, cache=cache, keep_non_mosaic=keep_non_mosaic,
+        _fetch_mosaic_tile, star=star, resolver=resolver, keep_non_mosaic=keep_non_mosaic,
         dequantize_seed=seed if rows_per_draw is not None else None, stop_event=stop_event,
     )
     if rows_per_draw is not None:
@@ -348,24 +324,26 @@ def open_mosaic_draws(
     frames_read = 0
     rng = np.random.default_rng(seed)
 
+    def reset_empty() -> None:
+        nonlocal frames_read
+        frames_read = 0
+
     def tasks():
         nonlocal frames_read
         for frame in reader:
             frames_read += 1
             yield from _iter_tile_tasks(frame, mcfg, keep_non_mosaic=keep_non_mosaic, rng=rng)
-            # At the limit pause submission. The ring can still emit records from
-            # these frames, resetting the budget before we read another frame.
+            # At the limit pause submission; a populated in-flight tile resets the budget.
             while frames_read >= _MAX_EMPTY_FRAMES:
                 yield None
 
     ring = TileShuffleRing(
         tasks(), fetch_tile, ring_tiles=mcfg.ring_tiles, prefetch_tiles=mcfg.prefetch_tiles,
-        min_initial_tiles=mcfg.min_initial_tiles, seed=seed, stop_event=stop_event,
+        seed=seed, stop_event=stop_event, on_tile=reset_empty,
     )
     with closing(ring):
         batch = []
         for record in ring:
-            frames_read = 0
             batch.append(record)
             if len(batch) == mcfg.draw_size:
                 yield batch

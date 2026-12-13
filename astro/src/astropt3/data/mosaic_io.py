@@ -1,4 +1,4 @@
-"""Selective cloud FITS science-plane I/O and bounded disk cache.
+"""Selective cloud FITS science-plane I/O.
 
 Range-reads only the 2D science plane (skipping trailing FITS planes and
 extensions) over any ``fsspec`` URI.
@@ -6,17 +6,10 @@ extensions) over any ``fsspec`` URI.
 
 from __future__ import annotations
 
-import hashlib
-import os
-import re
-import stat
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
 
 import fsspec
 import numpy as np
@@ -38,77 +31,11 @@ _BITPIX_TO_DTYPE: dict[int, str] = {
     -64: ">f8",
 }
 _SCIENCE_EXTNAMES = frozenset({"", "SCI", "SCIENCE", "DATA", "IMAGE"})
-_CACHE_ENTRY = re.compile(r"[0-9a-f]{64}\.bin")
 
 
-class BoundedFileCache:
-    """Thread-safe LRU read-through disk cache with atomic writes and a byte cap."""
-
-    def __init__(self, directory: str | Path, max_bytes: int):
-        if max_bytes < 1:
-            raise ValueError("cache_max_bytes must be a positive integer when cache_dir is set")
-        self.directory = Path(directory) / "astropt3-mosaic"
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self.max_bytes = int(max_bytes)
-        self._lock = threading.Lock()
-
-    @staticmethod
-    def key_for(uri: str, tag: str) -> str:
-        return hashlib.sha256(f"{uri}|{tag}".encode()).hexdigest()
-
-    def _entry_path(self, key: str) -> Path:
-        return self.directory / f"{key}.bin"
-
-    def get(self, key: str) -> bytes | None:
-        path = self._entry_path(key)
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError:
-            return None
-        with suppress(OSError):
-            os.utime(path, None)
-        return data
-
-    def put(self, key: str, data: bytes) -> None:
-        if len(data) > self.max_bytes:
-            return
-        path = self._entry_path(key)
-        tmp = self.directory / f".{key}.{os.getpid()}.{threading.get_ident()}.tmp"
-        try:
-            tmp.write_bytes(data)
-            os.replace(tmp, path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-        self._evict(keep=path.name)
-
-    def _evict(self, *, keep: str) -> None:
-        with self._lock:
-            entries = []
-            for child in self.directory.iterdir():
-                if not _CACHE_ENTRY.fullmatch(child.name):
-                    continue
-                with suppress(FileNotFoundError):
-                    entry = child.lstat()
-                    if stat.S_ISREG(entry.st_mode):
-                        entries.append((entry.st_mtime, child, entry.st_size))
-            total = sum(size for _, _, size in entries)
-            if total <= self.max_bytes:
-                return
-            for _, child, size in sorted(entries):
-                if child.name == keep:
-                    continue
-                child.unlink(missing_ok=True)
-                total -= size
-                if total <= self.max_bytes:
-                    break
-
-
-def open_fs_and_path(
-    uri: str, storage_options: Mapping[str, Any] | None = None
-) -> tuple[fsspec.AbstractFileSystem, str]:
+def open_fs_and_path(uri: str) -> tuple[fsspec.AbstractFileSystem, str]:
     """Return ``(filesystem, path_within_fs)`` with anonymous S3 defaults."""
-    return fsspec.core.url_to_fs(uri, **default_storage_options(uri, storage_options))
+    return fsspec.core.url_to_fs(uri, **default_storage_options(uri))
 
 
 def read_byte_range(
@@ -117,26 +44,18 @@ def read_byte_range(
     start: int,
     end: int,
     *,
-    cache: BoundedFileCache | None = None,
-    cache_uri: str | None = None,
     stop_event: threading.Event | None = None,
 ) -> bytes:
-    """Read byte range ``[start, end)`` through ``fs.cat_file`` with optional disk caching."""
+    """Read byte range ``[start, end)`` through ``fs.cat_file``."""
+    # shortcut: no local disk cache yet; wrap read_byte_range or use fsspec simplecache if a site needs multi-run reuse.
     expected = end - start
     if expected <= 0 or (stop_event is not None and stop_event.is_set()):
         return b""
-    cache_key = None
-    if cache is not None:
-        cache_key = cache.key_for(cache_uri or path, f"{start}:{end}")
-        if (cached := cache.get(cache_key)) is not None and len(cached) == expected:
-            return cached
     data = bytes(fs.cat_file(path, start=start, end=end))
     if stop_event is not None and stop_event.is_set():
         return b""
     if len(data) != expected:
         raise OSError(f"short range read on {path!r}: got {len(data)} of {expected} bytes")
-    if cache is not None and cache_key is not None:
-        cache.put(cache_key, data)
     return data
 
 
@@ -169,18 +88,6 @@ class MosaicPlaneInfo:
     bzero: float = 0.0
     magzero: float | None = None
     blank: int | None = None
-    cache_version: str | None = None
-
-
-def _cache_version(metadata: Mapping[str, Any]) -> str | None:
-    """Use content validators when available. Size alone cannot identify a file."""
-    for key in ("ETag", "etag", "Content-MD5", "Digest", "generation", "VersionId"):
-        value = metadata.get(key)
-        if value and value != "null" and not str(value).startswith("W/"):
-            return f"{key}={value}"
-    if "mtime" in metadata and "ino" in metadata:
-        return f"{metadata['ino']}:{metadata['mtime']}:{metadata.get('created')}:{metadata['size']}"
-    return None
 
 
 def _parse_fits_header_at(
@@ -205,15 +112,10 @@ def _parse_fits_header_at(
     raise ValueError(f"truncated FITS header at byte {offset} in {path!r}")
 
 
-def read_fits_plane_info(
-    fs: fsspec.AbstractFileSystem, path: str, *, refresh: bool = False
-) -> MosaicPlaneInfo:
+def read_fits_plane_info(fs: fsspec.AbstractFileSystem, path: str) -> MosaicPlaneInfo:
     """Range-read only FITS header blocks to locate the 2D science image plane."""
     offset = 0
-    # s3fs can otherwise reuse stale directory listings. HTTP forwards kwargs to aiohttp.
-    kwargs = {"refresh": True} if refresh and "s3" in fs.protocol else {}
-    metadata = fs.info(path, **kwargs)
-    file_size = int(metadata["size"])
+    file_size = int(fs.info(path)["size"])
     while offset < file_size:
         hdr, data_offset = _parse_fits_header_at(fs, path, offset, file_size)
         naxis = int(hdr.get("NAXIS", 0))
@@ -246,7 +148,6 @@ def read_fits_plane_info(
             bzero=float(hdr.get("BZERO", 0.0)),
             magzero=float(hdr["MAGZERO"]) if "MAGZERO" in hdr else None,
             blank=int(hdr["BLANK"]) if bitpix > 0 and "BLANK" in hdr else None,
-            cache_version=_cache_version(metadata),
         )
     raise ValueError(f"no 2D science image HDU found in {path!r}")
 
@@ -259,17 +160,11 @@ def read_decoded_row_block(
     y1: int,
     *,
     out: np.ndarray | None = None,
-    cache: BoundedFileCache | None = None,
-    cache_uri: str | None = None,
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
     max_concurrency: int = DEFAULT_CONCURRENCY,
     stop_event: threading.Event | None = None,
 ) -> np.ndarray:
-    """Fetch rows ``[y0, y1)`` concurrently into one float32 array.
-
-    When ``cache`` is set, chunks align to fixed multiples of ``rows_per_chunk``
-    so overlapping HATS partitions and repeated subsamples hit the same keys.
-    """
+    """Fetch rows ``[y0, y1)`` concurrently into one float32 array."""
     nrows = y1 - y0
     if nrows <= 0 or (stop_event is not None and stop_event.is_set()):
         return np.empty((0, info.width), dtype=np.float32) if out is None else out[:0]
@@ -277,31 +172,21 @@ def read_decoded_row_block(
         out = np.empty((nrows, info.width), dtype=np.float32)
     row_bytes = info.width * info.dtype.itemsize
     rows_per_chunk = max(1, chunk_bytes // row_bytes) if chunk_bytes > 0 else nrows
-    if info.cache_version is None:
-        cache = None
-    else:
-        cache_uri = f"{cache_uri or path}|{info.cache_version}"
-    aligned = cache is not None and chunk_bytes > 0
-    first = y0 - y0 % rows_per_chunk if aligned else y0
-    starts = range(first, y1, rows_per_chunk)
+    starts = range(y0, y1, rows_per_chunk)
 
     def fetch_and_decode(b0: int) -> None:
-        b1 = min(b0 + rows_per_chunk, info.height if aligned else y1)
+        b1 = min(b0 + rows_per_chunk, y1)
         buf = read_byte_range(
             fs,
             path,
             info.data_offset + b0 * row_bytes,
             info.data_offset + b1 * row_bytes,
-            cache=cache,
-            cache_uri=cache_uri,
             stop_event=stop_event,
         )
         if not buf:
             return
-        arr = np.frombuffer(buf, dtype=info.dtype).reshape(-1, info.width)
-        ov0, ov1 = max(y0, b0), min(y1, b1)
-        sub = arr[ov0 - b0 : ov1 - b0]
-        dest = out[ov0 - y0 : ov1 - y0]
+        sub = np.frombuffer(buf, dtype=info.dtype).reshape(-1, info.width)
+        dest = out[b0 - y0 : b1 - y0]
         # Unsigned FITS integers can have a large offset (e.g. BZERO=2**31).
         # Round only the physical value to float32, and test BLANK in stored units.
         if info.bscale == 1 and info.bzero == 0:
