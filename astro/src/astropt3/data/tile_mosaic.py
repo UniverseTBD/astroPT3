@@ -202,11 +202,10 @@ def slice_mosaic_cutouts(
 
 
 class TileMosaicResolver:
-    """Resolve ``(tile_id, bands) -> {band: uri}`` for Euclid DR1 MER or template layouts."""
+    """Resolve ``(tile_id, bands) -> {band: uri}`` for Euclid DR1 MER tiles."""
 
-    def __init__(self, root: str, *, path_template: str | None = None):
+    def __init__(self, root: str):
         self.root = root.rstrip("/")
-        self.path_template = path_template
         self._resolve = lru_cache(maxsize=1024)(self._resolve_tile)
 
     def resolve(self, tile_id: Any, bands: Sequence[str]) -> dict[str, str]:
@@ -215,9 +214,6 @@ class TileMosaicResolver:
         return self._resolve(str(tile_id), tuple(bands))
 
     def _resolve_tile(self, tid: str, bands: tuple[str, ...]) -> dict[str, str]:
-        if self.path_template is not None:
-            return {b: self.path_template.format(root=self.root, tileid=tid, band=b) for b in bands}
-
         fs, root_path = open_fs_and_path(self.root)
         listings = {}
         resolved = {}

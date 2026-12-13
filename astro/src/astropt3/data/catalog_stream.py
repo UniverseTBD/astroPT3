@@ -43,7 +43,7 @@ from . import telemetry
 from .catalog_uri import default_storage_options, is_hf_catalog, resolve_catalog_uri
 from .hf_io import enable_hf_coalesced_parquet_reads, enable_hf_concurrent_ranges
 from .hf_listing import load_hats_metadata, seed_hf_listing
-from .mosaic_stream import MosaicConfig, normalize_mosaic_config, open_mosaic_draws
+from .mosaic_stream import MOSAIC_CATALOG_COLUMNS, MosaicConfig, normalize_mosaic_config, open_mosaic_draws
 from .packing import has_modality
 from .scalar_registry import CATEGORICAL, QUALITY_GATES, _transforms
 
@@ -53,20 +53,18 @@ _PROFILES = {
     "legacy_south_image": ("image", ("band", "flux"), "image"),
     "hsc_image": ("image", ("band", "flux", "scale"), "image"),
     "euclid_mer_mosaic": (None, (), "image"),
-    "roman_wfi_mosaic": (None, (), "image"),
     "desi_spectrum": ("spectrum", ("flux", "lambda", "mask"), "spectrum"),
     "sdss_spectrum": ("spectrum", ("flux", "lambda", "mask"), "spectrum"),
     "scalars": (None, (), "scalar"),
     # 8-bit RGB PNG/JPEG struct {bytes, path} (e.g. galaxies-with-hats); dequantized to (k + U(0,1)) / 255
     "rgb_png": ("image", (), "image"),
 }
-_MOSAIC_DECODERS = frozenset({"euclid_mer_mosaic", "roman_wfi_mosaic"})
+_MOSAIC_DECODER = "euclid_mer_mosaic"
 _IMAGE_SOURCE_DECODERS = {
     "legacy_north": "legacy_image",
     "legacy_south": "legacy_south_image",
     "hsc": "hsc_image",
     "euclid": "euclid_mer_mosaic",
-    "roman": "roman_wfi_mosaic",
     "galaxies_with_hats": "rgb_png",
 }
 # Catalogs whose identifier column is not ``object_id``.
@@ -138,15 +136,14 @@ class _Star:
                 outputs[key] = (family, decoder, name)
             elif "record_key" in catalog:
                 raise ValueError("scalar-only catalogs use scalar_columns, not record_key")
-            if decoder in _MOSAIC_DECODERS:
+            if decoder == _MOSAIC_DECODER:
                 if self.mosaic is not None:
                     raise ValueError("at most one sky-tile mosaic catalog per star is supported")
                 if "mosaic" not in catalog:
                     raise ValueError(f"catalog {name!r} with decoder {decoder!r} requires a 'mosaic' mapping")
                 self.mosaic = normalize_mosaic_config(
-                    catalog["mosaic"], decoder, name=name, suffix=suffix, record_key=catalog["record_key"],
+                    catalog["mosaic"], name=name, suffix=suffix, record_key=catalog["record_key"],
                 )
-                self.columns.extend(self.mosaic.catalog_columns(with_suffix=True))
             elif "mosaic" in catalog:
                 raise ValueError(f"catalog {name!r} mosaic config is only valid for mosaic decoders")
             elif payload:
@@ -217,7 +214,7 @@ class _Star:
                 for key, column in catalog["scalar_columns"].items()
             }
             scalars = {key: number for key, number in scalars.items() if number is not None}
-            if decoder in _MOSAIC_DECODERS:
+            if decoder == _MOSAIC_DECODER:
                 value = mosaic_image
             if value is None and not scalars:
                 continue
@@ -226,7 +223,7 @@ class _Star:
             record.update(scalars)
             if value is None:
                 continue
-            if decoder in _MOSAIC_DECODERS:
+            if decoder == _MOSAIC_DECODER:
                 result = value
             elif decoder == "legacy_image":
                 result = loader.decode_legacy_image(value)
@@ -554,13 +551,12 @@ class CatalogStream:
         if len({c['name'] for c in self.catalogs}) != len(self.catalogs):
             raise ValueError("catalog names must be unique identifiers")
         outputs = {}
-        self.mosaics = {star.mosaic.name: star.mosaic for star in self.stars if star.mosaic}
         for star in self.stars:
             for key, contract in star.outputs.items():
                 if key in outputs and outputs[key] != contract:
                     raise ValueError(f"ambiguous catalog output {key!r}; use source-distinct record keys")
                 outputs[key] = contract
-        mosaic_bands = {m.record_key: set(m.bands) for m in self.mosaics.values()}
+        mosaic_bands = {star.mosaic.record_key: set(star.mosaic.bands) for star in self.stars if star.mosaic}
         _Star.validate_outputs(registry, outputs, mosaic_bands=mosaic_bands)
         if spec['how'] not in ('left', 'outer') or any(c.get('how', spec['how']) not in ('left', 'outer') for c in self.catalogs):
             raise ValueError("catalog_stream.how must be left or outer")
@@ -668,9 +664,8 @@ class CatalogStream:
                     for catalog in self.catalogs:
                         decoder = catalog["decoder"]
                         payload, fields, family = _PROFILES[decoder]
-                        mosaic = self.mosaics.get(catalog["name"])
                         columns = [_ID_COLUMNS.get(decoder, "object_id")]
-                        columns.extend(mosaic.catalog_columns() if mosaic else ("ra", "dec"))
+                        columns.extend(MOSAIC_CATALOG_COLUMNS if decoder == _MOSAIC_DECODER else ("ra", "dec"))
                         if payload and fields:
                             columns.extend(f"{payload}.{field}" for field in fields)
                         elif payload:

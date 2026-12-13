@@ -11,11 +11,6 @@ from astropt3.data.nanotron_loader import hf_config_from_modalities
 from legacy_fixture import make_record
 
 
-@pytest.fixture(autouse=True)
-def _default_panel(monkeypatch):
-    monkeypatch.delenv("ASTROPT3_VALIDATION_CATALOGS", raising=False)
-
-
 @pytest.fixture
 def panel_config():
     config_path = Path(__file__).parents[1] / "configs/nanotron/astropt3-85m.yaml"
@@ -78,14 +73,6 @@ def test_independent_surveys_can_reuse_image_key(monkeypatch, panel_config):
     assert len(ids) == 2 and ids[-1] == "euclid:1"
     assert shards[0][0]["euclid_vis_values"].shape == (144, 64)
     assert len(shards[0][0]["spectra_values"]) > 0
-
-
-def test_validation_catalog_override_rejects_training_split(tmp_path, monkeypatch, panel_config):
-    path = tmp_path / "train.yaml"
-    path.write_text("split: train\n")
-    monkeypatch.setenv("ASTROPT3_VALIDATION_CATALOGS", str(path))
-    with pytest.raises(ValueError, match="split: validation"):
-        panel.load_validation_panel(panel_config, 16, 2048, 2, 1)
 
 
 def test_validation_panel_replays_and_keeps_every_target(monkeypatch, tmp_path, panel_config):

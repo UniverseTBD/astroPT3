@@ -1,7 +1,6 @@
 """A replayable held-out panel; only its ID manifest is written to disk."""
 
 import json
-import os
 import time
 from contextlib import closing
 from itertools import islice
@@ -49,16 +48,8 @@ def _survey_streams(config, objects):
 
 def _panel_streams(config, objects):
     """Validate each independent source against the modalities it supplies."""
-    if path := os.environ.get("ASTROPT3_VALIDATION_CATALOGS"):
-        spec = yaml.safe_load(Path(path).read_text())
-        if not isinstance(spec, dict) or spec.get("split") != "validation":
-            raise ValueError("ASTROPT3_VALIDATION_CATALOGS requires split: validation")
-        return [(CatalogStream(spec, config), objects, min(_ROWS_PER_DRAW, objects), None)]
-
     euclid, other = [], []
     for mod in config.modalities:
-        if mod["family"] == "image" and mod["source"] == "roman":
-            raise ValueError("Roman validation requires a held-out catalog spec in ASTROPT3_VALIDATION_CATALOGS")
         if mod["family"] == "image" and mod["source"] == "euclid":
             euclid.append(mod)
         else:

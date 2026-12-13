@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Generator, Iterator
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, fields
 from functools import partial
@@ -13,12 +13,12 @@ from typing import Any
 import numpy as np
 
 from . import tile_mosaic
-from .band_registry import BAND_REGISTRY
 from .catalog_uri import resolve_catalog_uri
 
 DEFAULT_MAX_OBJECTS_PER_TILE = 2048
 _MAX_EMPTY_FRAMES = 64
 _EUCLID_QUALITY = {"vis_det": 1, "det_quality_flag": 0}
+MOSAIC_CATALOG_COLUMNS = ("ra", "dec", "tileid", *_EUCLID_QUALITY)
 
 
 def _validate_mosaic_uri(uri: Any, label: str) -> str:
@@ -32,69 +32,40 @@ class MosaicConfig:
     """Validated configuration for one sky-tile mosaic catalog."""
 
     root: str
-    bands: tuple[str, ...]
-    path_template: str | None = None
-    tile_column: str = "tileid"
+    bands: tuple[str, ...] = tile_mosaic.EUCLID_MER_BANDS
     ring_tiles: int = 4
-    prefetch_tiles: int = 1
     draw_size: int = 224
     max_objects_per_tile: int | None = DEFAULT_MAX_OBJECTS_PER_TILE
     name: str = ""
     suffix: str = ""
     record_key: str = ""
-    decoder: str = ""
 
     def __post_init__(self) -> None:
-        resolved_root = _validate_mosaic_uri(self.root, "mosaic.root")
-        if not isinstance(self.bands, tuple) or not self.bands or not all(
-            isinstance(b, str) and b in BAND_REGISTRY for b in self.bands
+        _validate_mosaic_uri(self.root, "mosaic.root")
+        if not isinstance(self.bands, tuple) or not self.bands or any(
+            b not in tile_mosaic.EUCLID_MER_BANDS for b in self.bands
         ):
-            raise ValueError(f"mosaic.bands must name registered physical bands, got {self.bands!r}")
-        if self.decoder == "roman_wfi_mosaic" and self.path_template is None:
-            raise ValueError("mosaic.path_template is required for roman_wfi_mosaic")
-        if self.path_template is None:
-            if any(b not in tile_mosaic.EUCLID_MER_BANDS for b in self.bands):
-                raise ValueError(f"mosaic.bands contains unsupported Euclid MER band(s): {list(self.bands)!r}")
-        else:
-            if not isinstance(self.path_template, str) or not self.path_template:
-                raise ValueError("mosaic.path_template must be a nonempty format string")
-            try:
-                sample = self.path_template.format(root=resolved_root.rstrip("/"), tileid="0", band=self.bands[0])
-            except (KeyError, ValueError, IndexError) as exc:
-                raise ValueError(f"invalid mosaic.path_template {self.path_template!r}") from exc
-            _validate_mosaic_uri(sample, "mosaic.path_template")
-        for key in ("ring_tiles", "prefetch_tiles", "draw_size", "max_objects_per_tile"):
+            shown = list(self.bands) if isinstance(self.bands, tuple) else self.bands
+            raise ValueError(f"mosaic.bands must name Euclid MER bands, got {shown!r}")
+        for key in ("ring_tiles", "draw_size", "max_objects_per_tile"):
             val = getattr(self, key)
             if val is None and key == "max_objects_per_tile":
                 continue
             if type(val) is not int or val < 1:
                 raise ValueError(f"mosaic.{key} must be a positive integer")
-        if not isinstance(self.tile_column, str) or not self.tile_column or "." in self.tile_column:
-            raise ValueError("mosaic.tile_column must be a nonempty flat column name")
-
-    def catalog_columns(self, *, with_suffix: bool = False) -> list[str]:
-        columns = ["ra", "dec", self.tile_column]
-        if self.decoder == "euclid_mer_mosaic":
-            columns.extend(_EUCLID_QUALITY)
-        return [col + self.suffix for col in columns] if with_suffix else columns
 
 
-_MOSAIC_ALLOWED_KEYS = {f.name for f in fields(MosaicConfig)} - {"name", "suffix", "record_key", "decoder"}
+_MOSAIC_ALLOWED_KEYS = {f.name for f in fields(MosaicConfig)} - {"name", "suffix", "record_key"}
 
 
-def normalize_mosaic_config(raw: Any, decoder: str, **catalog) -> MosaicConfig:
-    """Apply decoder defaults and validate only the user-configurable fields."""
+def normalize_mosaic_config(raw: Any, **catalog) -> MosaicConfig:
+    """Apply defaults and validate only the user-configurable fields."""
     if not isinstance(raw, dict) or set(raw) - _MOSAIC_ALLOWED_KEYS:
         raise ValueError("catalog mosaic config has unknown fields or is not a mapping")
-    is_euclid = decoder == "euclid_mer_mosaic"
-    params = {
-        "root": "",
-        "bands": tile_mosaic.EUCLID_MER_BANDS if is_euclid else (),
-        **raw,
-    }
+    params = {"root": "", "bands": tile_mosaic.EUCLID_MER_BANDS, **raw}
     if isinstance(params["bands"], list):
         params["bands"] = tuple(params["bands"])
-    return MosaicConfig(**params, decoder=decoder, **catalog)
+    return MosaicConfig(**params, **catalog)
 
 
 class TileShuffleRing:
@@ -106,31 +77,26 @@ class TileShuffleRing:
         fetch_fn: Callable[[Any, Any], list[dict]],
         *,
         ring_tiles: int = 4,
-        prefetch_tiles: int = 1,
         seed: int = 0,
         stop_event: threading.Event | None = None,
         on_tile: Callable[[], None] | None = None,
     ):
-        if ring_tiles < 1 or prefetch_tiles < 1:
-            raise ValueError("ring_tiles and prefetch_tiles must be >= 1")
+        if ring_tiles < 1:
+            raise ValueError("ring_tiles must be >= 1")
         self._tasks = tile_tasks
         self._fetch_fn = fetch_fn
         self._ring_tiles = ring_tiles
-        self._capacity = ring_tiles + prefetch_tiles
         self._minimum = ring_tiles
         self._rng = np.random.default_rng(seed)
         self._stop = stop_event or threading.Event()
         self._on_tile = on_tile
-        self._pool = ThreadPoolExecutor(max_workers=prefetch_tiles, thread_name_prefix="tile-prefetch")
-        self._in_flight: list[Future[list[dict]]] = []
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tile-prefetch")
+        self._pending: Future[list[dict]] | None = None
         self._ring: list[list[dict]] = []
 
-    def _submit_up_to_capacity(self) -> None:
-        while len(self._ring) + len(self._in_flight) < self._capacity:
-            task = next(self._tasks, None)
-            if task is None:  # Paused or exhausted. Drain outstanding work before reading further.
-                break
-            self._in_flight.append(self._pool.submit(self._fetch_fn, *task))
+    def _prefetch(self) -> None:
+        if self._pending is None and (task := next(self._tasks, None)) is not None:
+            self._pending = self._pool.submit(self._fetch_fn, *task)
 
     def __iter__(self) -> Iterator[dict]:
         return self
@@ -138,20 +104,16 @@ class TileShuffleRing:
     def __next__(self) -> dict:
         if self._stop.is_set():
             raise StopIteration
-        self._submit_up_to_capacity()
-        while self._in_flight and len(self._ring) < self._ring_tiles:
-            if len(self._ring) < self._minimum:
-                wait(self._in_flight, return_when=FIRST_COMPLETED)
-            ready = next((f for f in self._in_flight if f.done()), None)
-            if ready is None:
+        self._prefetch()
+        while self._pending is not None and len(self._ring) < self._ring_tiles:
+            if len(self._ring) >= self._minimum and not self._pending.done():
                 break
-            self._in_flight.remove(ready)
-            if records := ready.result():
+            pending, self._pending = self._pending, None
+            if records := pending.result():
                 self._ring.append(records)
                 if self._on_tile is not None:
                     self._on_tile()
-            elif len(self._ring) < self._minimum:
-                self._submit_up_to_capacity()
+            self._prefetch()
         if not self._ring:
             self.close()
             raise StopIteration
@@ -167,13 +129,13 @@ class TileShuffleRing:
         record = bucket.pop()
         if not bucket:
             self._ring.pop(i)
-            self._submit_up_to_capacity()
+            self._prefetch()
         return record
 
     def close(self) -> None:
         self._stop.set()
         self._pool.shutdown(wait=False, cancel_futures=True)
-        self._in_flight.clear()
+        self._pending = None
         self._ring.clear()
 
 
@@ -189,33 +151,34 @@ def _extract_mapped_rows(df, star) -> list[dict[str, Any]]:
 
 def _eligible_mask(frame, mcfg: MosaicConfig):
     suffix = mcfg.suffix
-    eligible = frame[mcfg.tile_column + suffix].notna()
+    eligible = frame["tileid" + suffix].notna()
     eligible &= frame["ra" + suffix].notna() & frame["dec" + suffix].notna()
-    if mcfg.decoder == "euclid_mer_mosaic":
-        for name, expected in _EUCLID_QUALITY.items():
-            if name + suffix in frame:
-                eligible &= frame[name + suffix] == expected
+    for name, expected in _EUCLID_QUALITY.items():
+        if name + suffix in frame:
+            eligible &= frame[name + suffix] == expected
     return eligible.fillna(False).astype(bool)
 
 
 def _iter_tile_tasks(
     frame, mcfg: MosaicConfig, *, keep_non_mosaic: bool, rng: np.random.Generator
 ) -> Iterator[tuple[Any, Any]]:
-    tile_col = mcfg.tile_column + mcfg.suffix
+    tile_col = "tileid" + mcfg.suffix
     cap = mcfg.max_objects_per_tile
     if frame.empty:
         return
     eligible = _eligible_mask(frame, mcfg)
+    tasks: list[tuple[Any, Any]] = list(frame.loc[eligible].groupby(tile_col, sort=False))
     if keep_non_mosaic and not eligible.all():
         others = frame.loc[~eligible]
-        for start in range(0, len(others), mcfg.draw_size):
-            yield None, others.iloc[start : start + mcfg.draw_size]
+        tasks.extend(
+            (None, others.iloc[start : start + mcfg.draw_size])
+            for start in range(0, len(others), mcfg.draw_size)
+        )
         del others
-    groups = list(frame.loc[eligible].groupby(tile_col, sort=False))
     del frame
-    rng.shuffle(groups)
-    for tile_id, group in groups:
-        if cap is not None and len(group) > cap:
+    rng.shuffle(tasks)
+    for tile_id, group in tasks:
+        if tile_id is not None and cap is not None and len(group) > cap:
             group = group.iloc[np.sort(rng.choice(len(group), size=cap, replace=False))]
         yield tile_id, group
 
@@ -266,7 +229,7 @@ def _fixed_sample_draws(
     stop_event: threading.Event,
 ) -> Generator[list[dict], None, None]:
     """Yield one deterministic partition draw of up to ``rows_per_draw`` records."""
-    tile_col = mcfg.tile_column + mcfg.suffix
+    tile_col = "tileid" + mcfg.suffix
     cap = mcfg.max_objects_per_tile
     try:
         for frame in reader:
@@ -308,7 +271,7 @@ def open_mosaic_draws(
     """Adapt an LSDB star-partition iterator into finite closeable mosaic record draws."""
     mcfg = star.mosaic
     keep_non_mosaic = len(star.catalogs) > 1 or bool(star.catalogs[0]["scalar_columns"])
-    resolver = tile_mosaic.TileMosaicResolver(mcfg.root, path_template=mcfg.path_template)
+    resolver = tile_mosaic.TileMosaicResolver(mcfg.root)
     stop_event = threading.Event()
     fetch_tile = partial(
         _fetch_mosaic_tile, star=star, resolver=resolver, keep_non_mosaic=keep_non_mosaic,
@@ -338,7 +301,7 @@ def open_mosaic_draws(
                 yield None
 
     ring = TileShuffleRing(
-        tasks(), fetch_tile, ring_tiles=mcfg.ring_tiles, prefetch_tiles=mcfg.prefetch_tiles,
+        tasks(), fetch_tile, ring_tiles=mcfg.ring_tiles,
         seed=seed, stop_event=stop_event, on_tile=reset_empty,
     )
     with closing(ring):

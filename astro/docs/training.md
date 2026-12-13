@@ -192,11 +192,6 @@ for HSC images crossmatched with the other catalogs. HSC scalar targets are
 scored only when present and valid.
 Use the same modalities and tokenization when comparing curves.
 
-To specify a different fixed panel, set `ASTROPT3_VALIDATION_CATALOGS` to a YAML
-file containing a complete catalog stream with `split: validation`, `anchors`
-and `catalogs`. This replaces the default draws and quotas. Use this option for
-Roman WFI validation with a held-out HATS catalog and FITS path template.
-
 Rank zero streams the panel once at startup, replaying the whole load
 up to twice after a transport error; each DP replica retains
 its shard in CPU memory and TP peers score identical inputs. No payloads are

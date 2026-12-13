@@ -26,7 +26,6 @@ from astropt3.data import mosaic_stream as mstream
 from astropt3.data import nanotron_loader as loader
 from astropt3.data import tile_mosaic as tm
 from astropt3.data.packing import ObjectSequencer
-from astropt3.data.validation_panel import load_validation_panel
 
 EUCLID_MODALITIES = [
     {"name": f"euclid_{band}", "family": "image", "source": "euclid", "record_keys": ["euclid_image"],
@@ -160,7 +159,7 @@ def test_local_hats_euclid_mer_mosaic_end_to_end_and_zero_hf_hooks(tmp_path, mon
     for fn_name in ("seed_hf_listing", "enable_hf_concurrent_ranges", "enable_hf_coalesced_parquet_reads"):
         monkeypatch.setattr(streaming, fn_name, Mock(side_effect=AssertionError(fn_name)))
 
-    spec = _euclid_spec(tmp_path, ring_tiles=4, prefetch_tiles=2, draw_size=12)
+    spec = _euclid_spec(tmp_path, ring_tiles=4, draw_size=12)
     tiny = dict(
         hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=2,
         num_key_value_heads=2, jetformer_flow_steps=2, jetformer_flow_hidden=16,
@@ -278,7 +277,7 @@ def test_fixed_sample_mosaic_stream_is_deterministic_across_tile_latencies(tmp_p
     ]
     mosaic_root = tmp_path / "mer"
     df = _write_synthetic_euclid_tiles(mosaic_root, tiles)
-    stream = _local_stream(tmp_path, df, draw_size=9, ring_tiles=4, prefetch_tiles=2, validation=monkeypatch)
+    stream = _local_stream(tmp_path, df, draw_size=9, ring_tiles=4, validation=monkeypatch)
     orig_slice = tm.slice_mosaic_cutouts
 
     def run_with_delay(delay_tile: int, delay_s: float) -> list[str]:
@@ -389,7 +388,7 @@ def test_fixed_sample_draws_do_not_starve_mosaic_cutouts_behind_non_mosaic_rows(
     # Direct order check: clean rows before flagged rows yield 100% mosaic cutouts without over-fetching.
     ordered = pd.concat([df[df["det_quality_flag"] == 0].iloc[:3], df[df["det_quality_flag"] == 4].iloc[:3]], ignore_index=True)
     calls: list[tuple[object, int]] = []
-    mcfg = mstream.normalize_mosaic_config({"root": str(mosaic_root)}, "euclid_mer_mosaic")
+    mcfg = mstream.normalize_mosaic_config({"root": str(mosaic_root)})
 
     def fake_fetch(tid, sub):
         calls.append((tid, len(sub)))
@@ -415,7 +414,16 @@ def test_fixed_sample_draws_do_not_starve_mosaic_cutouts_behind_non_mosaic_rows(
     elig = mstream._eligible_mask(na_df, mcfg)
     assert elig.dtype == bool and elig.tolist() == [True, False, False]
     tasks = list(mstream._iter_tile_tasks(na_df, mcfg, keep_non_mosaic=True, rng=np.random.default_rng(0)))
-    assert [(tid, sub["object_id"].tolist()) for tid, sub in tasks] == [(None, [2, 3]), (102000071, [1])]
+    assert {tid: sub["object_id"].tolist() for tid, sub in tasks} == {None: [2, 3], 102000071: [1]}
+    # Non-mosaic chunks interleave with mosaic tiles so they do not starve tile prefetch.
+    mixed_df = pd.DataFrame({
+        "object_id": range(12), "tileid": [102000071, 102000072] * 6,
+        "ra": [25.0] * 12, "dec": [5.0] * 12,
+        "vis_det": [1] * 12, "det_quality_flag": [0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+    })
+    mixed_cfg = mstream.normalize_mosaic_config({"root": str(mosaic_root), "draw_size": 2})
+    tids = [tid for tid, _ in mstream._iter_tile_tasks(mixed_df, mixed_cfg, keep_non_mosaic=True, rng=np.random.default_rng(1))]
+    assert tids.count(None) == 5 and any(tid is not None for tid in tids[:3])
     na_batch = sample(na_df)
     assert sorted((r["tile"] is not None, r["id"]) for r in na_batch) == [
         (False, 2), (False, 3), (True, 1),
@@ -439,8 +447,8 @@ def test_unsigned_fits_preserves_small_values_and_reversed_sky_axes(tmp_path):
 
 
 def test_measured_zero_survives_downsampling_and_packing(tmp_path):
-    path = tmp_path / "mer" / "1.fits"
-    path.parent.mkdir()
+    path = tmp_path / "mer" / "1" / "NISP" / "EUC_MER_BGSUB-MOSAIC-NIR-Y_TILE1.fits"
+    path.parent.mkdir(parents=True)
     hdr = _make_tan_header(10., 20., 300, 0.10, 29.8, "Y")
     plane = np.ones((300, 300), dtype=np.int16)
     plane[:, ::3] = 0
@@ -449,7 +457,7 @@ def test_measured_zero_survives_downsampling_and_packing(tmp_path):
     hdu.header["BLANK"] = -32768
     hdu.writeto(path)
     ra, dec = WCS(hdr).pixel_to_world_values([150.], [150.])
-    spec = _euclid_spec(tmp_path, draw_size=1, bands=["euclid-y"], path_template="{root}/{tileid}.fits")
+    spec = _euclid_spec(tmp_path, draw_size=1, bands=["euclid-y"])
     config = AstroPT3Config(modalities=[EUCLID_MODALITIES[1]])
     star = streaming.CatalogStream(spec, config).stars[0]
     df = pd.DataFrame(dict(object_id=[1], tileid=[1], ra=ra, dec=dec, vis_det=[1], det_quality_flag=[0]))
@@ -487,49 +495,22 @@ def test_integer_blank_is_masked_before_scaling_and_quality_filter(tmp_path, bla
     assert (flux[mask] == 0).all()
 
 
-def test_roman_template_layout_reads_multiextension_scaled_int16_sci_hdu(tmp_path, monkeypatch):
-    # Empty PrimaryHDU + WEIGHT ImageHDU + scaled int16 SCI ImageHDU streamed via layout='template'.
+def test_multiextension_scaled_int16_sci_hdu(tmp_path):
+    # Empty PrimaryHDU + WEIGHT ImageHDU + scaled int16 SCI ImageHDU.
     sci_hdr = _make_tan_header(12.0, -30.0, 160, 0.11, 25.2652, "F158")
-    wcs = WCS(sci_hdr)
     raw = np.full((160, 160), 100, dtype=np.int16)
     raw[80, 80] = 250
     weight = fits.ImageHDU(data=np.ones_like(raw, dtype=np.float32), name="WEIGHT")
     science = fits.ImageHDU(data=raw, header=sci_hdr, name="SCI")
     science.header.update(BSCALE=0.25, BZERO=10.0)
-    tiles_root = tmp_path / "roman_tiles"
-    (tiles_root / "tile42").mkdir(parents=True)
-    fits.HDUList([fits.PrimaryHDU(), weight, science]).writeto(tiles_root / "tile42" / "roman-f158.fits")
+    path = tmp_path / "multi_ext.fits"
+    fits.HDUList([fits.PrimaryHDU(), weight, science]).writeto(path)
 
-    ra, dec = wcs.pixel_to_world_values(80.0, 80.0)
-    df = pd.DataFrame([{"object_id": "rom-1", "ra": float(ra), "dec": float(dec), "skycell": "tile42"}])
-    path = _write_hats(tmp_path, "roman", df)
-    spec = {
-        "anchors": [{
-            "name": "roman", "draw_weight": 1, "repo": path,
-            "decoder": "roman_wfi_mosaic", "record_key": "roman_image",
-            "mosaic": {
-                "root": str(tiles_root), "path_template": "{root}/{tileid}/{band}.fits",
-                "bands": ["roman-f158"], "tile_column": "skycell", "ring_tiles": 1, "draw_size": 1,
-            },
-        }],
-        "catalogs": [],
-    }
-    config = AstroPT3Config(modalities=[ROMAN])
-    items = _draw(streaming.CatalogStream(spec, config))
-    assert len(items) == 1
-    flux = items[0]["roman_image"]["flux"]
-    assert flux.shape == (1, 96, 96)
-    assert float(flux[0, 48, 48]) == pytest.approx(72.5)
-    assert float(flux[0, 10, 10]) == pytest.approx(35.0)
-
-    # The trainer can use the same FITS layout with a separately selected held-out sky.
-    panel_path = tmp_path / "roman_validation.yaml"
-    panel_path.write_text(yaml.safe_dump({**spec, "split": "validation"}))
-    monkeypatch.setenv("ASTROPT3_VALIDATION_CATALOGS", str(panel_path))
-    _use_local_sky(monkeypatch, path)
-    ids, shards = load_validation_panel(config, 1, 1024, 1, 1)
-    assert ids == ["roman:rom-1"]
-    assert shards[0][0]["roman_f158_values"].shape == (144, 64)
+    ra, dec = WCS(sci_hdr).pixel_to_world_values([80.0], [80.0])
+    kept, flux, mask, _ = tm.slice_mosaic_cutouts({"roman-f158": str(path)}, ra, dec)
+    assert kept.tolist() == [0] and not mask.any() and flux.shape == (1, 1, 96, 96)
+    assert float(flux[0, 0, 48, 48]) == pytest.approx(72.5)
+    assert float(flux[0, 0, 10, 10]) == pytest.approx(35.0)
 
 
 @pytest.mark.parametrize("reason", ["empty", "flagged", "no_cutouts"])
@@ -633,7 +614,7 @@ def test_s3_and_http_retry_classification():
 def test_shuffle_ring_bounds_active_tiles_and_signals_stop():
     tasks = ((i, None) for i in range(6))
     with closing(mstream.TileShuffleRing(
-        tasks, lambda tid, _: [{"id": tid * 10 + j} for j in range(3)], ring_tiles=2, prefetch_tiles=2,
+        tasks, lambda tid, _: [{"id": tid * 10 + j} for j in range(3)], ring_tiles=2,
     )) as ring:
         ids = []
         for record in ring:
@@ -644,6 +625,13 @@ def test_shuffle_ring_bounds_active_tiles_and_signals_stop():
     stop_event = threading.Event()
     started = threading.Event()
     saw_stop = threading.Event()
+    pulled = 0
+
+    def slow_tasks():
+        nonlocal pulled
+        for i in range(5):
+            pulled += 1
+            yield i, None
 
     def slow_fetch(tile_id, payload):
         started.set()
@@ -651,11 +639,10 @@ def test_shuffle_ring_bounds_active_tiles_and_signals_stop():
             saw_stop.set()
         return []
 
-    ring = mstream.TileShuffleRing(
-        iter([(1, None), (2, None)]), slow_fetch, ring_tiles=1, prefetch_tiles=1, stop_event=stop_event
-    )
-    ring._submit_up_to_capacity()
+    ring = mstream.TileShuffleRing(slow_tasks(), slow_fetch, ring_tiles=4, stop_event=stop_event)
+    ring._prefetch()
     assert started.wait(timeout=2.0)
+    assert pulled == 1  # only one pending tile pulled ahead, not ring_tiles + 1
     ring.close()
     assert saw_stop.wait(timeout=2.0)
 
@@ -665,27 +652,25 @@ def test_shuffle_ring_bounds_active_tiles_and_signals_stop():
     ({"bands": ["des-g"]}, "Euclid MER"),
     ({"root": "https://user:secret@host/data"}, "credentials"),
     ({"root": "https://host/data?sig=secret"}, "query"),
-    ({"root": "https://host/data", "path_template": "{root}/{tileid}.fits?sig=secret"}, "query"),
-    ({"path_template": "{root}/{missing}.fits"}, "path_template"),
-    ({"tile_column": ""}, "tile_column"),
+    ({"path_template": "{root}/{tileid}.fits"}, "unknown fields"),
+    ({"tile_column": "skycell"}, "unknown fields"),
+    ({"prefetch_tiles": 2}, "unknown fields"),
     ({"downsample": {"euclid-y": 1}}, "unknown fields"),
     ({"cache_dir": "/tmp/c"}, "unknown fields"),
     ({"chunk_bytes": 1024}, "unknown fields"),
 ])
 def test_mosaic_config_rejects_invalid_options(options, match):
     with pytest.raises(ValueError, match=match):
-        mstream.normalize_mosaic_config({"root": "/tmp", **options}, "euclid_mer_mosaic")
+        mstream.normalize_mosaic_config({"root": "/tmp", **options})
 
 
 def test_mosaic_defaults_and_required_fields():
-    default_cfg = mstream.normalize_mosaic_config({"root": "/tmp"}, "euclid_mer_mosaic")
+    default_cfg = mstream.normalize_mosaic_config({"root": "/tmp"})
     assert default_cfg.max_objects_per_tile == mstream.DEFAULT_MAX_OBJECTS_PER_TILE
-    assert mstream.normalize_mosaic_config(
-        {"root": "/tmp", "max_objects_per_tile": None}, "euclid_mer_mosaic"
-    ).max_objects_per_tile is None
+    assert mstream.normalize_mosaic_config({"root": "/tmp", "max_objects_per_tile": None}).max_objects_per_tile is None
+    star = streaming.CatalogStream(_euclid_spec(Path("/tmp"), draw_size=1), AstroPT3Config(modalities=EUCLID_MODALITIES)).stars[0]
+    assert star.columns == ["object_id"]
 
-    with pytest.raises(ValueError, match="path_template"):
-        mstream.normalize_mosaic_config({"root": "/tmp", "bands": ["roman-f158"]}, "roman_wfi_mosaic")
     # Modality requesting a band omitted from mosaic.bands must fail at CatalogStream init.
     bad_spec = _euclid_spec(Path("/tmp"), draw_size=1, bands=["euclid-vis"])
     with pytest.raises(ValueError, match="not configured in mosaic.bands"):
