@@ -13,6 +13,7 @@ import stat
 import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -64,10 +65,8 @@ class BoundedFileCache:
             data = path.read_bytes()
         except FileNotFoundError:
             return None
-        try:
+        with suppress(OSError):
             os.utime(path, None)
-        except OSError:
-            pass
         return data
 
     def put(self, key: str, data: bytes) -> None:
@@ -85,38 +84,31 @@ class BoundedFileCache:
 
     def _evict(self, *, keep: str) -> None:
         with self._lock:
-            entries: list[tuple[float, int, Path]] = []
-            total = 0
+            entries = []
             for child in self.directory.iterdir():
                 if not _CACHE_ENTRY.fullmatch(child.name):
                     continue
-                try:
+                with suppress(FileNotFoundError):
                     entry = child.lstat()
-                except FileNotFoundError:
-                    continue
-                if not stat.S_ISREG(entry.st_mode):
-                    continue
-                entries.append((entry.st_mtime, entry.st_size, child))
-                total += entry.st_size
+                    if stat.S_ISREG(entry.st_mode):
+                        entries.append((entry.st_mtime, child, entry.st_size))
+            total = sum(size for _, _, size in entries)
             if total <= self.max_bytes:
                 return
-            entries.sort(key=lambda item: item[0])
-            for _, size, child in entries:
-                if total <= self.max_bytes:
-                    break
+            for _, child, size in sorted(entries):
                 if child.name == keep:
                     continue
                 child.unlink(missing_ok=True)
                 total -= size
+                if total <= self.max_bytes:
+                    break
 
 
 def open_fs_and_path(
     uri: str, storage_options: Mapping[str, Any] | None = None
 ) -> tuple[fsspec.AbstractFileSystem, str]:
     """Return ``(filesystem, path_within_fs)`` with anonymous S3 defaults."""
-    opts = default_storage_options(uri, storage_options)
-    fs, path = fsspec.core.url_to_fs(uri, **opts)
-    return fs, path
+    return fsspec.core.url_to_fs(uri, **default_storage_options(uri, storage_options))
 
 
 def read_byte_range(
@@ -152,16 +144,15 @@ def merge_row_spans(
     spans: Sequence[tuple[int, int]], *, height: int, max_gap_rows: int = DEFAULT_MAX_GAP_ROWS
 ) -> list[tuple[int, int]]:
     """Clamp and coalesce row intervals ``[y0, y1)`` within ``max_gap_rows``."""
-    clamped = sorted((max(0, y0), min(height, y1)) for y0, y1 in spans if y1 > 0 and y0 < height)
-    if not clamped:
-        return []
-    merged = [clamped[0]]
-    for y0, y1 in clamped[1:]:
-        prev_y0, prev_y1 = merged[-1]
-        if y0 - prev_y1 <= max_gap_rows:
-            merged[-1] = (prev_y0, max(prev_y1, y1))
-        else:
-            merged.append((y0, y1))
+    merged = []
+    for start, end in sorted(spans):
+        start, end = max(0, start), min(height, end)
+        if start >= end:
+            continue
+        if merged and start - merged[-1][1] <= max_gap_rows:
+            prev, last = merged.pop()
+            start, end = prev, max(last, end)
+        merged.append((start, end))
     return merged
 
 
@@ -173,7 +164,7 @@ class MosaicPlaneInfo:
     height: int
     dtype: np.dtype
     data_offset: int
-    wcs: Any  # astropy.wcs.WCS with celestial projection
+    wcs: WCS
     bscale: float = 1.0
     bzero: float = 0.0
     magzero: float | None = None
@@ -186,40 +177,20 @@ def _parse_fits_header_at(
     """Read only the 2880-byte-aligned FITS header starting at ``offset``."""
     raw = bytearray()
     step = 4 * _FITS_BLOCK
-    pos = offset
-    while True:
-        if pos >= file_size:
-            raise ValueError(f"truncated FITS header at byte {offset} in {path!r}")
-        end = min(pos + step, file_size)
-        raw.extend(read_byte_range(fs, path, pos, end))
-        end_pos = -1
-        for i in range(0, len(raw) - 79, 80):
-            if raw[i : i + 4] == b"END " and raw[i + 4 : i + 80] == b" " * 76:
-                end_pos = i
-                break
-        if end_pos >= 0:
-            header_bytes = ((end_pos + 80 + _FITS_BLOCK - 1) // _FITS_BLOCK) * _FITS_BLOCK
-            if offset + header_bytes > file_size:
-                raise ValueError(f"truncated FITS header at byte {offset} in {path!r}")
-            if len(raw) < header_bytes:
-                raw.extend(read_byte_range(fs, path, offset + len(raw), offset + header_bytes))
-            hdr = fits.Header.fromstring(bytes(raw[:header_bytes]).decode("ascii", errors="replace"))
-            return hdr, offset + header_bytes
-        pos = end
-        if pos - offset > 4 * 1024 * 1024:
-            raise ValueError(f"FITS header exceeds 4 MiB without END card in {path!r}")
-
-
-def _fits_hdu_data_bytes(hdr: fits.Header) -> int:
-    naxis = int(hdr.get("NAXIS", 0))
-    if naxis == 0:
-        return 0
-    bitpix = abs(int(hdr["BITPIX"])) // 8
-    nelem = 1
-    for axis in range(1, naxis + 1):
-        nelem *= int(hdr[f"NAXIS{axis}"])
-    total = bitpix * int(hdr.get("GCOUNT", 1)) * (int(hdr.get("PCOUNT", 0)) + nelem)
-    return ((total + _FITS_BLOCK - 1) // _FITS_BLOCK) * _FITS_BLOCK
+    limit = offset + 4 * 1024 * 1024
+    for pos in range(offset, min(file_size, limit), step):
+        chunk = read_byte_range(fs, path, pos, min(pos + step, file_size))
+        raw.extend(chunk)
+        for i in range(0, len(chunk), 80):
+            if chunk[i : i + 80] == b"END".ljust(80):
+                end = pos + (i // _FITS_BLOCK + 1) * _FITS_BLOCK
+                if end > file_size:
+                    raise ValueError(f"truncated FITS header at byte {offset} in {path!r}")
+                header = raw[: end - offset].decode("ascii", errors="replace")
+                return fits.Header.fromstring(header), end
+    if file_size > limit:
+        raise ValueError(f"FITS header exceeds 4 MiB without END card in {path!r}")
+    raise ValueError(f"truncated FITS header at byte {offset} in {path!r}")
 
 
 def read_fits_plane_info(fs: fsspec.AbstractFileSystem, path: str) -> MosaicPlaneInfo:
@@ -231,33 +202,34 @@ def read_fits_plane_info(fs: fsspec.AbstractFileSystem, path: str) -> MosaicPlan
         naxis = int(hdr.get("NAXIS", 0))
         extname = str(hdr.get("EXTNAME", "")).strip().upper()
         xtension = str(hdr.get("XTENSION", "IMAGE")).strip().upper()
-        if naxis >= 2 and xtension == "IMAGE" and extname in _SCIENCE_EXTNAMES:
-            bitpix = int(hdr["BITPIX"])
-            if bitpix not in _BITPIX_TO_DTYPE:
-                raise ValueError(f"unsupported FITS BITPIX={bitpix} in {path!r}")
-            width, height = int(hdr["NAXIS1"]), int(hdr["NAXIS2"])
-            dtype = np.dtype(_BITPIX_TO_DTYPE[bitpix])
-            plane_bytes = width * height * dtype.itemsize
-            if width < 1 or height < 1 or data_offset + plane_bytes > file_size:
-                raise ValueError(
-                    f"truncated FITS science plane in {path!r}: "
-                    f"need {data_offset + plane_bytes} bytes, file has {file_size}"
-                )
-            wcs = WCS(hdr, naxis=2)
-            if not wcs.has_celestial:
-                raise ValueError(f"FITS science HDU in {path!r} has no celestial sky WCS")
-            return MosaicPlaneInfo(
-                width=width,
-                height=height,
-                dtype=dtype,
-                data_offset=data_offset,
-                wcs=wcs,
-                bscale=float(hdr.get("BSCALE", 1.0)),
-                bzero=float(hdr.get("BZERO", 0.0)),
-                magzero=float(hdr["MAGZERO"]) if "MAGZERO" in hdr else None,
-                blank=int(hdr["BLANK"]) if bitpix > 0 and "BLANK" in hdr else None,
+        if naxis < 2 or xtension != "IMAGE" or extname not in _SCIENCE_EXTNAMES:
+            offset = data_offset + hdr.data_size_padded
+            continue
+        bitpix = int(hdr["BITPIX"])
+        if bitpix not in _BITPIX_TO_DTYPE:
+            raise ValueError(f"unsupported FITS BITPIX={bitpix} in {path!r}")
+        width, height = int(hdr["NAXIS1"]), int(hdr["NAXIS2"])
+        dtype = np.dtype(_BITPIX_TO_DTYPE[bitpix])
+        plane_bytes = width * height * dtype.itemsize
+        if width < 1 or height < 1 or data_offset + plane_bytes > file_size:
+            raise ValueError(
+                f"truncated FITS science plane in {path!r}: "
+                f"need {data_offset + plane_bytes} bytes, file has {file_size}"
             )
-        offset = data_offset + _fits_hdu_data_bytes(hdr)
+        wcs = WCS(hdr, naxis=2)
+        if not wcs.has_celestial:
+            raise ValueError(f"FITS science HDU in {path!r} has no celestial sky WCS")
+        return MosaicPlaneInfo(
+            width=width,
+            height=height,
+            dtype=dtype,
+            data_offset=data_offset,
+            wcs=wcs,
+            bscale=float(hdr.get("BSCALE", 1.0)),
+            bzero=float(hdr.get("BZERO", 0.0)),
+            magzero=float(hdr["MAGZERO"]) if "MAGZERO" in hdr else None,
+            blank=int(hdr["BLANK"]) if bitpix > 0 and "BLANK" in hdr else None,
+        )
     raise ValueError(f"no 2D science image HDU found in {path!r}")
 
 
@@ -286,20 +258,13 @@ def read_decoded_row_block(
     if out is None:
         out = np.empty((nrows, info.width), dtype=np.float32)
     row_bytes = info.width * info.dtype.itemsize
-    rows_per_chunk = nrows if chunk_bytes <= 0 else max(1, chunk_bytes // max(row_bytes, 1))
-    scale_needed = info.bscale != 1.0 or info.bzero != 0.0
-    bscale, bzero = np.float32(info.bscale), np.float32(info.bzero)
+    rows_per_chunk = max(1, chunk_bytes // row_bytes) if chunk_bytes > 0 else nrows
+    aligned = cache is not None and chunk_bytes > 0
+    first = y0 - y0 % rows_per_chunk if aligned else y0
+    starts = range(first, y1, rows_per_chunk)
 
-    if cache is not None and chunk_bytes > 0:
-        first_grid = (y0 // rows_per_chunk) * rows_per_chunk
-        spans = [(g, min(g + rows_per_chunk, info.height)) for g in range(first_grid, y1, rows_per_chunk)]
-    else:
-        spans = [(y0 + r, y0 + min(r + rows_per_chunk, nrows)) for r in range(0, nrows, rows_per_chunk)]
-
-    def fetch_and_decode(span: tuple[int, int]) -> None:
-        if stop_event is not None and stop_event.is_set():
-            return
-        b0, b1 = span
+    def fetch_and_decode(b0: int) -> None:
+        b1 = min(b0 + rows_per_chunk, info.height if aligned else y1)
         buf = read_byte_range(
             fs,
             path,
@@ -309,27 +274,24 @@ def read_decoded_row_block(
             cache_uri=cache_uri,
             stop_event=stop_event,
         )
-        if stop_event is not None and stop_event.is_set():
+        if not buf:
             return
-        arr = np.frombuffer(buf, dtype=info.dtype, count=(b1 - b0) * info.width).reshape(b1 - b0, info.width)
+        arr = np.frombuffer(buf, dtype=info.dtype).reshape(-1, info.width)
         ov0, ov1 = max(y0, b0), min(y1, b1)
         sub = arr[ov0 - b0 : ov1 - b0]
         # FITS BLANK is a stored integer. Compare before scaling or losing int32 precision.
-        missing = sub == info.blank if info.blank is not None else None
         dest = out[ov0 - y0 : ov1 - y0]
-        if scale_needed:
-            dest[:] = sub.astype(np.float32) * bscale + bzero
-        else:
-            dest[:] = sub
-        if missing is not None:
-            dest[missing] = np.nan
+        dest[:] = sub
+        if info.blank is not None:
+            dest[sub == info.blank] = np.nan
+        if info.bscale != 1.0 or info.bzero != 0.0:
+            dest *= np.float32(info.bscale)
+            dest += np.float32(info.bzero)
 
-    if len(spans) == 1 or max_concurrency <= 1:
-        for span in spans:
-            fetch_and_decode(span)
+    if len(starts) == 1 or max_concurrency <= 1:
+        for start in starts:
+            fetch_and_decode(start)
     else:
-        with ThreadPoolExecutor(
-            max_workers=min(max_concurrency, len(spans)), thread_name_prefix="mosaic-range"
-        ) as pool:
-            list(pool.map(fetch_and_decode, spans))
+        with ThreadPoolExecutor(max_workers=max_concurrency, thread_name_prefix="mosaic-range") as pool:
+            list(pool.map(fetch_and_decode, starts))
     return out

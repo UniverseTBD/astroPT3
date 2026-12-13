@@ -31,13 +31,14 @@ from __future__ import annotations
 import json
 import os
 import time
+from contextlib import suppress
 from functools import lru_cache, wraps
 from pathlib import Path
 from threading import Lock
 from typing import Any
 
 from ..tokenization import BOS_ID, PAD_ID
-from .catalog_uri import FSSPEC_SCHEMES, hf_repo_path
+from .catalog_uri import hf_repo_path
 from .echo import ECHO_METADATA
 
 TELEMETRY_DIR_ENV = "ASTROPT3_TELEMETRY_DIR"
@@ -53,32 +54,20 @@ _CATALOG_SOURCES = {
 
 
 def _normalize_source_prefix(uri: str) -> str:
-    if (hf_path := hf_repo_path(uri)) is not None:
-        return hf_path.split("@")[0].rstrip("/")
-    if "://" in uri:
-        scheme, rest = uri.split("://", 1)
-        if scheme in FSSPEC_SCHEMES:
-            return rest.rstrip("/")
-    return uri.rstrip("/")
+    if hf_path := hf_repo_path(uri):
+        return hf_path.partition("@")[0]
+    return uri.split("://", 1)[-1].rstrip("/")
 
 
-_REPO_TO_SOURCE = {
-    _normalize_source_prefix(catalog): source
-    for source, catalog in _CATALOG_SOURCES.items()
-}
+_REPO_TO_SOURCE = {_normalize_source_prefix(uri): name for name, uri in _CATALOG_SOURCES.items()}
 
 
 def register_catalog_sources(catalogs) -> None:
-    """Register catalog repo and mosaic prefixes for per-source wire byte attribution."""
+    """Attribute both catalog and mosaic reads to the configured source."""
     for cat in catalogs:
-        name = cat["name"]
-        if repo := cat.get("repo"):
-            if prefix := _normalize_source_prefix(repo):
-                _REPO_TO_SOURCE[prefix] = name
-        mosaic = cat.get("mosaic")
-        if isinstance(mosaic, dict) and (root := mosaic.get("root")):
-            if prefix := _normalize_source_prefix(root):
-                _REPO_TO_SOURCE[prefix] = name
+        for uri in (cat.get("repo"), cat.get("mosaic", {}).get("root")):
+            if uri and (prefix := _normalize_source_prefix(uri)):
+                _REPO_TO_SOURCE[prefix] = cat["name"]
 
 
 @lru_cache(maxsize=4)
@@ -100,13 +89,8 @@ def telemetry_dir() -> Path | None:
 
 def source_of_path(path: str) -> str:
     """Attribute a hub/S3/HTTP/local path to a catalog source, for per-source byte totals."""
-    best_source = "unknown"
-    best_len = -1
-    for repo, source in _REPO_TO_SOURCE.items():
-        if repo and repo in path and len(repo) > best_len:
-            best_source = source
-            best_len = len(repo)
-    return best_source
+    prefix = max((repo for repo in _REPO_TO_SOURCE if repo in path), key=len, default="")
+    return _REPO_TO_SOURCE.get(prefix, "unknown")
 
 
 # -- byte probe (runs inside each loader worker) ------------------------------
@@ -149,34 +133,26 @@ def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
         with lock, open(log_path, "a") as log:
             log.write(json.dumps(entry) + "\n")
 
-    def _s3_path(raw: str) -> str:
+    def _s3_path(path) -> str:
+        raw = str(path)
         return raw if raw.startswith("s3://") else f"s3://{raw.lstrip('/')}"
 
-    def _wrap_fetch(cls, path_of):
-        orig = _unwrap_probe(cls._fetch_range)
-
-        @wraps(orig)
-        def wrapped(self, start: int, end: int) -> bytes:
-            began, clock = time.time(), time.perf_counter()
-            payload = orig(self, start, end)
-            record_path(path_of(self), payload, start, began, clock)
-            return payload
-
-        wrapped._astropt3_probe_orig = orig  # type: ignore[attr-defined]
-        cls._fetch_range = wrapped
-
-    def _wrap_read(cls, path_of):
-        orig = _unwrap_probe(cls.read)
+    def _wrap_file(cls, method, path_of):
+        orig = _unwrap_probe(getattr(cls, method))
 
         @wraps(orig)
         def wrapped(self, *args, **kwargs):
-            began, clock, start = time.time(), time.perf_counter(), getattr(self, "loc", 0)
+            if method == "read":
+                start = getattr(self, "loc", 0)
+            else:
+                start = args[0] if args else kwargs["start"]
+            began, clock = time.time(), time.perf_counter()
             payload = orig(self, *args, **kwargs)
             record_path(path_of(self), payload, start, began, clock)
             return payload
 
         wrapped._astropt3_probe_orig = orig  # type: ignore[attr-defined]
-        cls.read = wrapped
+        setattr(cls, method, wrapped)
 
     def _wrap_async_cat(cls, path_of, *, start_arg_idx: int):
         from fsspec.asyn import sync_wrapper
@@ -200,37 +176,31 @@ def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
                 inst.cat_file = sync_wrapper(inst._cat_file, obj=inst)
 
     hooked = False
+    with suppress(ImportError):
+        from huggingface_hub.hf_file_system import HfFileSystemFile, HfFileSystemStreamFile
 
-    try:
-        from huggingface_hub.hf_file_system import (
-            HfFileSystemFile,
-            HfFileSystemStreamFile,
-        )
-    except ImportError:
-        pass
-    else:
-        _wrap_fetch(HfFileSystemFile, lambda self: str(getattr(self, "path", "")))
-        _wrap_read(HfFileSystemStreamFile, lambda self: str(getattr(self, "path", "")))
+        _wrap_file(HfFileSystemFile, "_fetch_range", lambda f: str(f.path))
+        _wrap_file(HfFileSystemStreamFile, "read", lambda f: str(f.path))
         hooked = True
 
-    try:
-        import s3fs.core as s3fs_core
-    except ImportError:
-        pass
-    else:
-        _wrap_fetch(s3fs_core.S3File, lambda self: _s3_path(str(getattr(self, "path", ""))))
-        _wrap_async_cat(s3fs_core.S3FileSystem, lambda p: _s3_path(str(p)), start_arg_idx=1)
+    with suppress(ImportError):
+        from s3fs.core import S3File, S3FileSystem
+
+        _wrap_file(S3File, "_fetch_range", lambda f: _s3_path(f.path))
+        _wrap_async_cat(S3FileSystem, _s3_path, start_arg_idx=1)
         hooked = True
 
-    try:
-        import fsspec.implementations.http as http_fs
+    with suppress(ImportError):
         from fsspec.caching import AllBytes
-    except ImportError:
-        pass
-    else:
-        http_path = lambda self: str(getattr(self, "url", getattr(self, "path", "")))
-        _wrap_fetch(http_fs.HTTPFile, http_path)
-        orig_fetch_all = _unwrap_probe(http_fs.HTTPFile._fetch_all)
+        from fsspec.implementations.http import HTTPFile, HTTPFileSystem, HTTPStreamFile
+
+        def http_path(file):
+            return str(getattr(file, "url", getattr(file, "path", "")))
+
+        _wrap_file(HTTPFile, "_fetch_range", http_path)
+        _wrap_file(HTTPStreamFile, "read", http_path)
+        _wrap_async_cat(HTTPFileSystem, str, start_arg_idx=0)
+        orig_fetch_all = _unwrap_probe(HTTPFile._fetch_all)
 
         @wraps(orig_fetch_all)
         def wrapped_fetch_all(self):
@@ -244,9 +214,7 @@ def install_byte_probe(rank: int = 0, worker: int | None = None) -> bool:
             return result
 
         wrapped_fetch_all._astropt3_probe_orig = orig_fetch_all  # type: ignore[attr-defined]
-        http_fs.HTTPFile._fetch_all = wrapped_fetch_all
-        _wrap_read(http_fs.HTTPStreamFile, http_path)
-        _wrap_async_cat(http_fs.HTTPFileSystem, lambda u: str(u), start_arg_idx=0)
+        HTTPFile._fetch_all = wrapped_fetch_all
         hooked = True
 
     if not hooked:

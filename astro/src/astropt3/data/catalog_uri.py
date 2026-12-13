@@ -25,59 +25,42 @@ _S3_AUTH_OPTIONS = frozenset({
 })
 
 
-def is_hf_catalog(repo: str) -> bool:
-    """True for ``org/name[@rev]`` HF shorthand or an explicit ``hf://`` URI."""
-    return isinstance(repo, str) and (
-        repo.startswith("hf://") or bool(_HF_SHORTHAND_RE.fullmatch(repo))
-    )
-
-
 def hf_repo_path(repo: str) -> str | None:
-    """Return ``org/name[@rev][/subpath]`` for an HF catalog, or None for non-HF URIs."""
+    """Extract namespace/name[@revision] from HF shorthand or a dataset URI."""
     if not isinstance(repo, str):
         return None
-    if repo.startswith("hf://datasets/"):
-        path = repo.removeprefix("hf://datasets/")
-        return path if _HF_SHORTHAND_RE.fullmatch(path) else None
-    if _HF_SHORTHAND_RE.fullmatch(repo):
-        return repo
-    return None
+    path = repo.removeprefix("hf://datasets/")
+    return path if _HF_SHORTHAND_RE.fullmatch(path) else None
+
+
+def is_hf_catalog(repo: str) -> bool:
+    return hf_repo_path(repo) is not None
 
 
 def resolve_catalog_uri(repo: str) -> str:
     """Validate and normalize a catalog specifier to an fsspec URI or local path."""
-    if not isinstance(repo, str) or not repo or any(ch.isspace() for ch in repo):
-        raise ValueError(
-            f"invalid catalog URI {repo!r}; expected HF namespace/name[@rev], "
-            "an fsspec URI (s3://, https://, hf://, file://), or an absolute local path"
-        )
-    if "://" in repo:
-        parsed = urlsplit(repo)
-        if parsed.scheme not in FSSPEC_SCHEMES:
-            raise ValueError(
-                f"unsupported catalog URI scheme {parsed.scheme!r} in {repo!r}; "
-                f"supported schemes: {sorted(FSSPEC_SCHEMES)}"
-            )
-        if parsed.scheme == "file":
-            if not parsed.path or parsed.path == "/":
-                raise ValueError(f"catalog file:// URI needs a path: {repo!r}")
-        elif not parsed.netloc:
-            raise ValueError(f"catalog URI {repo!r} is missing host or bucket")
-        elif parsed.scheme == "hf" and hf_repo_path(repo) is None:
-            raise ValueError(
-                f"Hugging Face catalog URI must be 'hf://datasets/namespace/name[@rev]': {repo!r}"
-            )
-        return repo
-    if repo.startswith("/"):
+    if path := hf_repo_path(repo):
+        return f"hf://datasets/{path}"
+    if not isinstance(repo, str) or any(ch.isspace() for ch in repo) or (
+        "://" not in repo and not repo.startswith("/")
+    ):
+        raise ValueError(f"invalid catalog URI {repo!r}, expected HF namespace/name[@rev], URI or absolute path")
+    if "://" not in repo:
         if repo == "/":
-            raise ValueError(f"catalog local path cannot be root '/': {repo!r}")
+            raise ValueError("catalog local path cannot be root '/'")
         return repo
-    if _HF_SHORTHAND_RE.fullmatch(repo):
-        return f"hf://datasets/{repo}"
-    raise ValueError(
-        f"invalid catalog URI {repo!r}; expected HF namespace/name[@rev], "
-        "an fsspec URI (s3://, https://, hf://, file://), or an absolute local path"
-    )
+
+    parsed = urlsplit(repo)
+    if parsed.scheme not in FSSPEC_SCHEMES:
+        raise ValueError(f"unsupported catalog URI scheme {parsed.scheme!r} in {repo!r}")
+    if parsed.scheme == "hf":
+        raise ValueError(f"Hugging Face catalog URI must be 'hf://datasets/namespace/name[@rev]': {repo!r}")
+    if parsed.scheme == "file":
+        if not parsed.path or parsed.path == "/":
+            raise ValueError(f"catalog file:// URI needs a path: {repo!r}")
+    elif not parsed.netloc:
+        raise ValueError(f"catalog URI {repo!r} is missing host or bucket")
+    return repo
 
 
 def default_storage_options(

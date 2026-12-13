@@ -4,6 +4,12 @@ Source attribution covers LegacySurvey and DESI, including duplicate fetches.
 """
 
 import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from fsspec.caching import AllBytes
+from fsspec.implementations.http import HTTPFile, HTTPFileSystem, HTTPStreamFile
+from s3fs.core import S3File, S3FileSystem
 
 import pytest
 import torch
@@ -19,8 +25,6 @@ NORTH_G_ID = modality_token_ids("legacy_north_g")[1]
 
 @pytest.fixture(autouse=True)
 def _reset_counters(monkeypatch):
-    import fsspec.implementations.http as http_fs
-    import s3fs.core as s3fs_core
     from huggingface_hub.hf_file_system import HfFileSystemFile, HfFileSystemStreamFile
 
     monkeypatch.delenv("RANK", raising=False)
@@ -28,12 +32,14 @@ def _reset_counters(monkeypatch):
     monkeypatch.setattr(telemetry, "_REPO_TO_SOURCE", dict(telemetry._REPO_TO_SOURCE))
     monkeypatch.setattr(HfFileSystemFile, "_fetch_range", HfFileSystemFile._fetch_range)
     monkeypatch.setattr(HfFileSystemStreamFile, "read", HfFileSystemStreamFile.read)
-    monkeypatch.setattr(s3fs_core.S3File, "_fetch_range", s3fs_core.S3File._fetch_range)
-    monkeypatch.setattr(s3fs_core.S3FileSystem, "_cat_file", s3fs_core.S3FileSystem._cat_file)
-    monkeypatch.setattr(http_fs.HTTPFile, "_fetch_range", http_fs.HTTPFile._fetch_range)
-    monkeypatch.setattr(http_fs.HTTPFile, "_fetch_all", http_fs.HTTPFile._fetch_all)
-    monkeypatch.setattr(http_fs.HTTPStreamFile, "read", http_fs.HTTPStreamFile.read)
-    monkeypatch.setattr(http_fs.HTTPFileSystem, "_cat_file", http_fs.HTTPFileSystem._cat_file)
+    for cls, method in (
+        (S3File, "_fetch_range"), (S3FileSystem, "_cat_file"), (HTTPFile, "_fetch_range"),
+        (HTTPFile, "_fetch_all"), (HTTPStreamFile, "read"), (HTTPFileSystem, "_cat_file"),
+    ):
+        monkeypatch.setattr(cls, method, getattr(cls, method))
+    # Isolate the cached filesystem instances whose bound methods the probe replaces.
+    for cls in (S3FileSystem, HTTPFileSystem):
+        monkeypatch.setattr(cls, "_cache", {})
     telemetry.drain_step()
     yield
     telemetry.drain_step()
@@ -169,8 +175,6 @@ def test_byte_probe_records_payload_bytes(tmp_path, monkeypatch):
 
 
 def test_stream_probe_counts_returned_payload_not_requested_length(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
     from huggingface_hub.hf_file_system import HfFileSystemStreamFile
 
     monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
@@ -187,104 +191,51 @@ def test_stream_probe_counts_returned_payload_not_requested_length(tmp_path, mon
     assert entry["worker"] is None
 
 
-def test_s3_and_http_byte_probes_record_wire_bytes_for_bench_report(tmp_path, monkeypatch):
-    import asyncio
-    from types import SimpleNamespace
-
-    import fsspec.implementations.http as http_fs
-    import s3fs.core as s3fs_core
-
-    monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
-    monkeypatch.setattr(s3fs_core.S3File, "_fetch_range", lambda self, start, end: b"s" * (end - start))
-
-    async def fake_s3_cat(self, path, version_id=None, start=None, end=None, **kwargs):
-        return b"m" * ((end - start) if start is not None and end is not None else 64)
-
-    async def fake_http_cat(self, url, start=None, end=None, **kwargs):
-        return b"h" * ((end - start) if start is not None and end is not None else 32)
-
-    monkeypatch.setattr(s3fs_core.S3FileSystem, "_cat_file", fake_s3_cat)
-    monkeypatch.setattr(http_fs.HTTPFile, "_fetch_range", lambda self, start, end: b"r" * (end - start))
-    monkeypatch.setattr(http_fs.HTTPStreamFile, "read", lambda self, num=-1: b"xy")
-    monkeypatch.setattr(http_fs.HTTPFileSystem, "_cat_file", fake_http_cat)
-    telemetry.register_catalog_sources([
-        {"name": "euclid_dr1", "repo": "s3://nasa-irsa-euclid-dr1/contributed/dr1/hats/reformatted_catalogs/mer_catalogue_wide_survey",
-         "mosaic": {"root": "s3://nasa-irsa-euclid-dr1/dr1/MER"}},
-        {"name": "mirror", "repo": "https://archive.example.org/hats"},
-    ])
-    assert telemetry.install_byte_probe(rank=0, worker=1)
-
-    s3_file = SimpleNamespace(path="nasa-irsa-euclid-dr1/contributed/dr1/hats/reformatted_catalogs/mer_catalogue_wide_survey/part.parquet")
-    assert len(s3fs_core.S3File._fetch_range(s3_file, 0, 128)) == 128
-    assert len(asyncio.run(s3fs_core.S3FileSystem._cat_file(
-        object(), "nasa-irsa-euclid-dr1/dr1/MER/102152912/VIS/mosaic.fits", start=5760, end=6760
-    ))) == 1000
-    http_file = SimpleNamespace(url="https://archive.example.org/hats/Npix=0.parquet")
-    assert len(http_fs.HTTPFile._fetch_range(http_file, 10, 50)) == 40
-    assert http_fs.HTTPStreamFile.read(SimpleNamespace(url="https://archive.example.org/hats/hats.properties", loc=0), num=10) == b"xy"
-    assert len(asyncio.run(http_fs.HTTPFileSystem._cat_file(
-        object(), "https://archive.example.org/hats/mosaic.fits", start=0, end=200
-    ))) == 200
-
-    import sys
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+def test_s3_and_http_probe_reports_cached_filesystem_reads(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     import bench_report
 
-    wire = bench_report.summarise_bytes(tmp_path)
-    assert wire["total_bytes"] == 128 + 1000 + 40 + 2 + 200
-    assert wire["by_source"]["euclid_dr1"]["bytes"] == 1128
-    assert wire["by_source"]["euclid_dr1"]["fetches"] == 2
-    assert wire["by_source"]["mirror"]["bytes"] == 242
-    assert wire["by_source"]["mirror"]["fetches"] == 3
-
-
-def test_byte_probe_rebinds_already_cached_s3_and_http_filesystems(tmp_path, monkeypatch):
-    import fsspec
-    import fsspec.implementations.http as http_fs
-    import s3fs.core as s3fs_core
+    async def cat(self, path, start, end, **kwargs):
+        return b"m" * (end - start)
 
     monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
+    for cls in (S3FileSystem, HTTPFileSystem):
+        monkeypatch.setattr(cls, "_cat_file", cat)
+    for cls in (S3File, HTTPFile):
+        monkeypatch.setattr(cls, "_fetch_range", lambda self, start, end: b"r" * (end - start))
+    monkeypatch.setattr(HTTPStreamFile, "read", lambda self, num=-1: b"xy")
 
-    async def fake_s3_cat(self, path, version_id=None, start=None, end=None, **kwargs):
-        return b"s" * (end - start)
+    bucket = "nasa-irsa-euclid-dr1"
+    mirror = "https://archive.example.org/hats"
+    telemetry.register_catalog_sources([
+        {"name": "euclid_dr1", "repo": f"s3://{bucket}/hats", "mosaic": {"root": f"s3://{bucket}/dr1/MER"}},
+        {"name": "mirror", "repo": mirror},
+    ])
+    # Install after both filesystems have cached their synchronous cat_file methods.
+    s3, http = S3FileSystem(anon=True), HTTPFileSystem()
+    assert telemetry.install_byte_probe(rank=0, worker=1)
 
-    async def fake_http_cat(self, url, start=None, end=None, **kwargs):
-        return b"h" * (end - start)
+    part = SimpleNamespace(path=f"{bucket}/hats/part.parquet")
+    handle = SimpleNamespace(url=f"{mirror}/part.parquet", loc=10)
+    assert len(S3File._fetch_range(part, 0, 128)) == 128
+    assert len(s3.cat_file(f"{bucket}/dr1/MER/mosaic.fits", start=5760, end=6760)) == 1000
+    assert len(HTTPFile._fetch_range(handle, 10, 50)) == 40
+    assert HTTPStreamFile.read(handle, num=10) == b"xy"
+    assert len(http.cat_file(f"{mirror}/mosaic.fits", start=10, end=210)) == 200
 
-    monkeypatch.setattr(s3fs_core.S3FileSystem, "_cat_file", fake_s3_cat)
-    monkeypatch.setattr(http_fs.HTTPFileSystem, "_cat_file", fake_http_cat)
-
-    # Instantiate and cache BOTH filesystems BEFORE install_byte_probe runs.
-    s3_inst = s3fs_core.S3FileSystem(anon=True)
-    http_inst = fsspec.filesystem("http")
-    try:
-        telemetry.register_catalog_sources([
-            {"name": "euclid_cached", "repo": "s3://nasa-irsa-euclid-dr1/dr1/MER"},
-            {"name": "http_cached", "repo": "https://archive.example.org/tiles"},
-        ])
-        assert telemetry.install_byte_probe(rank=0, worker=None)
-
-        # Calling .cat_file on the pre-existing cached instances must still log wire bytes!
-        assert len(s3_inst.cat_file("nasa-irsa-euclid-dr1/dr1/MER/tile.fits", start=0, end=512)) == 512
-        assert len(http_inst.cat_file("https://archive.example.org/tiles/tile.fits", start=10, end=110)) == 100
-
-        records = [json.loads(line) for line in (tmp_path / "bytes.rank0.main.jsonl").read_text().splitlines()]
-        assert [(r["source"], r["start"], r["bytes"]) for r in records] == [
-            ("euclid_cached", 0, 512),
-            ("http_cached", 10, 100),
-        ]
-    finally:
-        s3fs_core.S3FileSystem.clear_instance_cache()
-        http_fs.HTTPFileSystem.clear_instance_cache()
+    records = [json.loads(line) for line in (tmp_path / "bytes.rank0.w1.jsonl").read_text().splitlines()]
+    assert [(r["source"], r["start"], r["bytes"]) for r in records] == [
+        ("euclid_dr1", 0, 128), ("euclid_dr1", 5760, 1000),
+        ("mirror", 10, 40), ("mirror", 10, 2), ("mirror", 10, 200),
+    ]
+    wire = bench_report.summarise_bytes(tmp_path)
+    assert wire["total_bytes"] == 128 + 1000 + 40 + 2 + 200
+    for name, size, count in [("euclid_dr1", 1128, 2), ("mirror", 242, 3)]:
+        assert wire["by_source"][name]["bytes"] == size
+        assert wire["by_source"][name]["fetches"] == count
 
 
 def test_http_byte_probe_records_whole_file_fetch_all_once(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    import fsspec.implementations.http as http_fs
-    from fsspec.caching import AllBytes
-
     monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
 
     def fake_fetch_all(self):
@@ -293,11 +244,11 @@ def test_http_byte_probe_records_whole_file_fetch_all_once(tmp_path, monkeypatch
             self.cache = AllBytes(size=len(payload), fetcher=None, blocksize=None, data=payload)
             self.size = len(payload)
 
-    monkeypatch.setattr(http_fs.HTTPFile, "_fetch_all", fake_fetch_all)
+    monkeypatch.setattr(HTTPFile, "_fetch_all", fake_fetch_all)
     telemetry.register_catalog_sources([{"name": "mirror", "repo": "https://archive.example.org/hats"}])
     assert telemetry.install_byte_probe(rank=0, worker=None)
 
-    handle = http_fs.HTTPFile(
+    handle = HTTPFile(
         fs=SimpleNamespace(),
         url="https://archive.example.org/hats/point_map.fits",
         size=1024,

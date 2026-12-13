@@ -10,7 +10,7 @@ import re
 import threading
 import time
 import zlib
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from functools import lru_cache, partial
 from typing import Any
 
@@ -109,7 +109,7 @@ class _Star:
         self.catalogs = catalogs
         self.registry = registry
         self.nested: dict[str, tuple[str, ...]] = {}
-        self.mosaics: dict[str, MosaicConfig] = {}
+        self.mosaic: MosaicConfig | None = None
         self.columns = []
         self.outputs = outputs = {}
         reserved = {"object_id", "anchor", "anchor_path", "source_ids"}
@@ -133,40 +133,34 @@ class _Star:
             payload, fields, family = _PROFILES[decoder]
             suffix = "" if index == 0 else f"_{name}"
             self.columns.append(f"{_ID_COLUMNS.get(decoder, 'object_id')}{suffix}")
-            is_mosaic = decoder in _MOSAIC_DECODERS
-            if is_mosaic:
-                if "mosaic" not in catalog:
-                    raise ValueError(f"catalog {name!r} with decoder {decoder!r} requires a 'mosaic' mapping")
+            if family != "scalar":
                 key = catalog.get("record_key")
                 if not isinstance(key, str) or not key or key in reserved or key in outputs:
                     raise ValueError("catalog record keys must be nonempty and unique")
-                mcfg = normalize_mosaic_config(
-                    catalog["mosaic"],
-                    decoder,
-                    suffix=suffix,
-                    record_key=key,
-                    storage_options=catalog.get("storage_options"),
-                )
                 outputs[key] = (family, decoder, name)
-                self.mosaics[name] = mcfg
-                self.columns.extend(mcfg.catalog_columns(with_suffix=True))
+            elif "record_key" in catalog:
+                raise ValueError("scalar-only catalogs use scalar_columns, not record_key")
+            if decoder in _MOSAIC_DECODERS:
+                if self.mosaic is not None:
+                    raise ValueError("at most one sky-tile mosaic catalog per star is supported")
+                if "mosaic" not in catalog:
+                    raise ValueError(f"catalog {name!r} with decoder {decoder!r} requires a 'mosaic' mapping")
+                self.mosaic = normalize_mosaic_config(
+                    catalog["mosaic"], decoder, name=name, suffix=suffix,
+                    record_key=catalog["record_key"], storage_options=catalog.get("storage_options"),
+                )
+                self.columns.extend(self.mosaic.catalog_columns(with_suffix=True))
             elif "mosaic" in catalog:
                 raise ValueError(f"catalog {name!r} mosaic config is only valid for mosaic decoders")
             elif payload:
-                key = catalog.get("record_key")
-                if not isinstance(key, str) or not key or key in reserved or key in outputs:
-                    raise ValueError("catalog record keys must be nonempty and unique")
-                outputs[key] = (family, decoder, name)
                 column = f"{payload}{suffix}"
                 if fields:
                     self.nested[column] = fields
                     self.columns.extend(f"{column}.{field}" for field in fields)
                 else:
                     self.columns.append(column)  # plain struct column, read whole
-            elif "record_key" in catalog:
-                raise ValueError("scalar-only catalogs use scalar_columns, not record_key")
             scalars = catalog.setdefault("scalar_columns", {})
-            if not isinstance(scalars, dict) or (not payload and not is_mosaic and not scalars):
+            if not isinstance(scalars, dict) or (family == "scalar" and not scalars):
                 raise ValueError("scalar_columns must map record keys to flat catalog columns")
             for key, column in scalars.items():
                 if (not isinstance(key, str) or not key or key in reserved or key in outputs
@@ -208,7 +202,7 @@ class _Star:
                 ):
                     raise ValueError(f"{name} requires an explicit {flag} scalar column from the same catalog")
 
-    def decode_row(self, mapped, *, dequantize_seed=None, mosaic_images=None):
+    def decode_row(self, mapped, *, dequantize_seed=None, mosaic_image=None):
         row = loader._row_from_map_rows(mapped, self.nested)
         record, source_ids = {}, {}
         for index, catalog in enumerate(self.catalogs):
@@ -218,7 +212,6 @@ class _Star:
             object_id = row.get(f"{_ID_COLUMNS.get(decoder, 'object_id')}{suffix}")
             if not bool(pd.isna(object_id)):
                 source_ids[name] = str(object_id)
-            mosaic_result = mosaic_images.get(name) if mosaic_images else None
             value = row.get(f"{payload}{suffix}") if payload else None
             if value is not None and not isinstance(value, dict) and pd.isna(value):
                 value = None  # a left-joined struct column with no match arrives as NA
@@ -227,17 +220,18 @@ class _Star:
                 for key, column in catalog["scalar_columns"].items()
             }
             scalars = {key: number for key, number in scalars.items() if number is not None}
-            if value is None and mosaic_result is None and not scalars:
+            if decoder in _MOSAIC_DECODERS:
+                value = mosaic_image
+            if value is None and not scalars:
                 continue
             if name not in source_ids:
                 raise ValueError(f"{name} row has no object_id")
             record.update(scalars)
-            if mosaic_result is not None:
-                record[catalog["record_key"]] = mosaic_result
-                continue
             if value is None:
                 continue
-            if decoder == "legacy_image":
+            if decoder in _MOSAIC_DECODERS:
+                result = value
+            elif decoder == "legacy_image":
                 result = loader.decode_legacy_image(value)
             elif decoder == "legacy_south_image":
                 result = loader.decode_legacy_south_image(value)
@@ -562,16 +556,13 @@ class CatalogStream:
         if len({c['name'] for c in self.catalogs}) != len(self.catalogs):
             raise ValueError("catalog names must be unique identifiers")
         outputs = {}
-        mosaic_bands: dict[str, set[str]] = {}
+        self.mosaics = {star.mosaic.name: star.mosaic for star in self.stars if star.mosaic}
         for star in self.stars:
-            if len(star.mosaics) > 1:
-                raise ValueError("at most one sky-tile mosaic catalog per star is supported")
-            for mcfg in star.mosaics.values():
-                mosaic_bands[mcfg.record_key] = set(mcfg.bands)
             for key, contract in star.outputs.items():
                 if key in outputs and outputs[key] != contract:
                     raise ValueError(f"ambiguous catalog output {key!r}; use source-distinct record keys")
                 outputs[key] = contract
+        mosaic_bands = {m.record_key: set(m.bands) for m in self.mosaics.values()}
         _Star.validate_outputs(registry, outputs, mosaic_bands=mosaic_bands)
         if spec['how'] not in ('left', 'outer') or any(c.get('how', spec['how']) not in ('left', 'outer') for c in self.catalogs):
             raise ValueError("catalog_stream.how must be left or outer")
@@ -673,24 +664,19 @@ class CatalogStream:
                     threads_per_worker=self.spec["partitions_per_chunk"],
                     dashboard_address=None,  # pyright: ignore[reportArgumentType] -- documented disable value
                     protocol="inproc", memory_limit=self.spec["worker_memory_limit"],
-                ) as cluster, Client(cluster) as client:
+                ) as cluster, Client(cluster) as client, ExitStack() as stack:
                     opened = {}
                     anchor_names = {star.catalogs[0]["name"] for star in self.stars}
-                    mosaic_cfgs = {name: mcfg for star in self.stars for name, mcfg in star.mosaics.items()}
                     for catalog in self.catalogs:
                         decoder = catalog["decoder"]
                         payload, fields, family = _PROFILES[decoder]
-                        if decoder in _MOSAIC_DECODERS:
-                            columns = [
-                                _ID_COLUMNS.get(decoder, "object_id"),
-                                *mosaic_cfgs[catalog["name"]].catalog_columns(with_suffix=False),
-                            ]
-                        else:
-                            columns = [_ID_COLUMNS.get(decoder, "object_id"), "ra", "dec"]
-                            if payload and fields:
-                                columns.extend(f"{payload}.{field}" for field in fields)
-                            elif payload:
-                                columns.append(payload)
+                        mosaic = self.mosaics.get(catalog["name"])
+                        columns = [_ID_COLUMNS.get(decoder, "object_id")]
+                        columns.extend(mosaic.catalog_columns() if mosaic else ("ra", "dec"))
+                        if payload and fields:
+                            columns.extend(f"{payload}.{field}" for field in fields)
+                        elif payload:
+                            columns.append(payload)
                         columns.extend(catalog["scalar_columns"].values())
                         dedup_cols = list(dict.fromkeys(columns))
                         if catalog["repo"] in cached_hats:
@@ -718,48 +704,37 @@ class CatalogStream:
                           f"generation={generation} catalogs={len(opened)} "
                           f"min_catalogs={self.spec['min_catalogs']}", flush=True)
                     readers = {}
-                    mosaic_draws: dict[int, Any] = {}
-                    try:
-                        for star_index in _draw_paths(self.weights, reader_seed % len(streams)):
-                            if star_index not in readers:
-                                readers[star_index] = iter(streams[star_index])
-                            star = self.stars[star_index]
-                            if star.mosaics:
-                                if star_index not in mosaic_draws:
-                                    mosaic_draws[star_index] = open_mosaic_draws(
-                                        star,
-                                        readers[star_index],
-                                        seed=seed if fixed_sample else (reader_seed + star_index) % 2**32,
-                                        rows_per_draw=rows_per_draw,
-                                    )
-                                batch_records = next(mosaic_draws[star_index], None)
-                                if batch_records is None:
-                                    raise RuntimeError("Infinite catalog stream ended unexpectedly")
-                                records: Any = iter(batch_records)
-                            else:
-                                frame = next(readers[star_index], None)
-                                if frame is None:
-                                    raise RuntimeError("Infinite catalog stream ended unexpectedly")
-                                if frame.empty:
-                                    failures.pop(star_index, None)
-                                    epoch = draw
-                                    draw += 1
-                                    if fixed_sample:
-                                        yield epoch, iter(())
-                                    continue
-                                if fixed_sample:
-                                    frame = frame.iloc[:rows_per_draw]
-                                decode = partial(star.decode_row, dequantize_seed=seed) if fixed_sample else star.decode_row
-                                decoded = frame.map_rows(decode, columns=star.columns, infer_nesting=False)
-                                records = filter(None, decoded["record"].tolist())
-                                del decoded, frame
-                            failures.pop(star_index, None)
-                            epoch = draw
-                            draw += 1
+                    for star_index in _draw_paths(self.weights, reader_seed % len(streams)):
+                        star = self.stars[star_index]
+                        if star_index not in readers:
+                            reader = iter(streams[star_index])
+                            if star.mosaic:
+                                reader = open_mosaic_draws(
+                                    star, reader, seed=seed if fixed_sample else (reader_seed + star_index) % 2**32,
+                                    rows_per_draw=rows_per_draw,
+                                )
+                                stack.callback(reader.close)
+                            readers[star_index] = reader
+                        frame = next(readers[star_index], None)
+                        if frame is None:
+                            raise RuntimeError("Infinite catalog stream ended unexpectedly")
+                        if star.mosaic:
+                            records = iter(frame)
+                        elif frame.empty:
+                            records = iter(()) if fixed_sample else None
+                        else:
+                            if fixed_sample:
+                                frame = frame.iloc[:rows_per_draw]
+                            decode = partial(star.decode_row, dequantize_seed=seed) if fixed_sample else star.decode_row
+                            decoded = frame.map_rows(decode, columns=star.columns, infer_nesting=False)
+                            records = filter(None, decoded["record"].tolist())
+                            del decoded
+                        del frame
+                        failures.pop(star_index, None)
+                        epoch = draw
+                        draw += 1
+                        if records is not None:
                             yield epoch, records
-                    finally:
-                        for draw_stream in mosaic_draws.values():
-                            draw_stream.close()
             except Exception as error:
                 # Do not replace any part of a fixed draw sequence after a transport error.
                 if fixed_sample or not loader._retryable(error):
