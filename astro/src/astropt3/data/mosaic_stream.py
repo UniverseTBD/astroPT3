@@ -15,7 +15,7 @@ import numpy as np
 from . import tile_mosaic
 from .catalog_uri import resolve_catalog_uri
 
-DEFAULT_MAX_OBJECTS_PER_TILE = 2048
+DEFAULT_MAX_OBJECTS_PER_TILE = 16384
 _MAX_EMPTY_FRAMES = 64
 _EUCLID_QUALITY = {"vis_det": 1, "det_quality_flag": 0}
 MOSAIC_CATALOG_COLUMNS = ("ra", "dec", "tileid", *_EUCLID_QUALITY)
@@ -33,8 +33,8 @@ class MosaicConfig:
 
     root: str
     bands: tuple[str, ...] = tile_mosaic.EUCLID_MER_BANDS
-    ring_tiles: int = 4
-    draw_size: int = 224
+    ring_tiles: int = 2
+    draw_size: int = 1024
     max_objects_per_tile: int | None = DEFAULT_MAX_OBJECTS_PER_TILE
     name: str = ""
     suffix: str = ""
@@ -76,7 +76,7 @@ class TileShuffleRing:
         tile_tasks: Iterator[tuple[Any, Any]],
         fetch_fn: Callable[[Any, Any], list[dict]],
         *,
-        ring_tiles: int = 4,
+        ring_tiles: int = 2,
         seed: int = 0,
         stop_event: threading.Event | None = None,
         on_tile: Callable[[], None] | None = None,
