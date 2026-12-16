@@ -4,6 +4,12 @@ Source attribution covers LegacySurvey and DESI, including duplicate fetches.
 """
 
 import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from fsspec.caching import AllBytes
+from fsspec.implementations.http import HTTPFile, HTTPFileSystem, HTTPStreamFile
+from s3fs.core import S3File, S3FileSystem
 
 import pytest
 import torch
@@ -23,8 +29,17 @@ def _reset_counters(monkeypatch):
 
     monkeypatch.delenv("RANK", raising=False)
     monkeypatch.setattr(telemetry, "_probe_pid", None)
+    monkeypatch.setattr(telemetry, "_REPO_TO_SOURCE", dict(telemetry._REPO_TO_SOURCE))
     monkeypatch.setattr(HfFileSystemFile, "_fetch_range", HfFileSystemFile._fetch_range)
     monkeypatch.setattr(HfFileSystemStreamFile, "read", HfFileSystemStreamFile.read)
+    for cls, method in (
+        (S3File, "_fetch_range"), (S3FileSystem, "_cat_file"), (HTTPFile, "_fetch_range"),
+        (HTTPFile, "_fetch_all"), (HTTPStreamFile, "read"), (HTTPFileSystem, "_cat_file"),
+    ):
+        monkeypatch.setattr(cls, method, getattr(cls, method))
+    # Isolate the cached filesystem instances whose bound methods the probe replaces.
+    for cls in (S3FileSystem, HTTPFileSystem):
+        monkeypatch.setattr(cls, "_cache", {})
     telemetry.drain_step()
     yield
     telemetry.drain_step()
@@ -160,8 +175,6 @@ def test_byte_probe_records_payload_bytes(tmp_path, monkeypatch):
 
 
 def test_stream_probe_counts_returned_payload_not_requested_length(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
     from huggingface_hub.hf_file_system import HfFileSystemStreamFile
 
     monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
@@ -176,3 +189,73 @@ def test_stream_probe_counts_returned_payload_not_requested_length(tmp_path, mon
     assert entry["bytes"] == 3
     assert entry["source"] == "desi"
     assert entry["worker"] is None
+
+
+def test_s3_and_http_probe_reports_cached_filesystem_reads(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import bench_report
+
+    async def cat(self, path, start, end, **kwargs):
+        return b"m" * (end - start)
+
+    monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
+    for cls in (S3FileSystem, HTTPFileSystem):
+        monkeypatch.setattr(cls, "_cat_file", cat)
+    for cls in (S3File, HTTPFile):
+        monkeypatch.setattr(cls, "_fetch_range", lambda self, start, end: b"r" * (end - start))
+    monkeypatch.setattr(HTTPStreamFile, "read", lambda self, num=-1: b"xy")
+
+    bucket = "nasa-irsa-euclid-dr1"
+    mirror = "https://archive.example.org/hats"
+    telemetry.register_catalog_sources([
+        {"name": "euclid_dr1", "repo": f"s3://{bucket}/hats", "mosaic": {"root": f"s3://{bucket}/dr1/MER"}},
+        {"name": "mirror", "repo": mirror},
+    ])
+    # Install after both filesystems have cached their synchronous cat_file methods.
+    s3, http = S3FileSystem(anon=True), HTTPFileSystem()
+    assert telemetry.install_byte_probe(rank=0, worker=1)
+
+    part = SimpleNamespace(path=f"{bucket}/hats/part.parquet")
+    handle = SimpleNamespace(url=f"{mirror}/part.parquet", loc=10)
+    assert len(S3File._fetch_range(part, 0, 128)) == 128
+    assert len(s3.cat_file(f"{bucket}/dr1/MER/mosaic.fits", start=5760, end=6760)) == 1000
+    assert len(HTTPFile._fetch_range(handle, 10, 50)) == 40
+    assert HTTPStreamFile.read(handle, num=10) == b"xy"
+    assert len(http.cat_file(f"{mirror}/mosaic.fits", start=10, end=210)) == 200
+
+    records = [json.loads(line) for line in (tmp_path / "bytes.rank0.w1.jsonl").read_text().splitlines()]
+    assert [(r["source"], r["start"], r["bytes"]) for r in records] == [
+        ("euclid_dr1", 0, 128), ("euclid_dr1", 5760, 1000),
+        ("mirror", 10, 40), ("mirror", 10, 2), ("mirror", 10, 200),
+    ]
+    wire = bench_report.summarise_bytes(tmp_path)
+    assert wire["total_bytes"] == 128 + 1000 + 40 + 2 + 200
+    for name, size, count in [("euclid_dr1", 1128, 2), ("mirror", 242, 3)]:
+        assert wire["by_source"][name]["bytes"] == size
+        assert wire["by_source"][name]["fetches"] == count
+
+
+def test_http_byte_probe_records_whole_file_fetch_all_once(tmp_path, monkeypatch):
+    monkeypatch.setenv(telemetry.TELEMETRY_DIR_ENV, str(tmp_path))
+
+    def fake_fetch_all(self):
+        if not isinstance(getattr(self, "cache", None), AllBytes):
+            payload = b"f" * 1024
+            self.cache = AllBytes(size=len(payload), fetcher=None, blocksize=None, data=payload)
+            self.size = len(payload)
+
+    monkeypatch.setattr(HTTPFile, "_fetch_all", fake_fetch_all)
+    telemetry.register_catalog_sources([{"name": "mirror", "repo": "https://archive.example.org/hats"}])
+    assert telemetry.install_byte_probe(rank=0, worker=None)
+
+    handle = HTTPFile(
+        fs=SimpleNamespace(),
+        url="https://archive.example.org/hats/point_map.fits",
+        size=1024,
+        block_size=512,
+    )
+    assert len(handle.read()) == 1024
+    # Calling _fetch_all again once AllBytes is already populated must not double-log.
+    handle._fetch_all()
+    records = [json.loads(line) for line in (tmp_path / "bytes.rank0.main.jsonl").read_text().splitlines()]
+    assert [(r["source"], r["start"], r["bytes"]) for r in records] == [("mirror", 0, 1024)]

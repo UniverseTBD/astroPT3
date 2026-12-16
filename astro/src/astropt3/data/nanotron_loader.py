@@ -209,8 +209,31 @@ _EXCEPTION_AS_DATA_SUBSCRIPT = re.compile(
 )
 
 
+_RETRYABLE_BOTOCORE = frozenset({
+    "ConnectionError", "HTTPClientError", "IncompleteReadError", "ResponseParserError",
+})
+
+
 def _retryable(error: Exception) -> bool:
+    # HTTPFileSystem.info wraps even transient HEAD/GET failures as missing files.
+    if isinstance(error, FileNotFoundError):
+        cause = error.__cause__
+        if isinstance(cause, (TimeoutError, ConnectionError)):
+            return True
+        if not isinstance(cause, Exception) or not type(cause).__module__.startswith("aiohttp"):
+            return False
+        error = cause
+    if isinstance(error, PermissionError):
+        return False
     if isinstance(error, (httpx.HTTPError, OSError, TimeoutError)):
+        return True
+    mod = type(error).__module__
+    if mod.startswith("aiohttp") and type(error).__name__ != "InvalidURL":
+        status = getattr(error, "status", None)
+        return not (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
+    if mod.startswith("botocore") and any(
+        cls.__name__ in _RETRYABLE_BOTOCORE for cls in type(error).__mro__
+    ):
         return True
     if isinstance(error, RuntimeError) and "client has been closed" in str(error):
         return True
@@ -369,7 +392,7 @@ def build_astropt3_dataloader(
     )
     if dist.is_initialized():
         stream = dataset.catalog_stream
-        telemetry._REPO_TO_SOURCE.update({cat["repo"].split("@")[0]: cat["name"] for cat in stream.catalogs})
+        telemetry.register_catalog_sources(stream.catalogs)
         if dist.get_world_size() == 1 or dist.get_rank() == 0:
             install_byte_probe(dp_rank, None)
         stream.hf_listing = share_hf_listing(cat["repo"] for cat in stream.catalogs)

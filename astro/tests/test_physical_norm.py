@@ -129,3 +129,57 @@ def test_sequencer_uses_config_divisor(single_band_config):
     assert torch.allclose(actual, expected)
     default_seq = ObjectSequencer(single_band_config).build(record)
     assert not torch.allclose(patches, default_seq.values["legacy_north_g"])
+
+
+@pytest.mark.parametrize("band", ["euclid-vis", "euclid-y", "euclid-j", "euclid-h"])
+def test_euclid_bands_roundtrip_and_4d_metadata(band):
+    from astropt3.data.band_registry import band_4d_metadata
+
+    pixel_scale, lam_eff, dlam, psf_fwhm, noise_sigma = band_4d_metadata("euclid", band)
+    assert pixel_scale == pytest.approx(0.10 if band == "euclid-vis" else 0.30)
+    assert 5000.0 < lam_eff < 20000.0 and dlam > 1000.0
+    assert 0.10 < psf_fwhm < 0.50 and 0.10 < noise_sigma < 1.0
+
+    torch.manual_seed(7)
+    raw = torch.randn(1, 8, 8, dtype=torch.float64) * 5.0
+    norm = physical_normalize(raw, [band])
+    assert torch.isfinite(norm).all()
+    torch.testing.assert_close(physical_inverse(norm, [band]), raw, atol=1e-8, rtol=1e-8)
+
+
+def test_euclid_nir_3x3_flux_sum_preserves_surface_brightness():
+    import numpy as np
+
+    from astropt3.data.tile_mosaic import downsample_flux_sum
+
+    # Uniform flux per 0.10" MER subpixel; 3x3 sum gives 9x flux per 0.30" native pixel.
+    raw_010 = np.full((288, 288), 2.5, dtype=np.float32)
+    valid = np.ones((288, 288), dtype=bool)
+    down_030, mask = downsample_flux_sum(raw_010, valid, factor=3)
+    assert down_030.shape == (96, 96) and not mask.any()
+    assert np.allclose(down_030, 22.5)
+    # Surface brightness in LegacySurvey nanomaggies per 0.262" ref pixel is invariant!
+    zp_y = BAND_REGISTRY["euclid-y"][0]
+    sb_from_010 = 2.5 * (10 ** ((22.5 - zp_y) / 2.5)) * (0.262 / 0.10) ** 2
+    zpscale, pxscale = rescale_factors("euclid-y")
+    sb_from_030 = float(down_030[0, 0]) * zpscale * pxscale
+    assert sb_from_030 == pytest.approx(sb_from_010, rel=1e-6)
+
+
+@pytest.mark.parametrize(
+    "band",
+    ["roman-f062", "roman-f087", "roman-f106", "roman-f129", "roman-f146", "roman-f158", "roman-f184", "roman-f213"],
+)
+def test_roman_wfi_bands_mjy_sr_calibration_and_roundtrip(band):
+    from astropt3.data.band_registry import band_4d_metadata
+
+    pixel_scale, lam_eff, dlam, psf_fwhm, noise_sigma = band_4d_metadata("roman", band)
+    assert pixel_scale == pytest.approx(0.11)
+    assert 5000.0 < lam_eff < 23000.0 and dlam > 1000.0 and 0.05 < psf_fwhm < 0.25 and noise_sigma > 0
+    # 1 MJy/sr integrated over one 0.262" reference pixel in AB nanomaggies.
+    omega_ref = (0.262 * math.pi / 648_000.0) ** 2
+    expected_nmgy = omega_ref * 1e6 / 3631.0 * 1e9  # 1 nMgy = 3.631e-6 Jy -> 1e6 Jy / 3631 Jy * 1e9 nMgy/Mgy
+    zpscale, pxscale = rescale_factors(band)
+    assert zpscale * pxscale == pytest.approx(expected_nmgy, rel=1e-4)
+    sample = torch.tensor([[[0.5, 2.0], [-0.1, 10.0]]], dtype=torch.float64)
+    torch.testing.assert_close(physical_inverse(physical_normalize(sample, [band]), [band]), sample, atol=1e-8, rtol=1e-8)

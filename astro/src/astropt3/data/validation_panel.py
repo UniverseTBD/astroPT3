@@ -29,6 +29,46 @@ def _hsc_anchor_spec(spec):
     return {**spec, "anchors": [{**hsc, "draw_weight": 1}], "catalogs": [*anchors, *partners]}
 
 
+def _survey_streams(config, objects):
+    """Build the fixed Hub draws, with cumulative targets for each anchor mix."""
+    spec = yaml.safe_load(Path(__file__).with_name("validation_catalogs.yaml").read_text())
+    registry = config.modality_registry()
+    has_hsc = any(registry.get_config(name).source == "hsc" for name in registry.names())
+    hsc_objects = min(_ROWS_PER_DRAW, objects // 8) if has_hsc else 0
+    # Cap rows/draw on small panels (e.g. 256 -> 32) so they still span ~7 sky tiles, while 1024 keeps 128.
+    main_rows = min(_ROWS_PER_DRAW, max(32, (objects - hsc_objects) // 7))
+    if hsc_objects and (hsc_spec := _hsc_anchor_spec(spec)) is not None:
+        return [
+            (CatalogStream(spec, config), objects - hsc_objects, main_rows, None),
+            # Outer joins emit unmatched partner rows inside HSC pixels; keep only rows with HSC imagery.
+            (CatalogStream(hsc_spec, config), objects, _ROWS_PER_DRAW * 4, hsc_spec["anchors"][0]["record_key"]),
+        ]
+    return [(CatalogStream(spec, config), objects, main_rows, None)]
+
+
+def _panel_streams(config, objects):
+    """Validate each independent source against the modalities it supplies."""
+    euclid, other = [], []
+    for mod in config.modalities:
+        if mod["family"] == "image" and mod["source"] == "euclid":
+            euclid.append(mod)
+        else:
+            other.append(mod)
+    if not euclid:
+        return _survey_streams(config, objects)
+
+    # Read Euclid independently so its footprint cannot change the Hub crossmatches.
+    quota = min(_ROWS_PER_DRAW, max(1, objects // 8)) if other else objects
+    streams = _survey_streams(hf_config_from_modalities(other), objects - quota) if objects > quota else []
+    spec = yaml.safe_load(Path(__file__).with_name("validation_euclid.yaml").read_text())
+    anchor = spec["anchors"][0]
+    anchor["record_key"] = euclid[0]["record_keys"][0]
+    anchor["mosaic"]["bands"] = list(dict.fromkeys(mod["band"] for mod in euclid))
+    stream = CatalogStream(spec, hf_config_from_modalities(euclid))
+    streams.append((stream, objects, min(_ROWS_PER_DRAW, quota), None))
+    return streams
+
+
 def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
     """Load one fixed sample and pack all rows, including the last partial batch."""
     config = hf_config_from_modalities(
@@ -37,20 +77,7 @@ def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
         image_norm_divisor=model_config.image_norm_divisor,
         spectra_norm_divisor=model_config.spectra_norm_divisor,
     )
-    spec = yaml.safe_load(Path(__file__).with_name("validation_catalogs.yaml").read_text())
-    registry = config.modality_registry()
-    has_hsc = any(registry.get_config(name).source == "hsc" for name in registry.names())
-    hsc_objects = min(_ROWS_PER_DRAW, objects // 8) if has_hsc else 0
-    # Cap rows/draw on small panels (e.g. 256 -> 32) so they still span ~7 sky tiles, while 1024 keeps 128.
-    main_rows = min(_ROWS_PER_DRAW, max(32, (objects - hsc_objects) // 7))
-    if hsc_objects and (hsc_spec := _hsc_anchor_spec(spec)) is not None:
-        streams = [
-            (CatalogStream(spec, config), objects - hsc_objects, main_rows, None),
-            # Outer joins emit unmatched partner rows inside HSC pixels; keep only rows with HSC imagery.
-            (CatalogStream(hsc_spec, config), objects, _ROWS_PER_DRAW * 4, hsc_spec["anchors"][0]["record_key"]),
-        ]
-    else:
-        streams = [(CatalogStream(spec, config), objects, main_rows, None)]
+    streams = _panel_streams(config, objects)
     sequencer = ObjectSequencer(config)
     panel = {}
     for attempt in range(_RETRIES + 1):
@@ -69,7 +96,10 @@ def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
                             object_id = record["object_id"]
                             if object_id in panel:
                                 continue
-                            panel[object_id] = sequencer.build(record, epoch=PANEL_SEED)
+                            # Independent draws can reuse a record key for different surveys.
+                            panel[object_id] = sequencer.build(
+                                record, epoch=PANEL_SEED, only_modalities=stream.modality_names
+                            )
                             if hsc_id is not None:
                                 seen_hsc_ids.add(hsc_id)
                             if len(panel) == target:

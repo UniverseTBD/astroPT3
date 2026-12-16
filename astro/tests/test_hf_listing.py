@@ -12,7 +12,7 @@ from huggingface_hub.utils import _http
 from lsdb.loaders.dataframe.from_dataframe import from_dataframe
 
 from astropt3.configuration_astropt3 import DEFAULT_MODALITIES
-from astropt3.data import nanotron_loader as loader
+from astropt3.data import catalog_uri, nanotron_loader as loader
 from astropt3.data.hf_listing import share_hats_metadata, share_hf_listing
 
 SHA = "a" * 40
@@ -129,3 +129,49 @@ def test_hats_metadata_skips_unpinned_and_publishes_failure(monkeypatch):
         share_hats_metadata([f"{REPO}@{SHA}"])
     assert isinstance(error.value.__cause__, OSError)
     assert calls == [([None], 0)]
+
+
+def test_non_hf_uris_bypass_hf_listing_and_hats_metadata(monkeypatch):
+    from astropt3.data.catalog_uri import default_storage_options, is_hf_catalog, resolve_catalog_uri
+
+    non_hf = [
+        "s3://nasa-irsa-euclid-dr1/contributed/dr1/hats/reformatted_catalogs/mer_catalogue_wide_survey",
+        f"s3://bucket/path@{SHA}/catalog",
+        "https://archive.example.org/hats",
+        "file:///tmp/local_hats",
+        "/tmp/local_hats",
+    ]
+    for uri in non_hf:
+        assert not is_hf_catalog(uri)
+        assert resolve_catalog_uri(uri) == uri
+    assert is_hf_catalog(f"{REPO}@{SHA}")
+    assert resolve_catalog_uri(f"{REPO}@{SHA}") == f"hf://datasets/{REPO}@{SHA}"
+    assert is_hf_catalog(f"hf://datasets/{REPO}@{SHA}")
+    assert resolve_catalog_uri(f"hf://datasets/{REPO}@{SHA}") == f"hf://datasets/{REPO}@{SHA}"
+
+    for bad in (
+        "", "not-a-repo", "ftp://bad/path", "gs://bucket/path", "s3://", "https://",
+        "S3://bucket/path", "file://tmp/local_hats", "file://localhost/tmp/local_hats",
+        "hf://models/org/name", "hf://datasets/", "hf://datasets/onlyone", "/",
+        "https://user:secret@archive.example.org/hats",
+        "https://archive.example.org/hats?sig=secret",
+        "https://archive.example.org/hats#frag",
+        "s3://user@bucket/path",
+    ):
+        with pytest.raises(ValueError):
+            resolve_catalog_uri(bad)
+
+    for var in catalog_uri._AWS_CRED_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    assert default_storage_options("s3://nasa-irsa-euclid-dr1/dr1") == {"anon": True}
+    assert default_storage_options("https://archive.example.org/hats") == {}
+    monkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/example/token")
+    assert default_storage_options("s3://private/bucket") == {}
+
+    def boom(*args, **kwargs):
+        raise AssertionError("HfFileSystem/read_hats must not be called for non-HF URIs")
+
+    monkeypatch.setattr(HfFileSystem, "find", boom)
+    monkeypatch.setattr(hc, "read_hats", boom)
+    assert share_hf_listing(non_hf) is None
+    assert share_hats_metadata(non_hf) is None
