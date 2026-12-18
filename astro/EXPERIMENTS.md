@@ -1031,6 +1031,47 @@ peak LR (`6e-4` per Hägele et al. 2024 / Schaipp et al. 2025):
   or cooldown fraction) stays within WSD, which also preserves intermediate-
   checkpoint cooldown branching on 100k runs.
 
+## 18. Anchor 1 (`85M`) LR calibration at `GBS = 2.10M` (#125, PR #131) (2026-12-10/16)
+
+Full WSD 80/20 linear-to-zero + Control JetFormer noise sweeps at fixed
+`GBS = 2,097,152` on `origin/main` (`a4535af` / `nanotron@884b560`, DR11 North,
+`echo_factor: 4`, pinned 1,024-object DR11 validation panel), following the
+Olmicro 2-anchor plan (`85M` + `1B`) in Issue #125.
+
+- **2-seed calibration (`1948` vs `1949`, `85M @ 5.24B`, `GBS = 524k`, `3e-4`,
+  seeds `42` / `137`):** `Δ_seed(val/image_family) = 0.0038`,
+  `Δ_seed(val/spectrum_family) = 0.0010`, `Δ_seed(val/galaxies) = 1.90`,
+  `Δ_seed(val/scalar_family) = 0.56` (dominated by `val/hsc_psf_shape_loss`,
+  `-3.91` vs `+4.88`). Primary fits use `img+spec = val/image_family + val/spectrum_family`,
+  with `val/galaxies`, `val/Z`, and `grad_norm` as guardrails.
+
+**`85M` (`99.5M` active) 3-horizon sweep (`GBS = 2.10M`, `dp=2, mbs=32, ga=8`, lower is better):**
+
+| Horizon `D` (steps, w/s/d) | Slurm IDs | Grid tested | Winner | `img+spec` min (`avg3`) | `img+spec` $\eta^*$ (final / `avg3`) | `composite` $\eta^*$ | `val/gal` best |
+|---|---|---|---:|---|---:|---:|---:|
+| `5.24B` (`2.5k`, `250/2k/500`) | `1950–1952, 1955–1956` | `3e-4 .. 1.2e-3` (5 pts) | `6e-4` | `-0.5677` (`-0.5657`) | `6.02e-4` / `5.89e-4` | `4.89e-4` | `-66.5` (`3e-4`; `-65.1` @ `6e-4`) |
+| `10.5B` (`5.0k`, `500/4k/1k`) | `1974–1977` | `3e-4 .. 8.5e-4` (4 pts) | `6e-4` | `-0.6379` (`-0.6360`) | `6.08e-4` / `6.16e-4` | `5.14e-4` | `-76.6` (`6e-4`) |
+| `21.0B` (`10k`, `1k/8k/2k`) | `1996–1999, 2024–2025` | `3e-4 .. 1.7e-3` (6 pts) | `8.5e-4` | `-0.6903` (`-0.6884`) | `1.20e-3` / `1.08e-3` | `7.67e-4` | `-83.1` (`8.5e-4`) |
+
+- **Why `6e-4` (not upward extrapolation) is promoted for `100k` steps:**
+  - `5.24B` and `10.5B` both peaked cleanly at `6.0e-4` (`0` spikes `> 20`),
+    while `21.0B` shifted right to `8.5e-4` (`img+spec` flat within `Δ_seed`
+    across `8.5e-4–1.7e-3`, while `val/galaxies` `-83.1 → -80.9` and `val/scal`
+    `-3.24 → -2.91` degrade past `8.5e-4`; step-8k plateau loss still favored
+    `6e-4` at `-0.5936` vs `-0.5827`). The upward shift over `5.24B → 21.0B`
+    reflects fixed `GBS = 2.10M` moving from `B > B_crit` with short warmup/cooldown
+    and `wd × lr × T < 0.36` into a `2k`-step cooldown / `wd × lr × T ~ 1`
+    regime, so naive negative-$\alpha_D$ power-law extrapolation (`~2.7e-3`) is
+    invalid.
+  - Meanwhile `3e-4` clearly under-trains at `21.0B` (`+0.0246` worse on
+    `img+spec`, `201` late-cooldown `gn > 20` spikes vs `40–54` at `6e-4–8.5e-4`).
+  - Applying standard post-transition decay ($\alpha_D \approx 0.15\text{–}0.25$)
+    from `21.0B`'s `8.5e-4` to `209.7B` (`10×` longer) lands in
+    `4.8e-4–6.0e-4`, placing **`6e-4`** dead-center with wide stability margin.
+- **Decision (Anchor 1 tier):** Promote **`learning_rate: 0.0006`** to the
+  Anchor 1 small-model tier (**`15M`, `85M`, `190M`**) in PR #131. **`450M–12B`**
+  remain unchanged pending completion of Anchor 2 (`1B @ 4.19B`, Slurm `2029–2032`).
+
 ## Open items / not pursued
 
 - **Paired-object echo weighting**: echo paired objects more often than
