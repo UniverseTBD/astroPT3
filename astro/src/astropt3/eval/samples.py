@@ -119,7 +119,8 @@ def save_image_png(
     for ax, (label, img) in zip(axes[0], panels, strict=True):
         pixels = img[0] if img.shape[0] == 1 else img.transpose(1, 2, 0)
         lo, hi = np.percentile(pixels, [1, 99])
-        ax.imshow(np.clip((pixels - lo) / (hi - lo + 1e-8), 0, 1), cmap="gray", vmin=0, vmax=1)
+        # All image modalities store FITS row-0 = South; origin="lower" renders North-up.
+        ax.imshow(np.clip((pixels - lo) / (hi - lo + 1e-8), 0, 1), cmap="gray", vmin=0, vmax=1, origin="lower")
         ax.set_title(label, fontsize="small")
         ax.axis("off")
     fig.suptitle(title)
