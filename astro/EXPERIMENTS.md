@@ -1069,8 +1069,48 @@ Olmicro 2-anchor plan (`85M` + `1B`) in Issue #125.
     from `21.0B`'s `8.5e-4` to `209.7B` (`10×` longer) lands in
     `4.8e-4–6.0e-4`, placing **`6e-4`** dead-center with wide stability margin.
 - **Decision (Anchor 1 tier):** Promote **`learning_rate: 0.0006`** to the
-  Anchor 1 small-model tier (**`15M`, `85M`, `190M`**) in PR #131. **`450M–12B`**
-  remain unchanged pending completion of Anchor 2 (`1B @ 4.19B`, Slurm `2029–2032`).
+  Anchor 1 small-model tier (**`15M`, `85M`, `190M`**) in PR #131.
+
+## 19. Anchor 2 (`1B`) LR calibration & final PR #131 ladder lock (#125, PR #131) (2026-12-12/19)
+
+Completed Anchor 2 (`1B`, `1.13B` active params) full WSD 80/20 + Control noise
+sweeps at fixed `GBS = 2,097,152` (`dp=2, mbs=8, ga=32, recompute_layer=true`,
+pinned 1,024-object DR11 validation panel) across two horizons (`2.10B` and
+`4.19B` slots), closing out the Olmicro 2-anchor calibration plan in Issue #125.
+
+**`1B` (`1.13B` active) 2-horizon sweep (`GBS = 2.10M`, lower is better):**
+
+| Horizon `D` (steps, w/s/d) | Slurm IDs | Grid tested | Winner | `img+spec` min (`avg3`) | `img+spec` $\eta^*$ | `val/img` $\eta^*$ | `val/gal` $\eta^*$ |
+|---|---|---|---:|---|---:|---:|---:|
+| `2.10B` (`1k`, `100/800/200`) | `1978, 1993–1995, 2022–2023` | `1.5e-4 .. 8.5e-4` (6 pts) | `4.24e-4` | `-0.4710` (`-0.4660`) | `3.22e-4` (6pt) / `4.23e-4` (5pt\*) | `2.98e-4` | `2.76e-4` |
+| `4.19B` (`2k`, `200/1.6k/400`) | `2029–2031, 2073` | `2.12e-4 .. 6e-4` (4 pts†) | `3.0e-4` | `-0.5432` (`-0.5388`) | `2.73e-4` (3pt st2k) / `2.61e-4` (4pt st1960) | `2.68e-4` / `2.55e-4` | `2.56e-4` |
+
+\*5-pt fit excludes the steep `+0.032` right cliff at `8.5e-4` (`-0.4390`; `3e-4`
+and `6e-4` tie identically at `-0.4660` around `4.24e-4`).
+†`2031` (`6e-4`) hit an expired HF OAuth token at step `1963/2000` (`98.2%`),
+already `+0.030` worse than `3e-4` at matched step `1960` (`-0.5090` vs
+`-0.5393`); `2073` (`2.12e-4`, rerun on a long-lived HF PAT) finished cleanly at
+`-0.5398`, closing the left wall (`R² = 0.998` across all 4 arms at step `1960`).
+
+- **Cross-scale & horizon analysis:**
+  - **Size slope ($\alpha_N$, `85M → 1B`, `11.37×` params):** Tightly consistent
+    at **$\alpha_N \approx 0.33\text{–}0.39$** (`2.2–2.6×` ratio) across matched-`D`
+    `img+spec` (`85M @ 5.24B` `6.02e-4` vs `1B @ 4.19B` `2.61–2.73e-4` → `0.33–0.34`),
+    `composite` (`7.67e-4` vs `3.09e-4` → `0.37`), and `val/galaxies` (`6.64e-4` vs
+    `2.56e-4` → `0.39`).
+  - **Horizon slope ($\alpha_D$) on `1B` (`4.19B → 209.7B`, `50×` extrapolation):**
+    While short-horizon `val/spec` pulled the `1k`-step `2.10B` `img+spec` peak up
+    to `4.23e-4`, `val/img` (95% of loss tokens) moved gently (`2.98e-4 → 2.68e-4`,
+    $\alpha_D = 0.153$ → `1.47e-4` at `209.7B`) and `val/galaxies` moved
+    `2.76e-4 → 2.56e-4` ($\alpha_D = 0.109$ → `1.67e-4` at `209.7B`), while
+    transferring `85M = 6e-4` via $\alpha_N = 0.36$ predicts `2.50e-4` for `1B`.
+    Selecting **`2.0e-4`** sits cleanly in the middle of the `1.5e-4–2.5e-4`
+    envelope (`0` grad spikes `> 20` at `3e-4` and `4.24e-4`).
+- **Final PR #131 ladder lock (literal Olmicro 2-anchor buckets at `GBS = 2.10M`, `100k` steps, WSD 80/20):**
+  - **`15M`, `85M`, `190M`** → **`6e-4`** (`0.0006`, Anchor 1)
+  - **`450M`, `1B`** → **`2e-4`** (`0.0002`, Anchor 2)
+  - **`2.7B`** → **`1e-4`** (`0.0001`, `0.5×` Anchor 2; verify with 500–1k-step flow-cap + `tp=2` stability probe before full `100k` run)
+  - **`7B`, `12B`** → **`5e-5`** (`0.00005`, `0.25×` Anchor 2)
 
 ## Open items / not pursued
 

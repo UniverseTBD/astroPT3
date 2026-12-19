@@ -237,7 +237,7 @@ Pythia-style, adapted to a smaller corpus:
 - LR: WSD 80/20 schedule (locked in; see [`../EXPERIMENTS.md`](../EXPERIMENTS.md) §17) —
   2,000-step linear warmup, constant plateau to 80% of `train_steps`, linear
   decay to 0.0 (explicit `lr_decay_steps`).
-  Peak LR by size: 6e-4 (15M–190M, #125), 3e-4 (450M–1B, pending 1B sweep), 1.6e-4 (2.7B), 1.2e-4 (7B, 12B).
+  Peak LR by size: 6e-4 (15M–190M), 2e-4 (450M–1B), 1e-4 (2.7B), 5e-5 (7B–12B) (#125, Olmicro 2-anchor calibration).
 - Uniform ladder horizon: `GBS = 2,097,152` tokens (512×4096) × `100,000`
   steps (`209.7B` padded slots, `~167B` non-pad at `~80%` packing fill; `echo_factor: 4`)
   across `15M–12B` (`80,000`-step plateau, `20,000`-step linear decay). Live LSDB
