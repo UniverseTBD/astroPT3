@@ -7,7 +7,9 @@ because nanotron only moves top-level tensors to the device.
 from __future__ import annotations
 
 import math
+import queue
 import re
+import threading
 import zlib
 from collections.abc import Mapping
 from typing import Any
@@ -268,6 +270,78 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
             self._epoch = epoch
             yield records
 
+    def _prefetch_packed_draws(self, worker):
+        """Pack the next draw on a background thread while echoing the current one.
+
+        At most one packed draw is buffered ahead of the draw currently being
+        echoed, bounding extra host memory to one draw's packed tensors while
+        hiding crossmatch, decode, and packing latency behind the echo window.
+        """
+        # Two permits bound live packed draws to 2 (current + 1 lookahead); queue
+        # size 2 guarantees a terminal sentinel can always follow a buffered draw.
+        ready: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=2)
+        permits = threading.Semaphore(2)
+        stop = threading.Event()
+
+        def produce() -> None:
+            draws = None
+            try:
+                draws = self._open_draws(worker)
+                while not stop.is_set():
+                    permits.acquire()
+                    if stop.is_set():
+                        return
+                    batches: list[dict] = []
+                    epoch = self._epoch
+                    while not batches:
+                        if stop.is_set():
+                            return
+                        records = next(draws, None)
+                        if records is None or stop.is_set():
+                            if not stop.is_set():
+                                ready.put(("done", None))
+                            return
+                        epoch = self._epoch
+                        batches = list(
+                            self._pack_records(records, flush_tail=True, epoch=epoch)
+                        )
+                    if stop.is_set():
+                        return
+                    ready.put(("draw", (epoch, batches)))
+            except BaseException as exc:
+                if not stop.is_set():
+                    ready.put(("error", exc))
+            finally:
+                close = getattr(draws, "close", None)
+                if close is not None:
+                    close()
+
+        thread = threading.Thread(
+            target=produce, name="astropt3-draw-prefetch", daemon=True
+        )
+        thread.start()
+        try:
+            while True:
+                kind, payload = ready.get()
+                if kind == "done":
+                    return
+                if kind == "error":
+                    raise payload
+                try:
+                    yield payload
+                finally:
+                    payload = None
+                permits.release()
+        finally:
+            stop.set()
+            permits.release()
+            while True:
+                try:
+                    ready.get_nowait()
+                except queue.Empty:
+                    break
+            thread.join(timeout=5.0)
+
     def __iter__(self):
         worker = torch.utils.data.get_worker_info()
         worker_id = worker.id if worker else 0
@@ -275,15 +349,14 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         if self.echo_factor == 1:
             yield from self._pack_records(self._open_records(worker))
             return
-        for records in self._open_draws(worker):
-            batches = list(self._pack_records(records, flush_tail=True))
+        for epoch, batches in self._prefetch_packed_draws(worker):
             yield from echo_draw(
                 batches, self.config, echo_factor=self.echo_factor,
-                seed=consumer_seed(self.seed, self.rank, worker_id, self._epoch),
+                seed=consumer_seed(self.seed, self.rank, worker_id, epoch),
             )
             del batches
 
-    def _pack_records(self, records, *, flush_tail=False):
+    def _pack_records(self, records, *, flush_tail=False, epoch: int | None = None):
         rows: list[list] = [[] for _ in range(self.micro_batch_size)]
         used = [0] * self.micro_batch_size
         track_anchors = telemetry_dir() is not None
@@ -296,7 +369,9 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
             return flat
 
         for record in records:
-            obj = self.sequencer.build(record, epoch=self._epoch)
+            obj = self.sequencer.build(
+                record, epoch=self._epoch if epoch is None else epoch
+            )
             if len(obj) > self.seq_len:
                 raise ValueError(
                     f"object of length {len(obj)} exceeds seq_len {self.seq_len}"

@@ -1,7 +1,10 @@
 """Offline draw-local echoes: packing, scheduling, and worker/main accounting."""
 
 import random
+import threading
+import time
 from collections import Counter
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -143,12 +146,12 @@ def test_draw_schedule_counts_first_exposures_and_keeps_payloads(tiny_config, re
 
 
 @pytest.mark.parametrize("modality,seq_len", [("image", 200), ("spectrum", 160), (None, 300)])
-def test_two_draws_never_mix_or_fetch_early_and_keep_tail(
+def test_draws_never_mix_prefetch_at_most_one_ahead_and_keep_tail(
     tiny_config, records, modality, seq_len, monkeypatch
 ):
     if modality:
         records = [_only(record, modality) for record in records]
-    draws = [records[:5], records[5:]]
+    draws = [records[:3], records[3:6], records[6:9]]
     dataset = FiniteDraws(
         tiny_config, 2, seq_len, catalog_stream=TINY_CATALOG_STREAM,
         draws=draws, echo_factor=3, seed=19, rank=2,
@@ -167,16 +170,100 @@ def test_two_draws_never_mix_or_fetch_early_and_keep_tail(
         actual = []
         for reference in expected:
             batch = next(iterator)
-            assert dataset.fetched == list(range(epoch + 1)), "fetched the next draw during echoes"
+            # Bounded depth-1 lookahead: draw epoch+1 may pack during epoch, never epoch+2.
+            assert dataset.fetched[: epoch + 1] == list(range(epoch + 1))
+            assert len(dataset.fetched) <= min(len(draws), epoch + 2), "prefetched more than one draw ahead"
             assert batch[ECHO_METADATA] == reference[ECHO_METADATA]
             _assert_tensors_equal(batch, reference)
             actual.append(batch)
         assert Counter(_payload_key(batch) for batch in actual) == {
             _payload_key(base): 3 for base in bases
         }
-        assert sum(int((batch["input_ids"] == BOS_ID).sum()) for batch in actual) == 15
+        assert sum(int((batch["input_ids"] == BOS_ID).sum()) for batch in actual) == 9
     with pytest.raises(StopIteration):
         next(iterator)
+
+
+def test_draw_lookahead_overlaps_next_draw_and_bounds_depth(tiny_config, records, monkeypatch):
+    """Next draw begins preparing during draw 0 echoes, but draw 2 blocks until draw 0 finishes."""
+    draw1_started = threading.Event()
+    release_draw1 = threading.Event()
+    draw1_consumed = threading.Event()
+    draw2_started = threading.Event()
+    closed = threading.Event()
+
+    class GatedDraws(PackedMicroBatches):
+        def _open_draws(self, worker):  # pyright: ignore[reportIncompatibleMethodOverride]
+            def draw1_records():
+                yield records[1]
+                draw1_consumed.set()
+
+            try:
+                self._epoch = 0
+                yield iter([records[0]])
+                draw1_started.set()
+                assert release_draw1.wait(timeout=5.0), "draw 1 was never released"
+                self._epoch = 1
+                yield draw1_records()
+                draw2_started.set()
+                self._epoch = 2
+                yield iter([records[2]])
+            finally:
+                closed.set()
+
+    dataset = GatedDraws(
+        tiny_config, 1, 300, catalog_stream=TINY_CATALOG_STREAM, echo_factor=3, seed=7
+    )
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: SimpleNamespace(id=0))
+    with closing(iter(dataset)) as iterator:
+        first = next(iterator)
+        assert first[ECHO_METADATA] == (0, 3)
+        # Draw 1 starts preparing in the background while draw 0 is still echoing.
+        assert draw1_started.wait(timeout=2.0), "draw 1 did not start prefetching during draw 0"
+        release_draw1.set()
+        assert draw1_consumed.wait(timeout=2.0), "draw 1 did not finish packing during draw 0"
+        # Even after draw 1 finishes packing, draw 2 must NOT be pulled until draw 0 finishes.
+        assert not draw2_started.wait(timeout=0.15), "prefetched draw 2 while draw 0 was still active"
+        assert next(iterator)[ECHO_METADATA] == (1, 3)
+        assert next(iterator)[ECHO_METADATA] == (2, 3)
+        # Transitioning to draw 1 immediately serves the already-packed draw 1 and unblocks draw 2.
+        t0 = time.perf_counter()
+        draw1_first = next(iterator)
+        assert time.perf_counter() - t0 < 1.0
+        assert draw1_first[ECHO_METADATA] == (0, 3)
+        assert draw2_started.wait(timeout=2.0), "draw 2 did not start after draw 0 completed"
+    assert closed.is_set(), "closing iterator early must close the upstream draw generator"
+
+
+def test_draw_lookahead_defers_errors_until_draw_boundary(tiny_config, records, monkeypatch):
+    """A failure while prefetching draw 1 must not corrupt draw 0 and must surface at draw 1."""
+    closed = threading.Event()
+
+    class FailingSecondDraw(PackedMicroBatches):
+        def _open_draws(self, worker):  # pyright: ignore[reportIncompatibleMethodOverride]
+            try:
+                self._epoch = 0
+                yield iter([records[0]])
+                raise ValueError("bad draw 1")
+            finally:
+                closed.set()
+
+    dataset = FailingSecondDraw(
+        tiny_config, 1, 300, catalog_stream=TINY_CATALOG_STREAM, echo_factor=2, seed=5
+    )
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: SimpleNamespace(id=0))
+    with closing(iter(dataset)) as iterator:
+        assert next(iterator)[ECHO_METADATA] == (0, 2)
+        assert next(iterator)[ECHO_METADATA] == (1, 2)
+        with pytest.raises(ValueError, match="bad draw 1"):
+            next(iterator)
+    assert closed.is_set()
+
+    # Closing after draw 0's first exposure suppresses the prefetched draw-1 error cleanly.
+    closed.clear()
+    with closing(iter(dataset)) as iterator:
+        assert next(iterator)[ECHO_METADATA] == (0, 2)
+    assert closed.is_set()
 
 
 @pytest.mark.parametrize("factor", [1, 3])
