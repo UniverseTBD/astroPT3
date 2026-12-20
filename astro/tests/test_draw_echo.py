@@ -352,17 +352,14 @@ def test_draw_lookahead_early_close_cancels_retry_wait(monkeypatch):
     }
     config = AstroPT3Config(modalities=[m for m in DEFAULT_MODALITIES if m["name"] == "ebv"])
     frame = npd.NestedFrame({"object_id": ["obj-0"], "ebv": [0.1]})
-    retrying = threading.Event()
+    in_backoff = threading.Event()
     clusters = 0
 
     @contextmanager
     def fake_cluster(**kw):
         nonlocal clusters
         clusters += 1
-        try:
-            yield object()
-        finally:
-            retrying.set()
+        yield object()
 
     class FlakyStream:
         npartitions = 1
@@ -379,12 +376,165 @@ def test_draw_lookahead_early_close_cancels_retry_wait(monkeypatch):
     monkeypatch.setattr(catalog_stream, "open_catalog", lambda *a, **k: object())
     monkeypatch.setattr(catalog_stream, "InfiniteStream", FlakyStream)
     dataset = PackedMicroBatches(config, 1, 16, catalog_stream=spec, echo_factor=2, seed=3)
+    orig_draws = dataset.catalog_stream.draws
+
+    def spy_draws(*, stop=None, **kwargs):
+        assert stop is not None
+        orig_wait = stop.wait
+
+        def tracked_wait(timeout=None):
+            in_backoff.set()
+            return orig_wait(timeout)
+
+        monkeypatch.setattr(stop, "wait", tracked_wait)
+        return orig_draws(stop=stop, **kwargs)
+
+    monkeypatch.setattr(dataset.catalog_stream, "draws", spy_draws)
     with closing(iter(dataset)) as iterator:
         assert next(iterator)[ECHO_METADATA] == (0, 2)
-        assert retrying.wait(timeout=2.0), "draw 1 did not enter retry backoff"
+        assert in_backoff.wait(timeout=2.0), "draw 1 did not enter retry backoff"
         closed_at = time.perf_counter()
     assert time.perf_counter() - closed_at < 1.0
     assert clusters == 1
+    assert not any(t.name == "astropt3-draw-prefetch" and t.is_alive() for t in threading.enumerate())
+
+
+def test_draw_lookahead_keeps_dataset_picklable_and_isolates_stop(tiny_config, records, monkeypatch):
+    """An active iterator leaves the dataset picklable and isolates stop events per iterator."""
+    import pickle
+
+    picklable = FiniteDraws(
+        tiny_config, 1, 300, catalog_stream=TINY_CATALOG_STREAM,
+        draws=[[records[0]], [records[1]]], echo_factor=2, seed=3,
+    )
+    with closing(iter(picklable)) as iterator:
+        assert next(iterator)[ECHO_METADATA] == (0, 2)
+        assert pickle.loads(pickle.dumps(picklable)).echo_factor == 2
+
+    dataset = PackedMicroBatches(
+        tiny_config, 1, 300, catalog_stream=TINY_CATALOG_STREAM, echo_factor=2, seed=3
+    )
+    stops: list[threading.Event] = []
+    lock = threading.Lock()
+
+    def fake_draws(*, stop=None, **kwargs):
+        assert stop is not None
+        with lock:
+            stops.append(stop)
+        yield 0, iter([records[0]])
+        stop.wait(timeout=5.0)
+
+    monkeypatch.setattr(dataset.catalog_stream, "draws", fake_draws)
+    with closing(iter(dataset)) as first, closing(iter(dataset)) as second:
+        assert next(first)[ECHO_METADATA] == (0, 2)
+        assert next(second)[ECHO_METADATA] == (0, 2)
+        assert len(stops) == 2 and stops[0] is not stops[1]
+        first.close()
+        assert stops[0].is_set() and not stops[1].is_set()
+    assert stops[1].is_set()
+
+
+def test_draw_lookahead_stops_catalog_open_and_after_map_rows(monkeypatch):
+    """Stop halts catalog opening and skips yielding after map_rows without updating _epoch."""
+    from contextlib import nullcontext
+
+    import nested_pandas as npd
+
+    from astropt3.configuration_astropt3 import DEFAULT_MODALITIES, AstroPT3Config
+
+    two_anchor_spec = {
+        "anchors": [
+            {
+                "name": "north", "draw_weight": 1, "repo": "offline/north",
+                "decoder": "scalars", "scalar_columns": {"ebv": "ebv"},
+            },
+            {
+                "name": "south", "draw_weight": 1, "repo": "offline/south",
+                "decoder": "scalars", "scalar_columns": {
+                    "flux_g": "flux_g", "flux_r": "flux_r", "flux_z": "flux_z",
+                },
+            },
+        ],
+        "catalogs": [],
+        "partitions_per_chunk": 1,
+    }
+    two_config = AstroPT3Config(
+        modalities=[m for m in DEFAULT_MODALITIES if m["name"] in {"ebv", "photometry"}]
+    )
+    stop = threading.Event()
+    opened: list[str] = []
+
+    def open_and_stop(url, **kwargs):
+        opened.append(url)
+        stop.set()
+        return object()
+
+    monkeypatch.setattr(catalog_stream, "LocalCluster", lambda **kw: nullcontext())
+    monkeypatch.setattr(catalog_stream, "Client", lambda *a: nullcontext())
+    monkeypatch.setattr(catalog_stream, "open_catalog", open_and_stop)
+    stream = catalog_stream.CatalogStream(two_anchor_spec, two_config)
+    assert list(stream.draws(seed=0, rank=0, worker_id=0, stop=stop)) == []
+    assert len(opened) == 1
+
+    single_spec = {
+        "anchors": [{
+            "name": "north", "draw_weight": 1, "repo": "offline/north",
+            "decoder": "scalars", "scalar_columns": {"ebv": "ebv"},
+        }],
+        "catalogs": [],
+        "partitions_per_chunk": 1,
+    }
+    single_config = AstroPT3Config(modalities=[m for m in DEFAULT_MODALITIES if m["name"] == "ebv"])
+    frames = [
+        npd.NestedFrame({"object_id": ["obj-0"], "ebv": [0.1]}),
+        npd.NestedFrame({"object_id": ["obj-1"], "ebv": [0.2]}),
+    ]
+    in_decode = threading.Event()
+    release_decode = threading.Event()
+
+    class TwoFrameStream:
+        npartitions = 2
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __iter__(self):
+            return iter(frames)
+
+    monkeypatch.setattr(catalog_stream, "open_catalog", lambda *a, **k: object())
+    monkeypatch.setattr(catalog_stream, "InfiniteStream", TwoFrameStream)
+    dataset = PackedMicroBatches(single_config, 1, 16, catalog_stream=single_spec, echo_factor=2, seed=3)
+    orig_draws = dataset.catalog_stream.draws
+
+    def spy_draws(*, stop=None, **kwargs):
+        assert stop is not None
+        orig_set = stop.set
+
+        def release_on_set():
+            orig_set()
+            release_decode.set()
+
+        monkeypatch.setattr(stop, "set", release_on_set)
+        return orig_draws(stop=stop, **kwargs)
+
+    monkeypatch.setattr(dataset.catalog_stream, "draws", spy_draws)
+    star = dataset.catalog_stream.stars[0]
+    original_decode = star.decode_row
+    calls = 0
+
+    def gated_decode(mapped, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            in_decode.set()
+            assert release_decode.wait(timeout=5.0)
+        return original_decode(mapped, **kwargs)
+
+    monkeypatch.setattr(star, "decode_row", gated_decode)
+    with closing(iter(dataset)) as iterator:
+        assert next(iterator)[ECHO_METADATA] == (0, 2)
+        assert in_decode.wait(timeout=2.0), "draw 1 did not enter map_rows"
+    assert dataset._epoch == 0
     assert not any(t.name == "astropt3-draw-prefetch" and t.is_alive() for t in threading.enumerate())
 
 

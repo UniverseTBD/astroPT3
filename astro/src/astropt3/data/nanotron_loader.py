@@ -6,6 +6,7 @@ because nanotron only moves top-level tensors to the device.
 
 from __future__ import annotations
 
+import contextvars
 import math
 import queue
 import re
@@ -35,6 +36,9 @@ LEGACY_NORTH_CANONICAL_BANDS = ("des-g", "des-r", "des-z")
 NJY_TO_NMGY = np.float32(10.0 ** ((22.5 - 31.4) / 2.5))
 _MAX_NET_RETRIES = 60
 _MAX_NET_RETRY_WAIT = 120
+_DRAW_STOP: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "_astropt3_draw_stop", default=None
+)
 
 
 def hf_config_from_modalities(modalities, **extra) -> AstroPT3Config:
@@ -253,7 +257,6 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         self.seed = seed
         self.catalog_stream = CatalogStream(catalog_stream, config)
         self._epoch = 0  # InfiniteStream partition-draw nonce for span ordering
-        self._stop: threading.Event | None = None
         self.sequencer = ObjectSequencer(config)
         self.collator = PackedCollator(config, seq_len=seq_len)
 
@@ -267,7 +270,7 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         for epoch, records in self.catalog_stream.draws(
             seed=self.seed, rank=self.rank, worker_id=worker_id,
             shard=(self.rank * workers + worker_id, self.dp_size * workers),
-            stop=self._stop,
+            stop=_DRAW_STOP.get(),
         ):
             self._epoch = epoch
             yield records
@@ -280,6 +283,7 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         done = object()
 
         def produce() -> None:
+            _DRAW_STOP.set(stop)
             draws = None
             try:
                 if stop.is_set():
@@ -310,7 +314,6 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
                 if close := getattr(draws, "close", None):
                     close()
 
-        self._stop = stop
         thread = threading.Thread(target=produce, name="astropt3-draw-prefetch", daemon=True)
         thread.start()
         try:
@@ -327,9 +330,9 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
             permits.release()
             while not ready.empty():
                 ready.get_nowait()
+            # shortcut: in-flight Dask/HF fetches cannot be interrupted mid-call,
+            # so teardown caps wait at 5s; revisit if num_workers=0 needs hard close.
             thread.join(timeout=5.0)
-            if self._stop is stop:
-                self._stop = None
 
     def __iter__(self):
         worker = torch.utils.data.get_worker_info()

@@ -624,6 +624,8 @@ class CatalogStream:
                     opened = {}
                     anchor_names = {star.catalogs[0]["name"] for star in self.stars}
                     for catalog in self.catalogs:
+                        if stop and stop.is_set():
+                            return
                         decoder = catalog["decoder"]
                         payload, fields, family = _PROFILES[decoder]
                         columns = [_ID_COLUMNS.get(decoder, "object_id"), "ra", "dec"]
@@ -647,6 +649,8 @@ class CatalogStream:
                             if catalog["name"] in anchor_names:
                                 opened_cat = _project_anchor_margin(opened_cat)
                         opened[catalog['name']] = opened_cat
+                    if stop and stop.is_set():
+                        return
                     reader_seed = loader.consumer_seed(seed, rank, worker_id, generation)
                     streams = self._streams(opened, client, reader_seed, shard)
                     failures.pop(None, None)
@@ -676,6 +680,8 @@ class CatalogStream:
                             frame = frame.iloc[:rows_per_draw]
                         decode = partial(star.decode_row, dequantize_seed=seed) if fixed_sample else star.decode_row
                         decoded = frame.map_rows(decode, columns=star.columns, infer_nesting=False)
+                        if stop and stop.is_set():
+                            return
                         records = filter(None, decoded["record"].tolist())
                         del decoded, frame
                         yield epoch, records
