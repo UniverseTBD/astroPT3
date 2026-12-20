@@ -295,12 +295,21 @@ def test_render_sampled_tokens_inverts_rgb_rescale_and_size(tmp_path, monkeypatc
 
     captured = {}
     orig_save = samples_mod.save_image_png
+    import matplotlib.axes
+
+    orig_imshow = matplotlib.axes.Axes.imshow
+    origins = []
+
+    def spy_imshow(self, *args, **kwargs):
+        origins.append(kwargs.get("origin"))
+        return orig_imshow(self, *args, **kwargs)
 
     def spy_save(values, path, title, truth=None, truth_label="truth"):
         captured["values"] = values
         captured["truth"] = truth
         return orig_save(values, path, title, truth=truth, truth_label=truth_label)
 
+    monkeypatch.setattr(matplotlib.axes.Axes, "imshow", spy_imshow)
     monkeypatch.setattr(samples_mod, "save_image_png", spy_save)
     pngs = render_sampled_tokens(
         SimpleNamespace(config=config),
@@ -316,6 +325,7 @@ def test_render_sampled_tokens_inverts_rgb_rescale_and_size(tmp_path, monkeypatc
     assert captured["truth"].shape == (3, 96, 96)
     np.testing.assert_allclose(captured["values"][0], expected, atol=1e-6)
     np.testing.assert_allclose(captured["truth"], expected, atol=1e-6)
+    assert origins == ["lower", "lower"]
     assert pngs["galaxies"].stat().st_size > 0
 
 

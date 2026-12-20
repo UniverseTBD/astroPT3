@@ -207,7 +207,8 @@ class _Star:
                 result = {"flux": flux, "band": bands}
             elif decoder == "rgb_png":
                 with Image.open(io.BytesIO(value["bytes"])) as png:
-                    rgb = np.asarray(png.convert("RGB"), dtype=np.float32)
+                    # PNG row 0 is North (top); flip vertically to match FITS row-0 = South.
+                    rgb = np.asarray(png.convert("RGB"), dtype=np.float32)[::-1]
                 # Uniform dequantization: a continuous likelihood on exact k/255 levels
                 # rewards piling density onto the 8-bit grid instead of modelling galaxies.
                 rng = _DEQUANTIZE if dequantize_seed is None else np.random.default_rng(
