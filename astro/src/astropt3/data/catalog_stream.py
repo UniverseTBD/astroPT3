@@ -595,7 +595,7 @@ class CatalogStream:
             streams.append(stream)
         return streams
 
-    def draws(self, *, seed, rank, worker_id, shard=(0, 1), rows_per_draw=None):
+    def draws(self, *, seed, rank, worker_id, shard=(0, 1), rows_per_draw=None, stop=None):
         """Yield (epoch, finite records) with bounded transport retries, no cursor.
 
         ``shard=(index, count)`` keeps only every count-th anchor partition, from index.
@@ -612,7 +612,7 @@ class CatalogStream:
         telemetry._REPO_TO_SOURCE.update({cat["repo"].split("@")[0]: cat["name"] for cat in self.catalogs})
         failures: dict[int | None, int] = {}
         generation = draw = 0
-        while True:
+        while not (stop and stop.is_set()):
             star_index = None  # Startup has its own retry budget.
             try:
                 with LocalCluster(
@@ -655,9 +655,13 @@ class CatalogStream:
                           f"min_catalogs={self.spec['min_catalogs']}", flush=True)
                     readers = {}
                     for star_index in _draw_paths(self.weights, reader_seed % len(streams)):
+                        if stop and stop.is_set():
+                            return
                         if star_index not in readers:
                             readers[star_index] = iter(streams[star_index])
                         frame = next(readers[star_index], None)
+                        if stop and stop.is_set():
+                            return
                         if frame is None:
                             raise RuntimeError("Infinite catalog stream ended unexpectedly")
                         failures.pop(star_index, None)
@@ -676,6 +680,8 @@ class CatalogStream:
                         del decoded, frame
                         yield epoch, records
             except Exception as error:
+                if stop and stop.is_set():
+                    return
                 # Do not replace any part of a fixed draw sequence after a transport error.
                 if fixed_sample or not loader._retryable(error):
                     raise
@@ -686,5 +692,8 @@ class CatalogStream:
                 anchor = 'startup' if star_index is None else self.stars[star_index].catalogs[0]['name']
                 print(f"[catalog-stream] worker={worker_id} anchor={anchor} retry={attempts} "
                       f"error={type(error).__name__} wait_s={wait}", flush=True)
-                time.sleep(wait)
+                if stop is None:
+                    time.sleep(wait)
+                elif stop.wait(wait):
+                    return
                 generation += 1

@@ -330,6 +330,62 @@ def test_draw_lookahead_runs_real_local_cluster_on_background_thread(monkeypatch
         batches = [next(iterator) for _ in range(3)]
     assert [batch[ECHO_METADATA] for batch in batches] == [(0, 2), (1, 2), (0, 2)]
     assert all(batch["ebv_mask"].any() for batch in batches)
+    assert not any(t.name == "astropt3-draw-prefetch" and t.is_alive() for t in threading.enumerate())
+
+
+def test_draw_lookahead_early_close_cancels_retry_wait(monkeypatch):
+    """Closing early during retry backoff wakes the prefetch thread without reopening."""
+    import time
+    from contextlib import contextmanager, nullcontext
+
+    import nested_pandas as npd
+
+    from astropt3.configuration_astropt3 import DEFAULT_MODALITIES, AstroPT3Config
+
+    spec = {
+        "anchors": [{
+            "name": "north", "draw_weight": 1, "repo": "offline/north",
+            "decoder": "scalars", "scalar_columns": {"ebv": "ebv"},
+        }],
+        "catalogs": [],
+        "partitions_per_chunk": 1,
+    }
+    config = AstroPT3Config(modalities=[m for m in DEFAULT_MODALITIES if m["name"] == "ebv"])
+    frame = npd.NestedFrame({"object_id": ["obj-0"], "ebv": [0.1]})
+    retrying = threading.Event()
+    clusters = 0
+
+    @contextmanager
+    def fake_cluster(**kw):
+        nonlocal clusters
+        clusters += 1
+        try:
+            yield object()
+        finally:
+            retrying.set()
+
+    class FlakyStream:
+        npartitions = 1
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __iter__(self):
+            yield frame
+            raise OSError("transient blip")
+
+    monkeypatch.setattr(catalog_stream, "LocalCluster", fake_cluster)
+    monkeypatch.setattr(catalog_stream, "Client", lambda *a: nullcontext())
+    monkeypatch.setattr(catalog_stream, "open_catalog", lambda *a, **k: object())
+    monkeypatch.setattr(catalog_stream, "InfiniteStream", FlakyStream)
+    dataset = PackedMicroBatches(config, 1, 16, catalog_stream=spec, echo_factor=2, seed=3)
+    with closing(iter(dataset)) as iterator:
+        assert next(iterator)[ECHO_METADATA] == (0, 2)
+        assert retrying.wait(timeout=2.0), "draw 1 did not enter retry backoff"
+        closed_at = time.perf_counter()
+    assert time.perf_counter() - closed_at < 1.0
+    assert clusters == 1
+    assert not any(t.name == "astropt3-draw-prefetch" and t.is_alive() for t in threading.enumerate())
 
 
 @pytest.mark.parametrize("factor", [1, 3])

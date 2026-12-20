@@ -253,6 +253,7 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         self.seed = seed
         self.catalog_stream = CatalogStream(catalog_stream, config)
         self._epoch = 0  # InfiniteStream partition-draw nonce for span ordering
+        self._stop: threading.Event | None = None
         self.sequencer = ObjectSequencer(config)
         self.collator = PackedCollator(config, seq_len=seq_len)
 
@@ -266,6 +267,7 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         for epoch, records in self.catalog_stream.draws(
             seed=self.seed, rank=self.rank, worker_id=worker_id,
             shard=(self.rank * workers + worker_id, self.dp_size * workers),
+            stop=self._stop,
         ):
             self._epoch = epoch
             yield records
@@ -308,6 +310,7 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
                 if close := getattr(draws, "close", None):
                     close()
 
+        self._stop = stop
         thread = threading.Thread(target=produce, name="astropt3-draw-prefetch", daemon=True)
         thread.start()
         try:
@@ -325,6 +328,8 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
             while not ready.empty():
                 ready.get_nowait()
             thread.join(timeout=5.0)
+            if self._stop is stop:
+                self._stop = None
 
     def __iter__(self):
         worker = torch.utils.data.get_worker_info()
