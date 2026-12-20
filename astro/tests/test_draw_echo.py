@@ -331,14 +331,18 @@ def test_draw_lookahead_runs_real_local_cluster_on_background_thread(monkeypatch
     assert not any(t.name == "astropt3-draw-prefetch" and t.is_alive() for t in threading.enumerate())
 
 
-def test_draw_lookahead_early_close_cancels_retry_wait(monkeypatch):
-    """Closing early during retry backoff wakes the prefetch thread without reopening."""
+@pytest.mark.parametrize("cancel", [True, False])
+def test_draw_lookahead_retry_backoff_cancels_or_recovers(monkeypatch, cancel):
+    """Retry backoff under lookahead wakes on early close and recovers otherwise."""
     import time
 
     import nested_pandas as npd
 
-    frame = npd.NestedFrame({"object_id": ["obj-0"], "ebv": [0.1]})
+    frame0 = npd.NestedFrame({"object_id": ["obj-0"], "ebv": [0.1]})
+    frame1 = npd.NestedFrame({"object_id": ["obj-1"], "ebv": [0.2]})
     in_backoff = threading.Event()
+    waits: list[float | None] = []
+    seeds: list[int] = []
     clusters = 0
 
     @contextmanager
@@ -351,11 +355,13 @@ def test_draw_lookahead_early_close_cancels_retry_wait(monkeypatch):
         npartitions = 1
 
         def __init__(self, *args, **kwargs):
-            pass
+            seeds.append(kwargs["seed"])
 
         def __iter__(self):
-            yield frame
-            raise OSError("transient blip")
+            if clusters == 1:
+                yield frame0
+                raise OSError("transient blip")
+            yield from repeat(frame1)
 
     monkeypatch.setattr(catalog_stream, "LocalCluster", fake_cluster)
     monkeypatch.setattr(catalog_stream, "Client", lambda *a: nullcontext())
@@ -369,19 +375,29 @@ def test_draw_lookahead_early_close_cancels_retry_wait(monkeypatch):
         orig_wait = stop.wait
 
         def tracked_wait(timeout=None):
+            waits.append(timeout)
             in_backoff.set()
-            return orig_wait(timeout)
+            return orig_wait(timeout if cancel else 0)
 
         monkeypatch.setattr(stop, "wait", tracked_wait)
         return orig_draws(stop=stop, **kwargs)
 
     monkeypatch.setattr(dataset.catalog_stream, "draws", spy_draws)
-    with closing(iter(dataset)) as iterator:
-        assert next(iterator)[ECHO_METADATA] == (0, 2)
-        assert in_backoff.wait(timeout=2.0), "draw 1 did not enter retry backoff"
-        closed_at = time.perf_counter()
-    assert time.perf_counter() - closed_at < 1.0
-    assert clusters == 1
+    if cancel:
+        with closing(iter(dataset)) as iterator:
+            assert next(iterator)[ECHO_METADATA] == (0, 2)
+            assert in_backoff.wait(timeout=2.0), "draw 1 did not enter retry backoff"
+            closed_at = time.perf_counter()
+        assert time.perf_counter() - closed_at < 1.0
+        assert clusters == 1
+    else:
+        with closing(iter(dataset)) as iterator:
+            batches = [next(iterator) for _ in range(3)]
+        assert [batch[ECHO_METADATA] for batch in batches] == [(0, 2), (1, 2), (0, 2)]
+        assert not torch.equal(batches[2]["ebv_values"], batches[0]["ebv_values"])
+        assert clusters == 2
+        assert waits == [5]
+        assert len(set(seeds)) == 2
     assert not any(t.name == "astropt3-draw-prefetch" and t.is_alive() for t in threading.enumerate())
 
 
