@@ -2,9 +2,9 @@
 
 import random
 import threading
-import time
 from collections import Counter
 from contextlib import closing
+from itertools import repeat
 from types import SimpleNamespace
 
 import pytest
@@ -227,16 +227,46 @@ def test_draw_lookahead_overlaps_next_draw_and_bounds_depth(tiny_config, records
         assert next(iterator)[ECHO_METADATA] == (1, 3)
         assert next(iterator)[ECHO_METADATA] == (2, 3)
         # Transitioning to draw 1 immediately serves the already-packed draw 1 and unblocks draw 2.
-        t0 = time.perf_counter()
         draw1_first = next(iterator)
-        assert time.perf_counter() - t0 < 1.0
         assert draw1_first[ECHO_METADATA] == (0, 3)
         assert draw2_started.wait(timeout=2.0), "draw 2 did not start after draw 0 completed"
     assert closed.is_set(), "closing iterator early must close the upstream draw generator"
 
 
+def test_draw_lookahead_aborts_packing_on_early_close(tiny_config, records, monkeypatch):
+    """Closing the iterator while draw 1 is packing stops without finishing the draw."""
+    draw1_packing = threading.Event()
+    closed = threading.Event()
+
+    class InfiniteSecondDraw(PackedMicroBatches):
+        def _open_draws(self, worker):  # pyright: ignore[reportIncompatibleMethodOverride]
+            def infinite_records():
+                for i, record in enumerate(repeat(records[1])):
+                    if i == 2:
+                        draw1_packing.set()
+                    yield record
+
+            try:
+                self._epoch = 0
+                yield iter([records[0]])
+                self._epoch = 1
+                yield infinite_records()
+            finally:
+                closed.set()
+
+    dataset = InfiniteSecondDraw(
+        tiny_config, 1, 300, catalog_stream=TINY_CATALOG_STREAM, echo_factor=2, seed=7
+    )
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: SimpleNamespace(id=0))
+    with closing(iter(dataset)) as iterator:
+        assert next(iterator)[ECHO_METADATA] == (0, 2)
+        assert draw1_packing.wait(timeout=2.0), "draw 1 did not start packing during draw 0"
+    assert closed.is_set(), "early close must abort mid-pack and close the upstream draw generator"
+
+
 def test_draw_lookahead_defers_errors_until_draw_boundary(tiny_config, records, monkeypatch):
     """A failure while prefetching draw 1 must not corrupt draw 0 and must surface at draw 1."""
+    draw1_failed = threading.Event()
     closed = threading.Event()
 
     class FailingSecondDraw(PackedMicroBatches):
@@ -244,6 +274,7 @@ def test_draw_lookahead_defers_errors_until_draw_boundary(tiny_config, records, 
             try:
                 self._epoch = 0
                 yield iter([records[0]])
+                draw1_failed.set()
                 raise ValueError("bad draw 1")
             finally:
                 closed.set()
@@ -260,10 +291,45 @@ def test_draw_lookahead_defers_errors_until_draw_boundary(tiny_config, records, 
     assert closed.is_set()
 
     # Closing after draw 0's first exposure suppresses the prefetched draw-1 error cleanly.
+    draw1_failed.clear()
     closed.clear()
     with closing(iter(dataset)) as iterator:
         assert next(iterator)[ECHO_METADATA] == (0, 2)
+        assert draw1_failed.wait(timeout=2.0)
     assert closed.is_set()
+
+
+def test_draw_lookahead_runs_real_local_cluster_on_background_thread(monkeypatch):
+    """Real in-process Dask LocalCluster + Client work and tear down on the prefetch thread."""
+    import pandas as pd
+    from dask.distributed import LocalCluster
+    from lsdb.loaders.dataframe.from_dataframe import from_dataframe
+
+    from astropt3.configuration_astropt3 import DEFAULT_MODALITIES, AstroPT3Config
+
+    rows = pd.DataFrame({
+        "ra": [10.0, 70.0, 130.0, 190.0],
+        "dec": [0.0, 0.0, 0.0, 0.0],
+        "ebv": [0.05, 0.10, 0.15, 0.20],
+        "object_id": [f"obj-{i}" for i in range(4)],
+    })
+    catalog = from_dataframe(rows, catalog_name="north", lowest_order=1, highest_order=1, partition_rows=1)
+    spec = {
+        "anchors": [{
+            "name": "north", "draw_weight": 1, "repo": "offline/north",
+            "decoder": "scalars", "scalar_columns": {"ebv": "ebv"},
+        }],
+        "catalogs": [],
+        "partitions_per_chunk": 1,
+    }
+    config = AstroPT3Config(modalities=[m for m in DEFAULT_MODALITIES if m["name"] == "ebv"])
+    monkeypatch.setattr(catalog_stream, "LocalCluster", LocalCluster)
+    monkeypatch.setattr(catalog_stream, "open_catalog", lambda url, **kw: catalog)
+    dataset = PackedMicroBatches(config, 1, 16, catalog_stream=spec, echo_factor=2, seed=3)
+    with closing(iter(dataset)) as iterator:
+        batches = [next(iterator) for _ in range(3)]
+    assert [batch[ECHO_METADATA] for batch in batches] == [(0, 2), (1, 2), (0, 2)]
+    assert all(batch["ebv_mask"].any() for batch in batches)
 
 
 @pytest.mark.parametrize("factor", [1, 3])

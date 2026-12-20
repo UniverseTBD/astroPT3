@@ -271,75 +271,59 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
             yield records
 
     def _prefetch_packed_draws(self, worker):
-        """Pack the next draw on a background thread while echoing the current one.
-
-        At most one packed draw is buffered ahead of the draw currently being
-        echoed, bounding extra host memory to one draw's packed tensors while
-        hiding crossmatch, decode, and packing latency behind the echo window.
-        """
-        # Two permits bound live packed draws to 2 (current + 1 lookahead); queue
-        # size 2 guarantees a terminal sentinel can always follow a buffered draw.
-        ready: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=2)
-        permits = threading.Semaphore(2)
+        """Pack the next draw on a background thread while echoing the current one."""
+        ready: queue.Queue[Any] = queue.Queue()
+        permits = threading.Semaphore(1)  # 1 lookahead draw beyond the active draw
         stop = threading.Event()
+        done = object()
 
         def produce() -> None:
             draws = None
             try:
+                if stop.is_set():
+                    return
                 draws = self._open_draws(worker)
-                while not stop.is_set():
+                for records in draws:
+                    if stop.is_set():
+                        return
+                    epoch = self._epoch
+                    batches = []
+                    for batch in self._pack_records(records, flush_tail=True, epoch=epoch):
+                        if stop.is_set():
+                            return
+                        batches.append(batch)
+                    if not batches:
+                        continue
+                    ready.put((epoch, batches))
+                    del batches, records
                     permits.acquire()
                     if stop.is_set():
                         return
-                    batches: list[dict] = []
-                    epoch = self._epoch
-                    while not batches:
-                        if stop.is_set():
-                            return
-                        records = next(draws, None)
-                        if records is None or stop.is_set():
-                            if not stop.is_set():
-                                ready.put(("done", None))
-                            return
-                        epoch = self._epoch
-                        batches = list(
-                            self._pack_records(records, flush_tail=True, epoch=epoch)
-                        )
-                    if stop.is_set():
-                        return
-                    ready.put(("draw", (epoch, batches)))
+                if not stop.is_set():
+                    ready.put(done)
             except BaseException as exc:
                 if not stop.is_set():
-                    ready.put(("error", exc))
+                    ready.put(exc)
             finally:
-                close = getattr(draws, "close", None)
-                if close is not None:
+                if close := getattr(draws, "close", None):
                     close()
 
-        thread = threading.Thread(
-            target=produce, name="astropt3-draw-prefetch", daemon=True
-        )
+        thread = threading.Thread(target=produce, name="astropt3-draw-prefetch", daemon=True)
         thread.start()
         try:
-            while True:
-                kind, payload = ready.get()
-                if kind == "done":
-                    return
-                if kind == "error":
-                    raise payload
+            while (item := ready.get()) is not done:
+                if isinstance(item, BaseException):
+                    raise item
                 try:
-                    yield payload
+                    yield item
                 finally:
-                    payload = None
+                    item = None
                 permits.release()
         finally:
             stop.set()
             permits.release()
-            while True:
-                try:
-                    ready.get_nowait()
-                except queue.Empty:
-                    break
+            while not ready.empty():
+                ready.get_nowait()
             thread.join(timeout=5.0)
 
     def __iter__(self):
