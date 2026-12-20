@@ -140,11 +140,12 @@ def test_image_only_records_ship_empty_spectra_tensors(tiny_config, tiny_model, 
 def test_open_draws_delegates_identity_and_epoch(tiny_config, fake_lsdb):
     stream = _stream(tiny_config, rank=2, seed=19)
     with closing(stream._open_draws(SimpleNamespace(id=3, num_workers=1))) as draws:
-        for epoch in range(2):
-            records = list(next(draws))
+        for expected_epoch in range(2):
+            epoch, draw_records = next(draws)
+            records = list(draw_records)
             assert len(records) == 6
             assert records[0]["object_id"] == "legacy:synth_00000000"
-            assert stream._epoch == epoch
+            assert epoch == expected_epoch
     assert len(fake_lsdb.streams) == 1
     assert fake_lsdb.streams[0].seed == consumer_seed(19, 2, 3, 0)
 
