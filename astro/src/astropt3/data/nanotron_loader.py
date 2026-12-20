@@ -6,7 +6,6 @@ because nanotron only moves top-level tensors to the device.
 
 from __future__ import annotations
 
-import contextvars
 import math
 import queue
 import re
@@ -36,9 +35,6 @@ LEGACY_NORTH_CANONICAL_BANDS = ("des-g", "des-r", "des-z")
 NJY_TO_NMGY = np.float32(10.0 ** ((22.5 - 31.4) / 2.5))
 _MAX_NET_RETRIES = 60
 _MAX_NET_RETRY_WAIT = 120
-_DRAW_STOP: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
-    "_astropt3_draw_stop", default=None
-)
 
 
 def hf_config_from_modalities(modalities, **extra) -> AstroPT3Config:
@@ -261,19 +257,18 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         self.collator = PackedCollator(config, seq_len=seq_len)
 
     def _open_records(self, worker):
-        for records in self._open_draws(worker):
+        for epoch, records in self._open_draws(worker):
+            self._epoch = epoch
             yield from records
 
-    def _open_draws(self, worker):
-        """Yield finite record iterators, one per upstream catalog draw."""
+    def _open_draws(self, worker, *, stop=None):
+        """Yield (epoch, finite record iterator) pairs, one per upstream catalog draw."""
         worker_id, workers = (worker.id, worker.num_workers) if worker else (0, 1)
-        for epoch, records in self.catalog_stream.draws(
+        return self.catalog_stream.draws(
             seed=self.seed, rank=self.rank, worker_id=worker_id,
             shard=(self.rank * workers + worker_id, self.dp_size * workers),
-            stop=_DRAW_STOP.get(),
-        ):
-            self._epoch = epoch
-            yield records
+            stop=stop,
+        )
 
     def _prefetch_packed_draws(self, worker):
         """Pack the next draw on a background thread while echoing the current one."""
@@ -283,16 +278,14 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         done = object()
 
         def produce() -> None:
-            _DRAW_STOP.set(stop)
             draws = None
             try:
                 if stop.is_set():
                     return
-                draws = self._open_draws(worker)
-                for records in draws:
+                draws = self._open_draws(worker, stop=stop)
+                for epoch, records in draws:
                     if stop.is_set():
                         return
-                    epoch = self._epoch
                     batches = []
                     for batch in self._pack_records(records, flush_tail=True, epoch=epoch):
                         if stop.is_set():

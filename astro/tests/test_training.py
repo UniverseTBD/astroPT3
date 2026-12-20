@@ -209,14 +209,14 @@ def hsc_image():
 class OfflineCatalogBatches(run.loader.PackedMicroBatches):
     """Keep real worker serialization/packing; replace only external records."""
 
-    def _open_draws(self, worker):
+    def _open_draws(self, worker, *, stop=None):
         assert worker is not None and worker.id == 0
         assert self.catalog_stream is not None
         record = make_record(1, image_only_fraction=0.0)
         record["spectrum_sdss"] = sdss_spectrum()
         record["hsc_image"] = hsc_image()
         while True:
-            yield iter([record])
+            yield 0, iter([record])
 
 
 def test_spawned_worker_includes_hsc(monkeypatch, default_recipe):
@@ -807,11 +807,10 @@ def test_main_wires_echo_accounting_and_restarts_mid_group(
                     run.telemetry.write_step(self.metadata.last_train_step, record)
 
     class Source(run.loader.PackedMicroBatches):
-        def _open_draws(self, worker):
+        def _open_draws(self, worker, *, stop=None):
             for epoch in range(3):
-                self._epoch = epoch
                 consumed.append(epoch)
-                yield iter([source_record])
+                yield epoch, iter([source_record])
 
     def get_dataloader(trainer):
         return {"stage": run.loader.build_astropt3_dataloader(

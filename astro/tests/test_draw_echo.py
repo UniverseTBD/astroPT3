@@ -29,11 +29,10 @@ class FiniteDraws(PackedMicroBatches):
         self.draws = draws
         self.fetched = []
 
-    def _open_draws(self, worker):  # pyright: ignore[reportIncompatibleMethodOverride] -- deliberately finite test source
+    def _open_draws(self, worker, *, stop=None):  # pyright: ignore[reportIncompatibleMethodOverride] -- deliberately finite test source
         for epoch, records in enumerate(self.draws):
-            self._epoch = epoch
             self.fetched.append(epoch)
-            yield iter(records)
+            yield epoch, iter(records)
 
 
 def _no_io(*args, **kwargs):
@@ -193,21 +192,18 @@ def test_draw_lookahead_overlaps_next_draw_and_bounds_depth(tiny_config, records
     closed = threading.Event()
 
     class GatedDraws(PackedMicroBatches):
-        def _open_draws(self, worker):  # pyright: ignore[reportIncompatibleMethodOverride]
+        def _open_draws(self, worker, *, stop=None):  # pyright: ignore[reportIncompatibleMethodOverride]
             def draw1_records():
                 yield records[1]
                 draw1_consumed.set()
 
             try:
-                self._epoch = 0
-                yield iter([records[0]])
+                yield 0, iter([records[0]])
                 draw1_started.set()
                 assert release_draw1.wait(timeout=5.0), "draw 1 was never released"
-                self._epoch = 1
-                yield draw1_records()
+                yield 1, draw1_records()
                 draw2_started.set()
-                self._epoch = 2
-                yield iter([records[2]])
+                yield 2, iter([records[2]])
             finally:
                 closed.set()
 
@@ -239,7 +235,7 @@ def test_draw_lookahead_aborts_packing_on_early_close(tiny_config, records, monk
     closed = threading.Event()
 
     class InfiniteSecondDraw(PackedMicroBatches):
-        def _open_draws(self, worker):  # pyright: ignore[reportIncompatibleMethodOverride]
+        def _open_draws(self, worker, *, stop=None):  # pyright: ignore[reportIncompatibleMethodOverride]
             def infinite_records():
                 for i, record in enumerate(repeat(records[1])):
                     if i == 2:
@@ -247,10 +243,8 @@ def test_draw_lookahead_aborts_packing_on_early_close(tiny_config, records, monk
                     yield record
 
             try:
-                self._epoch = 0
-                yield iter([records[0]])
-                self._epoch = 1
-                yield infinite_records()
+                yield 0, iter([records[0]])
+                yield 1, infinite_records()
             finally:
                 closed.set()
 
@@ -270,10 +264,9 @@ def test_draw_lookahead_defers_errors_until_draw_boundary(tiny_config, records, 
     closed = threading.Event()
 
     class FailingSecondDraw(PackedMicroBatches):
-        def _open_draws(self, worker):  # pyright: ignore[reportIncompatibleMethodOverride]
+        def _open_draws(self, worker, *, stop=None):  # pyright: ignore[reportIncompatibleMethodOverride]
             try:
-                self._epoch = 0
-                yield iter([records[0]])
+                yield 0, iter([records[0]])
                 draw1_failed.set()
                 raise ValueError("bad draw 1")
             finally:
@@ -399,8 +392,8 @@ def test_draw_lookahead_early_close_cancels_retry_wait(monkeypatch):
     assert not any(t.name == "astropt3-draw-prefetch" and t.is_alive() for t in threading.enumerate())
 
 
-def test_draw_lookahead_keeps_dataset_picklable_and_isolates_stop(tiny_config, records, monkeypatch):
-    """An active iterator leaves the dataset picklable and isolates stop events per iterator."""
+def test_draw_lookahead_keeps_dataset_picklable_and_isolates_iterators(tiny_config, records, monkeypatch):
+    """Active iterators leave the dataset picklable and isolate stop events and epochs."""
     import pickle
 
     picklable = FiniteDraws(
@@ -420,14 +413,20 @@ def test_draw_lookahead_keeps_dataset_picklable_and_isolates_stop(tiny_config, r
     def fake_draws(*, stop=None, **kwargs):
         assert stop is not None
         with lock:
+            epoch = len(stops) + 1
             stops.append(stop)
-        yield 0, iter([records[0]])
+        yield epoch, iter([records[0]])
         stop.wait(timeout=5.0)
 
     monkeypatch.setattr(dataset.catalog_stream, "draws", fake_draws)
     with closing(iter(dataset)) as first, closing(iter(dataset)) as second:
-        assert next(first)[ECHO_METADATA] == (0, 2)
-        assert next(second)[ECHO_METADATA] == (0, 2)
+        batch_first = next(first)
+        batch_second = next(second)
+        assert batch_first[ECHO_METADATA] == (0, 2)
+        assert batch_second[ECHO_METADATA] == (0, 2)
+        _assert_tensors_equal(batch_first, _pack(tiny_config, [[records[0]]], 300, epoch=1))
+        _assert_tensors_equal(batch_second, _pack(tiny_config, [[records[0]]], 300, epoch=2))
+        assert dataset._epoch == 0
         assert len(stops) == 2 and stops[0] is not stops[1]
         first.close()
         assert stops[0].is_set() and not stops[1].is_set()
@@ -435,7 +434,7 @@ def test_draw_lookahead_keeps_dataset_picklable_and_isolates_stop(tiny_config, r
 
 
 def test_draw_lookahead_stops_catalog_open_and_after_map_rows(monkeypatch):
-    """Stop halts catalog opening and skips yielding after map_rows without updating _epoch."""
+    """Stop halts catalog opening and skips yielding draw 1 after map_rows."""
     from contextlib import nullcontext
 
     import nested_pandas as npd
@@ -505,6 +504,7 @@ def test_draw_lookahead_stops_catalog_open_and_after_map_rows(monkeypatch):
     monkeypatch.setattr(catalog_stream, "InfiniteStream", TwoFrameStream)
     dataset = PackedMicroBatches(single_config, 1, 16, catalog_stream=single_spec, echo_factor=2, seed=3)
     orig_draws = dataset.catalog_stream.draws
+    yielded_epochs: list[int] = []
 
     def spy_draws(*, stop=None, **kwargs):
         assert stop is not None
@@ -515,7 +515,9 @@ def test_draw_lookahead_stops_catalog_open_and_after_map_rows(monkeypatch):
             release_decode.set()
 
         monkeypatch.setattr(stop, "set", release_on_set)
-        return orig_draws(stop=stop, **kwargs)
+        for epoch, draw_records in orig_draws(stop=stop, **kwargs):
+            yielded_epochs.append(epoch)
+            yield epoch, draw_records
 
     monkeypatch.setattr(dataset.catalog_stream, "draws", spy_draws)
     star = dataset.catalog_stream.stars[0]
@@ -534,7 +536,7 @@ def test_draw_lookahead_stops_catalog_open_and_after_map_rows(monkeypatch):
     with closing(iter(dataset)) as iterator:
         assert next(iterator)[ECHO_METADATA] == (0, 2)
         assert in_decode.wait(timeout=2.0), "draw 1 did not enter map_rows"
-    assert dataset._epoch == 0
+    assert yielded_epochs == [0]
     assert not any(t.name == "astropt3-draw-prefetch" and t.is_alive() for t in threading.enumerate())
 
 
