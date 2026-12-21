@@ -76,6 +76,14 @@ def test_batch_convert_discovery_respects_latest_keep_full_and_sharded_completio
     assert manifest["steps"] == [1, 2]
     assert manifest["subdirs"] == ["step1", "step2"]
 
+    # Pending selection skips already-converted steps (1, 2), keeps incomplete (4) + unconverted (8), and respects --limit.
+    assert bc.select_pending_steps([1, 2, 4, 8], hf) == [4, 8]
+    assert bc.select_pending_steps([1, 2, 4, 8], hf, limit=1) == [4]
+    with pytest.raises(ValueError, match="limit"):
+        bc.select_pending_steps([1, 2, 4, 8], hf, limit=0)
+    with pytest.raises(SystemExit):
+        bc.main(["--ckpt-root", str(ckpts), "--out-dir", str(hf), "--limit", "0"])
+
 
 def test_upload_supports_sharded_files_idempotency_and_safe_cleanup(tmp_path):
     hf = tmp_path / "hf"

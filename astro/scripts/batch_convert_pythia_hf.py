@@ -100,6 +100,14 @@ def is_converted_hf_dir(step_dir: Path) -> bool:
     return all((step_dir / shard).is_file() for shard in shards)
 
 
+def select_pending_steps(steps: list[int], out_dir: Path, *, limit: int | None = None) -> list[int]:
+    """Return unconverted steps in ascending order, optionally capped at ``limit``."""
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be >= 1")
+    pending = [step for step in steps if not is_converted_hf_dir(out_dir / f"step{step}")]
+    return pending[:limit] if limit is not None else pending
+
+
 def write_steps_manifest(out_dir: Path, source_ckpt_root: Path) -> Path:
     """Atomically write ``steps_manifest.json`` listing all complete converted steps in ``out_dir``."""
     present: list[int] = []
@@ -143,7 +151,15 @@ def main(argv: list[str] | None = None) -> int:
         default="5GB",
         help="Passed to save_pretrained(max_shard_size=...) (default: 5GB)",
     )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Max pending checkpoints to convert in this invocation (>=1; useful for chunking on tight scratch)",
+    )
     args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be >= 1")
 
     steps = discover_steps(args.ckpt_root, respect_latest=not args.ignore_latest, keep_full=args.keep_full)
     if not steps:
@@ -154,11 +170,12 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    pending = [step for step in steps if not is_converted_hf_dir(args.out_dir / f"step{step}")]
-    skipped = len(steps) - len(pending)
+    all_pending = select_pending_steps(steps, args.out_dir)
+    pending = select_pending_steps(steps, args.out_dir, limit=args.limit)
+    skipped = len(steps) - len(all_pending)
     print(
         f"Discovered {len(steps)} checkpoints ({steps[0]} .. {steps[-1]}) in {args.ckpt_root} "
-        f"(pending={len(pending)} skipped={skipped})",
+        f"(converting={len(pending)}/{len(all_pending)} pending, skipped={skipped})",
         flush=True,
     )
 
