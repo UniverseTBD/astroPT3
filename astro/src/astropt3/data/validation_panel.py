@@ -26,7 +26,8 @@ def _hsc_anchor_spec(spec):
         return None
     anchors = [{k: v for k, v in a.items() if k not in ("draw_weight", "group_order")} for a in spec["anchors"]]
     partners = [c for c in spec["catalogs"] if c["name"] != "hsc"]
-    return {**spec, "anchors": [{**hsc, "draw_weight": 1}], "catalogs": [*anchors, *partners]}
+    hsc_anchor = {k: v for k, v in hsc.items() if k != "radius_arcsec"}
+    return {**spec, "anchors": [{**hsc_anchor, "draw_weight": 1}], "catalogs": [*anchors, *partners]}
 
 
 def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):

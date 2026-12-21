@@ -148,10 +148,12 @@ def test_validation_panel_scales_rows_per_draw(monkeypatch, panel_config, object
     assert seen == [expected_rows]
 
 
-def test_hsc_anchor_spec_strips_anchor_only_fields(panel_config):
+def test_hsc_anchor_spec_strips_role_specific_fields(panel_config):
     spec = yaml.safe_load(Path(panel.__file__).with_name("validation_catalogs.yaml").read_text())
     spec["anchors"][0]["group_order"] = 7
+    next(cat for cat in spec["catalogs"] if cat["name"] == "hsc")["radius_arcsec"] = 2.0
     hsc_spec = panel._hsc_anchor_spec(spec)
     assert hsc_spec is not None
     assert all("draw_weight" not in cat and "group_order" not in cat for cat in hsc_spec["catalogs"])
+    assert "radius_arcsec" not in hsc_spec["anchors"][0]
     panel.CatalogStream(hsc_spec, panel_config)
