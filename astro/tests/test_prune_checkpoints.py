@@ -1,7 +1,10 @@
-"""Offline unit tests for checkpoint optimizer pruning and HF Hub offload."""
+"""Offline unit tests for checkpoint optimizer pruning."""
 
 from __future__ import annotations
 
+import fcntl
+import os
+import signal
 import sys
 from pathlib import Path
 
@@ -24,9 +27,10 @@ def _make_ckpt(root: Path, step: int, *, with_optimizer: bool = True) -> Path:
 
 
 def test_prune_strips_older_optimizers_and_protects_latest_and_in_progress(tmp_path):
-    # No latest.txt => strict no-op.
+    # Missing directory and missing latest.txt => strict no-op.
+    assert pc.prune_once(tmp_path / "does-not-exist", keep_full=1) == []
     _make_ckpt(tmp_path, 1)
-    assert pc.prune_once(tmp_path, keep_full=1) == {"pruned_optimizer": [], "uploaded": [], "deleted": []}
+    assert pc.prune_once(tmp_path, keep_full=1) == []
     assert (tmp_path / "1/optimizer").is_dir()
 
     for step in (2, 4, 8, 16):
@@ -34,14 +38,13 @@ def test_prune_strips_older_optimizers_and_protects_latest_and_in_progress(tmp_p
     # Latest committed is 8; step 16 simulates an in-progress checkpoint save.
     (tmp_path / "latest.txt").write_text("8\n")
 
-    # Dry-run reports candidates without mutating anything.
-    dry = pc.prune_once(tmp_path, keep_full=2, dry_run=True)
-    assert dry == {"pruned_optimizer": [1, 2], "uploaded": [], "deleted": []}
+    # Dry-run reports candidates without mutating anything or creating a lockfile.
+    assert pc.prune_once(tmp_path, keep_full=2, dry_run=True) == [1, 2]
     assert (tmp_path / "1/optimizer").is_dir() and (tmp_path / "2/optimizer").is_dir()
+    assert not (tmp_path / pc.LOCK_FILE).exists()
 
     # Real pass strips optimizer/ on steps 1 & 2, keeps 4 & 8 full, ignores in-progress 16.
-    res = pc.prune_once(tmp_path, keep_full=2)
-    assert res == {"pruned_optimizer": [1, 2], "uploaded": [], "deleted": []}
+    assert pc.prune_once(tmp_path, keep_full=2) == [1, 2]
     for pruned in (1, 2):
         assert not (tmp_path / str(pruned) / "optimizer").exists()
         assert (tmp_path / str(pruned) / "model/w.safetensors").is_file()
@@ -50,51 +53,73 @@ def test_prune_strips_older_optimizers_and_protects_latest_and_in_progress(tmp_p
         assert (tmp_path / str(kept) / "optimizer/opt.safetensors").is_file()
 
     # Re-running is idempotent.
-    assert pc.prune_once(tmp_path, keep_full=2) == {"pruned_optimizer": [], "uploaded": [], "deleted": []}
+    assert pc.prune_once(tmp_path, keep_full=2) == []
 
 
-def test_prune_hf_offload_and_delete_only_after_verified_upload(tmp_path):
+def test_prune_ignores_incomplete_dirs_and_respects_lock(tmp_path):
+    for step in (1, 2):
+        _make_ckpt(tmp_path, step)
+    # Step 4 has metadata only (no model/ or model_config.json) and must not displace step 2.
+    broken = tmp_path / "4"
+    broken.mkdir()
+    (broken / "checkpoint_metadata.json").write_text("{}")
+    (tmp_path / "latest.txt").write_text("4\n")
+    assert pc.completed_steps(tmp_path, 4) == [1, 2]
+    assert pc.prune_once(tmp_path, keep_full=2) == []
+    assert (tmp_path / "1/optimizer").is_dir()
+
+    # Add real step 4; while another process holds the lock, prune_once skips cleanly.
+    _make_ckpt(tmp_path, 4)
+    lock_fd = os.open(tmp_path / pc.LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert pc.prune_once(tmp_path, keep_full=2) == []
+        assert (tmp_path / "1/optimizer").is_dir()
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+    # Once unlocked, step 1 is pruned normally.
+    assert pc.prune_once(tmp_path, keep_full=2) == [1]
+    assert not (tmp_path / "1/optimizer").exists()
+
+
+def test_watch_survives_transient_error_and_stops_cleanly_on_signal_or_parent_exit(tmp_path, monkeypatch):
     for step in (1, 2, 4):
         _make_ckpt(tmp_path, step)
     (tmp_path / "latest.txt").write_text("4\n")
 
-    class _FakeHfApi:
-        def __init__(self, fail_step: int | None = None):
-            self.fail_step = fail_step
-            self.branches: list[str] = []
-            self.uploads: list[tuple[str, str, list[str] | None]] = []
+    # 1) Transient OSError on first pass does not crash --watch; exits after parent_pid dies.
+    calls = {"count": 0}
+    orig_prune_once = pc.prune_once
 
-        def create_repo(self, **kwargs):
-            pass
+    def flaky_prune_once(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError("transient filesystem error")
+        return orig_prune_once(*args, **kwargs)
 
-        def create_branch(self, repo_id, branch, **kwargs):
-            self.branches.append(branch)
+    monkeypatch.setattr(pc, "prune_once", flaky_prune_once)
+    monkeypatch.setattr(pc, "_pid_alive", lambda _pid: False)
+    rc = pc.main(["--checkpoints-dir", str(tmp_path), "--keep-full", "2", "--watch", "5", "--parent-pid", "999999"])
+    assert rc == 0
+    assert calls["count"] == 2  # initial flaky pass + final pass on parent exit
+    assert not (tmp_path / "1/optimizer").exists()
 
-        def upload_folder(self, *, folder_path, revision, ignore_patterns=None, **kwargs):
-            if self.fail_step is not None and revision == f"step-{self.fail_step}":
-                raise RuntimeError("transient Hub failure")
-            self.uploads.append((Path(folder_path).name, revision, ignore_patterns))
-
-    # Failed upload on step 2 must NOT delete step 2 or record it uploaded.
-    failing_api = _FakeHfApi(fail_step=2)
-    with pytest.raises(RuntimeError, match="transient Hub failure"):
-        pc.prune_once(tmp_path, keep_full=1, hf_repo="org/model", delete_after_upload=True, api=failing_api)
-    assert not (tmp_path / "1").exists()  # step 1 succeeded before step 2 failed
-    assert (tmp_path / "2/model/w.safetensors").is_file()
-    assert (tmp_path / "2/optimizer/opt.safetensors").is_file()
-    assert (tmp_path / "4/optimizer/opt.safetensors").is_file()
-
-    # Subsequent retry skips already-uploaded step 1, uploads and deletes step 2, keeps 4 intact.
-    ok_api = _FakeHfApi()
-    res = pc.prune_once(tmp_path, keep_full=1, hf_repo="org/model", delete_after_upload=True, api=ok_api)
-    assert res == {"pruned_optimizer": [], "uploaded": [2], "deleted": [2]}
-    assert ok_api.uploads == [("2", "step-2", ["optimizer/**"])]
-    assert not (tmp_path / "2").exists()
-    assert (tmp_path / "4/optimizer/opt.safetensors").is_file()
+    # 2) SIGTERM during sleep exits without running an extra post-signal pass.
+    calls["count"] = 0
+    monkeypatch.setattr(pc, "prune_once", lambda *a, **kw: calls.__setitem__("count", calls["count"] + 1) or [])
+    monkeypatch.setattr(pc, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(pc.time, "sleep", lambda _s: os.kill(os.getpid(), signal.SIGTERM))
+    rc = pc.main(["--checkpoints-dir", str(tmp_path), "--keep-full", "2", "--watch", "60"])
+    assert rc == 0
+    assert calls["count"] == 1  # only the initial pass before sleep, none after SIGTERM
 
 
 def test_prune_rejects_invalid_arguments(tmp_path):
     with pytest.raises(ValueError, match="keep_full"):
         pc.prune_once(tmp_path, keep_full=0)
-    with pytest.raises(ValueError, match="delete-after-upload"):
-        pc.prune_once(tmp_path, keep_full=1, delete_after_upload=True)
+    with pytest.raises(SystemExit):
+        pc.main(["--checkpoints-dir", str(tmp_path), "--keep-full", "0"])
+    with pytest.raises(SystemExit):
+        pc.main(["--checkpoints-dir", str(tmp_path), "--watch", "-1"])

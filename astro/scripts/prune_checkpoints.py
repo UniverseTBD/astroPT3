@@ -1,36 +1,32 @@
 #!/usr/bin/env python3
-"""Prune optimizer states and optionally offload older Pythia checkpoints to HF Hub.
+"""Prune optimizer states from older completed Nanotron checkpoints.
 
-Keeps the newest ``--keep-full`` completed checkpoints (determined strictly by
-``latest.txt``) intact for Slurm resume, and strips ``optimizer/`` (~85% of bytes)
-from older checkpoints while leaving ``model/`` and metadata untouched for
-``nanotron/tools/astropt3/convert_nanotron_to_hf.py``.
+Keeps the newest ``--keep-full`` completed checkpoints (strictly determined by
+``latest.txt``) intact for training resume, and deletes ``optimizer/`` from
+older checkpoints while leaving ``model/`` and metadata untouched for later
+HF conversion.
 
-Usage (one-shot or sidecar beside a Slurm job on node 0)::
+Usage (one-shot or background sidecar)::
 
     python astro/scripts/prune_checkpoints.py --checkpoints-dir /path/to/ckpts --keep-full 2
-    python astro/scripts/prune_checkpoints.py --checkpoints-dir /path/to/ckpts --keep-full 2 --watch 60 &
-    python astro/scripts/prune_checkpoints.py --checkpoints-dir /path/to/ckpts --keep-full 2 \
-        --hf-repo UniverseTBD/astropt3-7b --delete-after-upload
+    python astro/scripts/prune_checkpoints.py --checkpoints-dir /path/to/ckpts --keep-full 2 --watch 60 --parent-pid $$ &
 """
 
 from __future__ import annotations
 
 import argparse
-import json
+import errno
+import fcntl
 import os
 import shutil
 import signal
-import subprocess
 import sys
-import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Iterator
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-CONVERTER_SCRIPT = REPO_ROOT / "nanotron/tools/astropt3/convert_nanotron_to_hf.py"
-UPLOADED_LEDGER = ".uploaded_steps.json"
+LOCK_FILE = ".prune_checkpoints.lock"
 
 
 def read_latest_step(checkpoints_dir: Path) -> int | None:
@@ -46,7 +42,7 @@ def read_latest_step(checkpoints_dir: Path) -> int | None:
 
 
 def completed_steps(checkpoints_dir: Path, latest_step: int) -> list[int]:
-    """Return sorted numeric checkpoint steps ``<= latest_step`` (ignoring in-progress saves)."""
+    """Return sorted completed checkpoint steps ``<= latest_step`` (ignoring in-progress saves)."""
     steps: list[int] = []
     if not checkpoints_dir.is_dir():
         return steps
@@ -54,148 +50,76 @@ def completed_steps(checkpoints_dir: Path, latest_step: int) -> list[int]:
         if not entry.is_dir() or not entry.name.isdigit():
             continue
         step = int(entry.name)
-        if step <= latest_step and ((entry / "model").is_dir() or (entry / "checkpoint_metadata.json").is_file()):
+        if entry.name != str(step) or step > latest_step:
+            continue
+        if (entry / "model").is_dir() and (entry / "model_config.json").is_file():
             steps.append(step)
     return sorted(steps)
 
 
-def _load_uploaded(checkpoints_dir: Path) -> set[int]:
-    ledger = checkpoints_dir / UPLOADED_LEDGER
-    if not ledger.is_file():
-        return set()
+@contextmanager
+def _acquire_lock(checkpoints_dir: Path) -> Iterator[bool]:
+    """Acquire a non-blocking advisory lock; fall back cleanly if FS locking is unsupported."""
+    lock_path = checkpoints_dir / LOCK_FILE
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    locked = False
     try:
-        data = json.loads(ledger.read_text())
-    except (OSError, ValueError):
-        return set()
-    return {int(x) for x in data} if isinstance(data, list) else set()
-
-
-def _save_uploaded(checkpoints_dir: Path, uploaded: set[int]) -> None:
-    ledger = checkpoints_dir / UPLOADED_LEDGER
-    tmp = checkpoints_dir / f"{UPLOADED_LEDGER}.tmp.{os.getpid()}"
-    tmp.write_text(json.dumps(sorted(uploaded), indent=2) + "\n")
-    tmp.replace(ledger)
-
-
-def _upload_step(
-    api: Any,
-    repo_id: str,
-    step_dir: Path,
-    step: int,
-    *,
-    convert_hf: bool,
-    private: bool,
-    staging_root: Path | None,
-) -> None:
-    branch = f"step-{step}"
-    api.create_repo(repo_id=repo_id, repo_type="model", private=private, exist_ok=True)
-    api.create_branch(repo_id=repo_id, branch=branch, repo_type="model", exist_ok=True)
-    if convert_hf:
-        if staging_root is not None:
-            staging_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=f"hf-step-{step}-", dir=staging_root) as tmpdir:
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "torch.distributed.run",
-                    "--nproc-per-node=1",
-                    "--rdzv-backend=c10d",
-                    "--rdzv-endpoint=localhost:0",
-                    str(CONVERTER_SCRIPT),
-                    f"--checkpoint_path={step_dir}",
-                    f"--save_path={tmpdir}",
-                ],
-                check=True,
-            )
-            api.upload_folder(
-                folder_path=tmpdir,
-                repo_id=repo_id,
-                repo_type="model",
-                revision=branch,
-                commit_message=f"Add HF checkpoint step {step}",
-            )
-    else:
-        api.upload_folder(
-            folder_path=str(step_dir),
-            repo_id=repo_id,
-            repo_type="model",
-            revision=branch,
-            ignore_patterns=["optimizer/**"],
-            commit_message=f"Add Nanotron weights checkpoint step {step}",
-        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            yield False
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS):
+                raise
+        yield True
+    finally:
+        if locked:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def prune_once(
     checkpoints_dir: Path,
     *,
     keep_full: int = 2,
-    hf_repo: str | None = None,
-    convert_hf: bool = False,
-    delete_after_upload: bool = False,
-    private: bool = True,
-    staging_root: Path | None = None,
     dry_run: bool = False,
-    api: Any = None,
-) -> dict[str, list[int]]:
-    """Strip optimizer states (and optionally offload) for checkpoints older than ``keep_full``."""
+) -> list[int]:
+    """Strip ``optimizer/`` from completed checkpoints older than the newest ``keep_full``."""
     if keep_full < 1:
         raise ValueError("keep_full must be >= 1 so latest.txt stays resumable")
-    if delete_after_upload and not hf_repo:
-        raise ValueError("--delete-after-upload requires --hf-repo")
+    if not checkpoints_dir.is_dir() or read_latest_step(checkpoints_dir) is None:
+        return []
 
-    result: dict[str, list[int]] = {"pruned_optimizer": [], "uploaded": [], "deleted": []}
-    latest_step = read_latest_step(checkpoints_dir)
-    if latest_step is None:
-        return result
+    def _run() -> list[int]:
+        latest_step = read_latest_step(checkpoints_dir)
+        if latest_step is None:
+            return []
 
-    steps = completed_steps(checkpoints_dir, latest_step)
-    if len(steps) <= keep_full:
-        return result
+        steps = completed_steps(checkpoints_dir, latest_step)
+        if len(steps) <= keep_full:
+            return []
 
-    protected = set(steps[-keep_full:])
-    candidates = [s for s in steps if s not in protected]
-    uploaded = _load_uploaded(checkpoints_dir) if hf_repo else set()
-    if hf_repo and api is None and not dry_run:
-        from huggingface_hub import HfApi
+        protected = set(steps[-keep_full:]) | {latest_step}
+        pruned: list[int] = []
+        for step in steps:
+            if step in protected:
+                continue
+            opt_dir = checkpoints_dir / str(step) / "optimizer"
+            if opt_dir.is_dir():
+                if not dry_run:
+                    shutil.rmtree(opt_dir)
+                pruned.append(step)
+        return pruned
 
-        api = HfApi()
+    if dry_run:
+        return _run()
 
-    for step in candidates:
-        step_dir = checkpoints_dir / str(step)
-        if not step_dir.is_dir():
-            continue
-
-        if hf_repo and step not in uploaded:
-            if dry_run:
-                result["uploaded"].append(step)
-            else:
-                _upload_step(
-                    api,
-                    hf_repo,
-                    step_dir,
-                    step,
-                    convert_hf=convert_hf,
-                    private=private,
-                    staging_root=staging_root,
-                )
-                uploaded.add(step)
-                _save_uploaded(checkpoints_dir, uploaded)
-                result["uploaded"].append(step)
-
-        if hf_repo and delete_after_upload and (dry_run or step in uploaded):
-            if not dry_run:
-                shutil.rmtree(step_dir)
-            result["deleted"].append(step)
-            continue
-
-        opt_dir = step_dir / "optimizer"
-        if opt_dir.is_dir():
-            if not dry_run:
-                shutil.rmtree(opt_dir)
-            result["pruned_optimizer"].append(step)
-
-    return result
+    with _acquire_lock(checkpoints_dir) as acquired:
+        if not acquired:
+            return []
+        return _run()
 
 
 def _pid_alive(pid: int) -> bool:
@@ -212,15 +136,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoints-dir", type=Path, required=True)
     parser.add_argument("--keep-full", type=int, default=2, help="newest completed checkpoints to keep full (>=1)")
-    parser.add_argument("--hf-repo", default=None, help="optional HF model repo (e.g. UniverseTBD/astropt3-7b)")
-    parser.add_argument("--convert-hf", action="store_true", help="convert Nanotron -> HF before uploading (needs GPU)")
-    parser.add_argument("--delete-after-upload", action="store_true", help="remove local step dir after verified upload")
-    parser.add_argument("--public", action="store_true", help="create HF repo as public (default: private)")
-    parser.add_argument("--staging-dir", type=Path, default=None, help="temp dir for --convert-hf output")
     parser.add_argument("--watch", type=float, default=0.0, help="poll interval in seconds (0 = run once)")
     parser.add_argument("--parent-pid", type=int, default=None, help="stop watching once this PID exits")
-    parser.add_argument("--dry-run", action="store_true", help="report actions without deleting or uploading")
+    parser.add_argument("--dry-run", action="store_true", help="report steps that would be pruned without deleting")
     args = parser.parse_args(argv)
+
+    if args.keep_full < 1:
+        parser.error("--keep-full must be >= 1")
+    if args.watch < 0:
+        parser.error("--watch must be >= 0")
 
     stop = False
 
@@ -231,27 +155,35 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    def run_pass() -> None:
-        res = prune_once(
-            args.checkpoints_dir,
-            keep_full=args.keep_full,
-            hf_repo=args.hf_repo,
-            convert_hf=args.convert_hf,
-            delete_after_upload=args.delete_after_upload,
-            private=not args.public,
-            staging_root=args.staging_dir,
-            dry_run=args.dry_run,
-        )
-        if any(res.values()):
+    def run_pass(*, ignore_errors: bool) -> None:
+        try:
+            pruned = prune_once(args.checkpoints_dir, keep_full=args.keep_full, dry_run=args.dry_run)
+        except OSError as exc:
+            if not ignore_errors:
+                raise
+            print(f"prune_checkpoints warning ({args.checkpoints_dir}): {exc}", file=sys.stderr, flush=True)
+            return
+        if pruned:
             prefix = "[dry-run] " if args.dry_run else ""
-            print(f"{prefix}prune_checkpoints {args.checkpoints_dir}: {res}", flush=True)
+            print(f"{prefix}prune_checkpoints {args.checkpoints_dir}: pruned optimizer/ for steps {pruned}", flush=True)
 
-    run_pass()
+    run_pass(ignore_errors=args.watch > 0)
     while args.watch > 0 and not stop:
-        if args.parent_pid is not None and not _pid_alive(args.parent_pid):
+        parent_exited = False
+        deadline = time.monotonic() + args.watch
+        while not stop:
+            if args.parent_pid is not None and not _pid_alive(args.parent_pid):
+                parent_exited = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(1.0, remaining))
+        if stop:
             break
-        time.sleep(args.watch)
-        run_pass()
+        run_pass(ignore_errors=True)
+        if parent_exited:
+            break
     return 0
 
 
