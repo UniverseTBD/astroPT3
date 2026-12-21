@@ -633,6 +633,7 @@ tokens:
   limit_test_batches: 0 # source-backed val/probe sweeps)
 checkpoints:
   checkpoints_path: ../astroPTv3_checkpoints/astropt3-2p7b-dual-anchor
+  checkpoints_path_is_shared_file_system: true
   checkpoint_schedule: pythia # steps 1,2,4,...,512 + every interval
   checkpoint_interval: 1000
   save_initial_state: false

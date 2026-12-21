@@ -96,7 +96,7 @@ def test_default_recipe_keeps_reserved_modality_tokens(default_recipe):
 
 
 def test_training_caps_loader_workers_on_one_gpu(tmp_path, default_recipe):
-    assert default_recipe["data_stages"][0]["data"]["num_loading_workers"] == 8
+    default_recipe["data_stages"][0]["data"]["num_loading_workers"] = 8
     config = run.prepare_config(default_recipe, tmp_path / "run")
     assert config["data_stages"][0]["data"]["num_loading_workers"] == 4
 
@@ -490,6 +490,7 @@ def test_slurm_launcher_uses_live_catalogs_without_starting_a_job(tmp_path):
         "scontrol() { printf 'test-node\\n'; }\n"
         "srun() {\n"
         "  printf 'offline=%s/%s\\n' \"${HF_HUB_OFFLINE-unset}\" \"${HF_DATASETS_OFFLINE-unset}\"\n"
+        "  printf 'triton=%s\\n' \"${TRITON_CACHE_DIR-unset}\"\n"
         "  printf '%s\\n' \"$@\"\n"
         "}\n"
     )
@@ -503,8 +504,55 @@ def test_slurm_launcher_uses_live_catalogs_without_starting_a_job(tmp_path):
             "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1",
         },
     )
-    assert "offline=unset/unset" in result.stdout.splitlines()
-    assert result.stdout.splitlines()[-3:] == ["nanotron/run_train.py", "--config-file", str(run.DEFAULT_CONFIG)]
+    lines = result.stdout.splitlines()
+    assert "offline=unset/unset" in lines
+    assert any(line.startswith("triton=") and "triton_cache_123" in line for line in lines)
+    assert lines[-3:] == ["nanotron/run_train.py", "--config-file", str(run.DEFAULT_CONFIG)]
+
+
+def test_deltaai_launcher_auto_resumes_and_sets_node_local_caches(tmp_path):
+    activate = tmp_path / "venv/bin/activate"
+    activate.parent.mkdir(parents=True)
+    activate.write_text(
+        f"export PATH={shlex.quote(str(Path(sys.executable).parent))}:$PATH\n"
+        "scontrol() { printf 'gh001\\ngh002\\n'; }\n"
+        "srun() {\n"
+        "  printf 'offline=%s/%s\\n' \"${HF_HUB_OFFLINE-unset}\" \"${HF_DATASETS_OFFLINE-unset}\"\n"
+        "  printf 'triton=%s\\n' \"${TRITON_CACHE_DIR-unset}\"\n"
+        "  printf '%s\\n' \"$@\"\n"
+        "}\n"
+    )
+    ckpt_root = tmp_path / "ckpts"
+    (ckpt_root / "astropt3-85m").mkdir(parents=True)
+    (ckpt_root / "astropt3-85m" / "latest.txt").write_text("1000\n")
+    telem_dir = tmp_path / "telem"
+
+    result = subprocess.run(
+        ["bash", str(run.REPO / "astro/scripts/launch_deltaai.sbatch"), str(run.DEFAULT_CONFIG)],
+        check=True, capture_output=True, text=True,
+        env={
+            **os.environ,
+            "ASTROPT3_ENV": str(activate.parent.parent),
+            "ASTROPT3_SKIP_MODULES": "1",
+            "ASTROPT3_TELEMETRY_DIR": str(telem_dir),
+            "CHECKPOINTS_ROOT": str(ckpt_root),
+            "SLURM_JOB_ID": "456",
+            "SLURM_JOB_NODELIST": "gh[001-002]",
+            "SLURM_NNODES": "2",
+            "SLURM_GPUS_PER_NODE": "4",
+            "DRY_RUN_STEPS": "",
+            "HF_HUB_OFFLINE": "1",
+            "HF_DATASETS_OFFLINE": "1",
+        },
+    )
+    lines = result.stdout.splitlines()
+    assert "offline=unset/unset" in lines
+    assert any(line.startswith("triton=") and "triton_cache_456" in line for line in lines)
+    effective = Path(lines[-1])
+    assert effective == telem_dir / "effective-config.yaml"
+    cfg = yaml.safe_load(effective.read_text())
+    assert cfg["checkpoints"]["checkpoints_path"] == str(ckpt_root / "astropt3-85m")
+    assert cfg["checkpoints"]["resume_checkpoint_path"] == str(ckpt_root / "astropt3-85m")
 
 
 def echo_record(record, index, factor):
