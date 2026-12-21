@@ -447,7 +447,8 @@ parallelism:
   pp_engine: 1f1b
   tp_mode: ALL_REDUCE # required: modality modules are TP-replicated
   tp_linear_async_communication: false
-  recompute_layer: true
+  # 1.36x faster on GH200 (~65 GiB/GPU at DP=32 ZeRO-1; ~89 GiB at DP=1, re-enable recompute on smaller 80GB boxes).
+  recompute_layer: false
 data_stages:
   - name: multimodal
     start_training_step: 1
