@@ -19,12 +19,14 @@ from huggingface_hub import HfFileSystem
 from huggingface_hub.hf_file_system import HfFileSystemFile
 from pandas.testing import assert_frame_equal
 
+from astropt3.data import hf_io
 from astropt3.data.hf_io import (
     _CoalescedReadUnsupported,
     _read_coalesced_parquet_to_nestedframe,
     disable_hf_cat_readahead,
     enable_hf_coalesced_parquet_reads,
     enable_hf_concurrent_ranges,
+    enable_hf_resolved_url_cache,
 )
 
 
@@ -278,3 +280,84 @@ def test_enable_hf_coalesced_parquet_reads_routes_only_hf_single_files(tmp_path,
     # Restore original function after test.
     monkeypatch.setattr(hats_file_io_mod, "read_parquet_file_to_pandas", orig_fn)
     monkeypatch.setattr(hats_file_io_pkg, "read_parquet_file_to_pandas", orig_fn)
+
+
+def test_resolved_url_cache_reuses_signed_cdn_strips_auth_and_recovers_on_403(monkeypatch):
+    import huggingface_hub.hf_file_system as hf_fs_mod
+
+    orig_backoff = getattr(hf_fs_mod.http_backoff, "__wrapped__", hf_fs_mod.http_backoff)
+    monkeypatch.setattr(hf_fs_mod, "http_backoff", orig_backoff)
+    hf_io._url_cache.clear()
+
+    sha = "a" * 40
+    pinned_url = f"https://huggingface.co/datasets/org/repo/resolve/{sha}/part.parquet"
+    mutable_url = "https://huggingface.co/datasets/org/repo/resolve/main/part.parquet"
+    future_exp = int(time.time()) + 3600
+    cdn_v1 = f"https://us.aws.cdn.hf.co/xet/blob1?Expires={future_exp}&Signature=v1"
+    cdn_v2 = f"https://us.aws.cdn.hf.co/xet/blob1?Expires={future_exp + 600}&Signature=v2"
+    cdn_short = f"https://us.aws.cdn.hf.co/xet/short?Expires={int(time.time()) + 60}"
+    calls: list[tuple[str, dict]] = []
+    state = {"cdn_v1_status": 206, "redirect_target": cdn_v1}
+
+    class _Resp:
+        def __init__(self, status_code: int, url: str, history: list, content: bytes = b"ok"):
+            self.status_code = status_code
+            self.url = url
+            self.history = history
+            self.content = content
+
+    def fake_backoff(method, url, *args, **kwargs):
+        headers = dict(kwargs.get("headers") or {})
+        calls.append((url, headers))
+        if url == pinned_url:
+            assert headers.get("Authorization") == "Bearer hf_secret"
+            return _Resp(206, state["redirect_target"], history=[object()], content=b"hub")
+        if url == mutable_url:
+            return _Resp(206, cdn_v1, history=[object()], content=b"mutable")
+        if url == cdn_v1:
+            assert not any(k.lower() == "authorization" for k in headers)
+            return _Resp(state["cdn_v1_status"], cdn_v1, history=[], content=b"cdn1")
+        if url == cdn_v2:
+            assert not any(k.lower() == "authorization" for k in headers)
+            return _Resp(206, cdn_v2, history=[], content=b"cdn2")
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(hf_fs_mod, "http_backoff", fake_backoff)
+    enable_hf_resolved_url_cache()
+    wrapped = hf_fs_mod.http_backoff
+    enable_hf_resolved_url_cache()
+    assert hf_fs_mod.http_backoff is wrapped  # idempotent
+
+    hdrs = {"range": "bytes=0-15", "Authorization": "Bearer hf_secret"}
+    # 1) Cold pinned GET hits Hub and caches the signed CDN URL.
+    assert hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs).content == b"hub"
+    # 2) Subsequent range GETs bypass Hub and strip Authorization.
+    assert hf_fs_mod.http_backoff("GET", pinned_url, headers={"range": "bytes=16-31", "Authorization": "Bearer hf_secret"}).content == b"cdn1"
+    assert [u for u, _ in calls] == [pinned_url, cdn_v1]
+
+    # 3) Expired/revoked CDN URL (403) evicts cache and falls back to Hub with auth restored.
+    calls.clear()
+    state["cdn_v1_status"] = 403
+    state["redirect_target"] = cdn_v2
+    assert hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs).content == b"hub"
+    assert [u for u, _ in calls] == [cdn_v1, pinned_url]
+    # Next call uses the refreshed v2 CDN URL.
+    calls.clear()
+    assert hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs).content == b"cdn2"
+    assert [u for u, _ in calls] == [cdn_v2]
+
+    # 4) Mutable refs (@main) and near-expiry signatures are never cached.
+    calls.clear()
+    hf_fs_mod.http_backoff("GET", mutable_url, headers=hdrs)
+    hf_fs_mod.http_backoff("GET", mutable_url, headers=hdrs)
+    assert [u for u, _ in calls] == [mutable_url, mutable_url]
+
+    hf_io._url_cache.clear()
+    calls.clear()
+    state["redirect_target"] = cdn_short
+    hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs)
+    hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs)
+    assert [u for u, _ in calls] == [pinned_url, pinned_url]
+
+    hf_io._url_cache.clear()
+    monkeypatch.setattr(hf_fs_mod, "http_backoff", orig_backoff)
