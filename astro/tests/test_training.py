@@ -96,7 +96,7 @@ def test_default_recipe_keeps_reserved_modality_tokens(default_recipe):
 
 
 def test_training_caps_loader_workers_on_one_gpu(tmp_path, default_recipe):
-    assert default_recipe["data_stages"][0]["data"]["num_loading_workers"] == 8
+    default_recipe["data_stages"][0]["data"]["num_loading_workers"] = 8
     config = run.prepare_config(default_recipe, tmp_path / "run")
     assert config["data_stages"][0]["data"]["num_loading_workers"] == 4
 
@@ -487,9 +487,12 @@ def test_slurm_launcher_uses_live_catalogs_without_starting_a_job(tmp_path):
     activate = tmp_path / "gpuenv/bin/activate"
     activate.parent.mkdir(parents=True)
     activate.write_text(
+        f"export PATH={shlex.quote(str(Path(sys.executable).parent))}:$PATH\n"
         "scontrol() { printf 'test-node\\n'; }\n"
         "srun() {\n"
         "  printf 'offline=%s/%s\\n' \"${HF_HUB_OFFLINE-unset}\" \"${HF_DATASETS_OFFLINE-unset}\"\n"
+        "  printf 'triton=%s\\n' \"${TRITON_CACHE_DIR-unset}\"\n"
+        "  printf 'inductor=%s\\n' \"${TORCHINDUCTOR_CACHE_DIR-unset}\"\n"
         "  printf '%s\\n' \"$@\"\n"
         "}\n"
     )
@@ -500,11 +503,81 @@ def test_slurm_launcher_uses_live_catalogs_without_starting_a_job(tmp_path):
             **os.environ, "ASTROPT3_ENV": str(activate.parent.parent),
             "SLURM_JOB_ID": "123", "SLURM_JOB_NODELIST": "test-node",
             "SLURM_NNODES": "1", "SLURM_GPUS_PER_NODE": "1", "DRY_RUN_STEPS": "",
+            "CHECKPOINTS_ROOT": "", "AUTO_RESUME": "0",
             "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1",
         },
     )
-    assert "offline=unset/unset" in result.stdout.splitlines()
-    assert result.stdout.splitlines()[-3:] == ["nanotron/run_train.py", "--config-file", str(run.DEFAULT_CONFIG)]
+    lines = result.stdout.splitlines()
+    assert "offline=unset/unset" in lines
+    assert any(line.startswith("triton=") and "triton_cache_123" in line for line in lines)
+    assert any(line.startswith("inductor=") and "inductor_cache_123" in line for line in lines)
+    assert "--kill-on-bad-exit=1" in lines
+    assert lines[-3:] == ["nanotron/run_train.py", "--config-file", str(run.DEFAULT_CONFIG)]
+
+
+def test_slurm_launcher_auto_resumes_cleans_partials_and_skips_completed(tmp_path):
+    activate = tmp_path / "venv/bin/activate"
+    activate.parent.mkdir(parents=True)
+    activate.write_text(
+        f"export PATH={shlex.quote(str(Path(sys.executable).parent))}:$PATH\n"
+        "scontrol() { printf 'node001\\nnode002\\n'; }\n"
+        "srun() {\n"
+        "  printf 'srun_invoked\\n'\n"
+        "  printf '%s\\n' \"$@\"\n"
+        "}\n"
+    )
+    ckpt_root = tmp_path / "ckpts"
+    run_ckpt = ckpt_root / "astropt3-85m"
+    run_ckpt.mkdir(parents=True)
+    (run_ckpt / "latest.txt").write_text("1000\n")
+    partial_dir = run_ckpt / "2000"
+    partial_dir.mkdir()
+    telem_dir = tmp_path / "telem"
+
+    base_env = {
+        **os.environ,
+        "ASTROPT3_ENV": str(activate.parent.parent),
+        "ASTROPT3_TELEMETRY_DIR": str(telem_dir),
+        "CHECKPOINTS_ROOT": str(ckpt_root),
+        "SLURM_JOB_ID": "456",
+        "SLURM_JOB_NODELIST": "node[001-002]",
+        "SLURM_NNODES": "2",
+        "SLURM_GPUS_PER_NODE": "4",
+        "DRY_RUN_STEPS": "",
+    }
+
+    # 1) Auto-resume sets resume_checkpoint_path and removes partial dirs > latest.txt.
+    res = subprocess.run(
+        ["bash", str(run.REPO / "astro/scripts/launch_slurm.sbatch"), str(run.DEFAULT_CONFIG)],
+        check=True, capture_output=True, text=True, env=base_env,
+    )
+    lines = res.stdout.splitlines()
+    assert "srun_invoked" in lines
+    effective = Path(lines[-1])
+    assert effective == telem_dir / "effective-config.yaml"
+    cfg = yaml.safe_load(effective.read_text())
+    assert cfg["checkpoints"]["checkpoints_path"] == str(run_ckpt)
+    assert cfg["checkpoints"]["resume_checkpoint_path"] == str(run_ckpt)
+    assert not partial_dir.exists()
+
+    # 2) DRY_RUN_STEPS writes to shared telemetry dir and clears resume_checkpoint_path.
+    dry = subprocess.run(
+        ["bash", str(run.REPO / "astro/scripts/launch_slurm.sbatch"), str(run.DEFAULT_CONFIG)],
+        check=True, capture_output=True, text=True, env={**base_env, "DRY_RUN_STEPS": "10"},
+    )
+    dry_cfg = yaml.safe_load(Path(dry.stdout.splitlines()[-1]).read_text())
+    assert dry_cfg["tokens"]["train_steps"] == 10
+    assert dry_cfg["checkpoints"]["checkpoints_path"] == f"{run_ckpt}-dryrun"
+    assert dry_cfg["checkpoints"]["resume_checkpoint_path"] is None
+
+    # 3) Completed run (latest.txt >= train_steps) exits 0 without invoking srun.
+    (run_ckpt / "latest.txt").write_text("100000\n")
+    done = subprocess.run(
+        ["bash", str(run.REPO / "astro/scripts/launch_slurm.sbatch"), str(run.DEFAULT_CONFIG)],
+        check=True, capture_output=True, text=True, env=base_env,
+    )
+    assert "ALREADY COMPLETE" in done.stdout
+    assert "srun_invoked" not in done.stdout
 
 
 def echo_record(record, index, factor):

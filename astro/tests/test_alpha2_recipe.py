@@ -14,19 +14,19 @@ MODEL_DIR = ASTRO_DIR / "configs/model"
 
 
 LADDER = [
-    ("astropt3-15m", 256, 8, 2, 1, 2048),
-    ("astropt3-85m", 512, 12, 4, 2, 4096),
-    ("astropt3-190m", 768, 12, 6, 2, 6144),
-    ("astropt3-450m", 1024, 16, 8, 4, 8192),
-    ("astropt3-1b", 1536, 16, 12, 4, 12288),
-    ("astropt3-2p7b", 2048, 24, 16, 8, 16384),
-    ("astropt3-7b", 3072, 28, 24, 8, 24576),
-    ("astropt3-12b", 4096, 28, 32, 8, 32768),
+    ("astropt3-15m", 256, 8, 2, 1, 2048, 6e-4),
+    ("astropt3-85m", 512, 12, 4, 2, 4096, 6e-4),
+    ("astropt3-190m", 768, 12, 6, 2, 6144, 6e-4),
+    ("astropt3-450m", 1024, 16, 8, 4, 8192, 2e-4),
+    ("astropt3-1b", 1536, 16, 12, 4, 12288, 2e-4),
+    ("astropt3-2p7b", 2048, 24, 16, 8, 16384, 1e-4),
+    ("astropt3-7b", 3072, 28, 24, 8, 24576, 5e-5),
+    ("astropt3-12b", 4096, 28, 32, 8, 32768, 5e-5),
 ]
 
 
-@pytest.mark.parametrize(("name", "hidden", "layers", "heads", "kv_heads", "inter"), LADDER)
-def test_alpha2_geometry_invariants(name, hidden, layers, heads, kv_heads, inter):
+@pytest.mark.parametrize(("name", "hidden", "layers", "heads", "kv_heads", "inter", "peak_lr"), LADDER)
+def test_alpha2_geometry_invariants(name, hidden, layers, heads, kv_heads, inter, peak_lr):
     raw = yaml.safe_load((NANOTRON_DIR / f"{name}.yaml").read_text())
     model = raw["model"]["model_config"]
     assert (
@@ -54,11 +54,17 @@ def test_alpha2_geometry_invariants(name, hidden, layers, heads, kv_heads, inter
     assert tok["train_steps"] == 100_000
 
     sched = raw["optimizer"]["learning_rate_scheduler"]
+    assert sched["learning_rate"] == pytest.approx(peak_lr)
     assert sched["lr_warmup_steps"] == 2_000
     assert sched["lr_decay_starting_step"] == 80_000
     assert sched["lr_decay_steps"] == 20_000
     assert sched["lr_decay_style"] == "linear"
     assert sched["min_decay_lr"] == 0.0
+
+    # Multi-node ladder runs share one checkpoint filesystem; keep <=16 LSDB workers per 4-GPU node.
+    assert raw["checkpoints"]["checkpoints_path_is_shared_file_system"] is True
+    tp = raw["parallelism"]["tp"]
+    assert raw["data_stages"][0]["data"]["num_loading_workers"] <= (4 if tp == 1 else 8)
 
     model_yaml = MODEL_DIR / f"{name}.yaml"
     assert model_yaml.exists(), f"missing model YAML for {name}"

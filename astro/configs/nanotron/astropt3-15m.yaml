@@ -624,6 +624,7 @@ tokens:
   limit_test_batches: 0
 checkpoints:
   checkpoints_path: ../astroPTv3_checkpoints/astropt3-15m-dual-anchor
+  checkpoints_path_is_shared_file_system: true
   resume_checkpoint_path: null
   checkpoint_schedule: pythia
   checkpoint_interval: 1000
