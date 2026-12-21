@@ -18,6 +18,63 @@ def panel_config():
     return hf_config_from_modalities(recipe["model"]["model_config"]["modalities"])
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_euclid_validation_packs_active_bands_and_replays_across_shards(monkeypatch, mixed):
+    recipe = yaml.safe_load((Path(__file__).parents[1] / "configs/nanotron/astropt3-15m.yaml").read_text())
+    modalities = recipe["model"]["model_config"]["modalities"] if mixed else []
+    modalities.append({
+        "name": "euclid_vis", "family": "image", "source": "euclid", "band": "euclid-vis",
+        "record_keys": ["mer"], "input_size": 64, "patch_size": 8, "max_positions": 144,
+    })
+    config = hf_config_from_modalities(modalities)
+    seen = []
+
+    def draws(self, *, seed, rank, worker_id, rows_per_draw):
+        assert self.spec["split"] == "validation" and seed == panel.PANEL_SEED
+        anchor = self.spec["anchors"][0]
+        seen.append(anchor["name"])
+        if anchor["name"] == "euclid":
+            assert rows_per_draw == (2 if mixed else 16)
+            assert anchor["record_key"] == "mer"
+            assert anchor["mosaic"]["bands"] == ["euclid-vis"]
+            image = {"band": ["euclid-vis"], "flux": torch.ones(1, 96, 96)}
+            yield 0, [{"object_id": f"euclid:{i}", "mer": image} for i in range(16)]
+        elif anchor["name"] == "hsc":
+            image = {"band": [f"hsc-{b}" for b in "grizy"], "flux": torch.ones(5, 160, 160)}
+            yield 0, [{"object_id": "hsc:1", "source_ids": {"hsc": "1"}, "hsc_image": image}]
+        else:
+            yield 0, [make_record(i, image_only_fraction=1.0) for i in range(16)]
+
+    monkeypatch.setattr(panel.CatalogStream, "draws", draws)
+    ids, shards = panel.load_validation_panel(config, 16, 2048, 2, 2)
+    assert seen == (["legacy", "hsc", "euclid"] if mixed else ["euclid"])
+    assert len(ids) == 16
+    expected = 2 if mixed else 16
+    assert ids[-expected:] == [f"euclid:{i}" for i in range(expected)]
+    assert sum(len(batch["euclid_vis_values"]) for shard in shards for batch in shard) == expected * 144
+    assert panel.load_validation_panel(config, 16, 2048, 1, 1)[0] == ids
+
+
+def test_independent_surveys_can_reuse_image_key(monkeypatch, panel_config):
+    spectra = next(m for m in panel_config.modalities if m["name"] == "spectra")
+    config = hf_config_from_modalities([spectra, {
+        "name": "euclid_vis", "family": "image", "source": "euclid", "band": "euclid-vis",
+        "record_keys": ["image"], "input_size": 64, "patch_size": 8, "max_positions": 144,
+    }])
+
+    def draws(self, **kwargs):
+        if self.spec["anchors"][0]["name"] == "euclid":
+            yield 0, [{"object_id": "euclid:1", "image": {"band": ["euclid-vis"], "flux": torch.ones(1, 96, 96)}}]
+        else:
+            yield 0, [make_record(3, image_only_fraction=0.)]  # DESI + Legacy under "image"
+
+    monkeypatch.setattr(panel.CatalogStream, "draws", draws)
+    ids, shards = panel.load_validation_panel(config, 2, 1024, 1, 1)
+    assert len(ids) == 2 and ids[-1] == "euclid:1"
+    assert shards[0][0]["euclid_vis_values"].shape == (144, 64)
+    assert len(shards[0][0]["spectra_values"]) > 0
+
+
 def test_validation_panel_replays_and_keeps_every_target(monkeypatch, tmp_path, panel_config):
     records = [make_record(i, image_only_fraction=0.0) for i in range(3)]
     closed = []

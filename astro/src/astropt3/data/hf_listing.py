@@ -15,21 +15,26 @@ import pyarrow as pa
 import torch.distributed as dist
 from huggingface_hub import HfFileSystem
 
+from .catalog_uri import hf_repo_path, resolve_catalog_uri
 from .hf_io import disable_hf_cat_readahead
 
 _PINNED_RE = re.compile(r"@([a-fA-F0-9]{40})(?:/|$)")
 
 
 def _pinned_repos(repos: Iterable[str]) -> list[str]:
-    return sorted({repo for repo in repos if _PINNED_RE.search(repo)})
+    return sorted({
+        repo for repo in repos
+        if (hf_path := hf_repo_path(repo)) is not None and _PINNED_RE.search(hf_path)
+    })
 
 
 def share_hf_listing(repos: Iterable[str]) -> bytes | None:
-    """List pinned repositories on rank zero; call on every rank before spawning readers."""
+    """List pinned HF repositories on rank zero; skips non-HF fsspec URIs."""
     # List the whole revision, including collection siblings such as margin catalogs.
     roots = sorted({
-        f"datasets/{repo.split('@')[0]}@{match[1]}"
-        for repo in repos if (match := _PINNED_RE.search(repo))
+        f"datasets/{hf_path.split('@')[0]}@{match[1]}"
+        for repo in repos
+        if (hf_path := hf_repo_path(repo)) is not None and (match := _PINNED_RE.search(hf_path))
     })
     if not roots:
         return None
@@ -108,7 +113,7 @@ def share_hats_metadata(repos: Iterable[str], *, listing: bytes | None = None) -
             pa.unregister_extension_type("datasets.features.features.Array2DExtensionType")
 
         def load_one(repo: str):
-            hc_cat = hc.read_hats(f"hf://datasets/{repo}")
+            hc_cat = hc.read_hats(resolve_catalog_uri(repo))
             margin_hc = None
             if isinstance(hc_cat, hc.catalog.CatalogCollection) and hc_cat.default_margin_catalog_dir is not None:
                 margin_hc = hc.read_hats(

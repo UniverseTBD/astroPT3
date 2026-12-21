@@ -37,6 +37,7 @@ import random
 import zlib
 from collections.abc import Collection
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 import torch
@@ -142,6 +143,30 @@ class ObjectSeq:
         return len(self.input_ids)
 
 
+@lru_cache(maxsize=128)
+def _cached_image_patch_boxes(
+    height: int,
+    width: int,
+    patch_size: int,
+    source: str | None,
+    band: str,
+    scale_x: float,
+    scale_y: float,
+    spiral: bool,
+) -> torch.Tensor:
+    pixel_scale, lam_eff, dlam, psf_fwhm, noise_sigma = band_4d_metadata(source, band)
+    dx = patch_size * pixel_scale * scale_x
+    dy = patch_size * pixel_scale * scale_y
+    nh, nw = height // patch_size, width // patch_size
+    xs = (torch.arange(nw, dtype=torch.float32) - (nw - 1) / 2.0) * dx
+    ys = ((nh - 1) / 2.0 - torch.arange(nh, dtype=torch.float32)) * dy
+    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+    boxes = make_4d_boxes(
+        grid_x.reshape(-1), grid_y.reshape(-1), dx, dy, lam_eff, dlam, psf_fwhm, noise_sigma
+    )
+    return spiralise(boxes) if spiral else boxes
+
+
 def image_patch_boxes(
     height: int,
     width: int,
@@ -153,20 +178,12 @@ def image_patch_boxes(
     spiral: bool = False,
 ) -> torch.Tensor:
     """Build physical 4D ``[n_patches, 8]`` boxes for one calibrated image band."""
-    pixel_scale, lam_eff, dlam, psf_fwhm, noise_sigma = band_4d_metadata(source, band)
     scale_x, scale_y = (
         scale_factor if isinstance(scale_factor, tuple) else (scale_factor, scale_factor)
     )
-    dx = patch_size * pixel_scale * scale_x
-    dy = patch_size * pixel_scale * scale_y
-    nh, nw = height // patch_size, width // patch_size
-    xs = (torch.arange(nw, dtype=torch.float32) - (nw - 1) / 2.0) * dx
-    ys = ((nh - 1) / 2.0 - torch.arange(nh, dtype=torch.float32)) * dy
-    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
-    boxes = make_4d_boxes(
-        grid_x.reshape(-1), grid_y.reshape(-1), dx, dy, lam_eff, dlam, psf_fwhm, noise_sigma
-    )
-    return spiralise(boxes) if spiral else boxes
+    return _cached_image_patch_boxes(
+        height, width, patch_size, source, band, float(scale_x), float(scale_y), bool(spiral)
+    ).clone()
 
 
 def spectrum_patch_boxes(

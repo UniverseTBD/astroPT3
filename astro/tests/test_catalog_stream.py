@@ -585,7 +585,7 @@ def test_empty_and_no_active_records(recipe, offline):
     ("catalog", {"record_key": "spectrum"}, "unique"),
     ("catalog", {"decoder": "unknown"}, "decoder"),
     ("catalog", {"name": "sdss"}, "unique"),
-    ("catalog", {"repo": "https://example.invalid/data"}, "namespace"),
+    ("catalog", {"repo": "ftp://example.invalid/data"}, "unsupported catalog URI scheme"),
     ("catalog", {"scalar_columns": {"image": "flat"}}, "unique"),
     ("catalog", {"scalar_columns": {"ebv": "image.ebv"}}, "flat"),
     ("model", {"source": "desi"}, "source"),
