@@ -194,12 +194,15 @@ def main():
 
     # Pre-sync gradients must closely agree across TP ranks (nondeterministic
     # attention/scatter backwards can introduce bf16-ULP drift); syncing tied
-    # grads via ReduceOp.AVG then makes them bit-identical across TP ranks.
+    # grads via ReduceOp.AVG then makes them bit-identical across TP ranks and
+    # equal to the pre-sync TP mean.
+    expected_post_sync: dict[str, torch.Tensor] = {}
     for name, param in sorted(replicated.items()):
         grad = param.grad
         assert grad is not None, f"no grad for replicated param {name}"
         assert torch.isfinite(grad).all(), f"non-finite grad in {name}"
-        for other in gather_across_tp(grad, tp_pg):
+        others = gather_across_tp(grad, tp_pg)
+        for other in others:
             torch.testing.assert_close(
                 grad,
                 other,
@@ -207,6 +210,9 @@ def main():
                 atol=1e-3,
                 msg=lambda err, n=name: f"pre-sync grad drift across TP in {n}: {err}",
             )
+        expected_post_sync[name] = (
+            torch.stack([other.float() for other in others]).mean(dim=0).to(grad.dtype)
+        )
 
     sync_tied_weights_gradients(
         model, parallel_context=parallel_context, grad_accumulator=None
@@ -217,6 +223,13 @@ def main():
         grad = param.grad
         assert grad is not None, f"no grad for replicated param {name}"
         assert torch.isfinite(grad).all(), f"non-finite grad in {name}"
+        torch.testing.assert_close(
+            grad,
+            expected_post_sync[name],
+            rtol=2e-2,
+            atol=1e-3,
+            msg=lambda err, n=name: f"post-sync grad mismatch vs TP mean in {n}: {err}",
+        )
         for other in gather_across_tp(grad, tp_pg):
             assert torch.equal(grad, other), f"post-sync grad drift across TP in {name}"
         checked += 1
