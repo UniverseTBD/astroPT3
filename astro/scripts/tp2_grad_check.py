@@ -2,22 +2,18 @@
 
 Verifies the one subtle piece of the fork's TP story (plan item 3): modality
 encoders/decoders/pos-embedders are plain modules replicated across TP ranks,
-tied by ``mark_unsharded_params_as_tied_across_tp`` with ``reduce_op=None``
-under ALL_REDUCE — i.e. "synced by design". This holds only if, given
-identical inputs and identical replicated weights, every TP rank computes
-identical losses AND identical gradients for those modules without any
-communication. That is what this script asserts.
+tied by ``mark_unsharded_params_as_tied_across_tp`` with
+``reduce_op=dist.ReduceOp.AVG`` under ALL_REDUCE when ``TP > 1`` (and
+``reduce_op=None`` at ``TP = 1``). Given identical inputs and identical
+replicated weights, every TP rank must compute identical losses, closely
+matching pre-sync gradients, and bit-identical post-sync gradients after
+``sync_tied_weights_gradients``. That is what this script asserts.
 
 Run (needs 2 GPUs and [train] env; uses offline test records):
     CUDA_DEVICE_MAX_CONNECTIONS=1 torchrun --nproc_per_node=2 \
         astro/scripts/tp2_grad_check.py
 
 Prints ``TP2 GRAD CHECK PASS`` on rank 0 when all assertions hold.
-
-Flake note: on a COLD kernel cache (fresh node/allocation) the very first run
-can fail the bitwise grad check at ~1e-4 (bf16 ulp) scale — timing-based
-kernel autotune can pick different kernels per rank before the cache warms.
-Re-run once; steady-state runs are bitwise stable (verified 4/4 on GH200).
 """
 
 # Pyright runs in the CPU dev venv; these imports exist in the GPU Nanotron venv.
@@ -38,6 +34,8 @@ from nanotron.config import (
 )
 from nanotron.models.astropt3 import AstroPT3ForTraining
 from nanotron.parallel import ParallelContext
+from nanotron.parallel.parameters import NanotronParameter
+from nanotron.parallel.tied_parameters import sync_tied_weights_gradients
 from nanotron.random import (
     RandomStates,
     get_current_random_state,
@@ -146,7 +144,11 @@ def main():
         device=torch.device("cuda"),
     )
     model = cast(AstroPT3ForTraining, model)
-    mark_tied_parameters(model=model, parallel_context=parallel_context)
+    mark_tied_parameters(
+        model=model,
+        parallel_context=parallel_context,
+        parallel_config=parallel_config,
+    )
     deterministic_init(model)
     # At frac=0 both noise paths are active and must stay TP-identical.
     model.set_jet_noise_frac(0.0)
@@ -161,8 +163,14 @@ def main():
         for name in replicated
     ), "expected FourSpaceEmbedder parameters in TP-replicated set"
 
-    # replicated weights identical across TP after deterministic init
+    # replicated weights are tied with ReduceOp.AVG and identical across TP after deterministic init
     for name, param in sorted(replicated.items()):
+        assert isinstance(param, NanotronParameter) and param.is_tied, (
+            f"{name} is not marked tied"
+        )
+        assert param.get_tied_info().reduce_op == dist.ReduceOp.AVG, (
+            f"expected ReduceOp.AVG for {name}, got {param.get_tied_info().reduce_op}"
+        )
         for other in gather_across_tp(param.detach(), tp_pg):
             assert torch.equal(param.detach(), other), f"init drift across TP in {name}"
 
@@ -184,15 +192,46 @@ def main():
 
     loss.backward()
 
-    # gradients of replicated modules identical across TP ranks WITHOUT any
-    # gradient reduction — the "synced by design" contract of reduce_op=None
+    # Pre-sync gradients must closely agree across TP ranks (nondeterministic
+    # attention/scatter backwards can introduce bf16-ULP drift); syncing tied
+    # grads via ReduceOp.AVG then makes them bit-identical across TP ranks and
+    # equal to the pre-sync TP mean.
+    expected_post_sync: dict[str, torch.Tensor] = {}
+    for name, param in sorted(replicated.items()):
+        grad = param.grad
+        assert grad is not None, f"no grad for replicated param {name}"
+        assert torch.isfinite(grad).all(), f"non-finite grad in {name}"
+        others = gather_across_tp(grad, tp_pg)
+        for other in others:
+            torch.testing.assert_close(
+                grad,
+                other,
+                rtol=2e-2,
+                atol=1e-3,
+                msg=lambda err, n=name: f"pre-sync grad drift across TP in {n}: {err}",
+            )
+        expected_post_sync[name] = (
+            torch.stack([other.float() for other in others]).mean(dim=0).to(grad.dtype)
+        )
+
+    sync_tied_weights_gradients(
+        model, parallel_context=parallel_context, grad_accumulator=None
+    )
+
     checked = 0
     for name, param in sorted(replicated.items()):
         grad = param.grad
         assert grad is not None, f"no grad for replicated param {name}"
         assert torch.isfinite(grad).all(), f"non-finite grad in {name}"
+        torch.testing.assert_close(
+            grad,
+            expected_post_sync[name],
+            rtol=2e-2,
+            atol=1e-3,
+            msg=lambda err, n=name: f"post-sync grad mismatch vs TP mean in {n}: {err}",
+        )
         for other in gather_across_tp(grad, tp_pg):
-            assert torch.equal(grad, other), f"grad drift across TP in {name}"
+            assert torch.equal(grad, other), f"post-sync grad drift across TP in {name}"
         checked += 1
 
     # body (sharded) params must also have finite grads
