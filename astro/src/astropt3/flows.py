@@ -50,7 +50,16 @@ class FlowTransformerBlock(nn.Module):
             batch, length, 3, self.num_heads, width // self.num_heads
         )
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-        attended = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed_keys)
+        # Exclude cuDNN SDPA without overriding outer backend restrictions: variable object counts
+        # trigger ~40-70 ms graph compiles per new batch shape (and hit cuDNN 9.20 backward cache bugs).
+        cudnn_was_enabled = torch.backends.cuda.cudnn_sdp_enabled()
+        if cudnn_was_enabled:
+            torch.backends.cuda.enable_cudnn_sdp(False)
+        try:
+            attended = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed_keys)
+        finally:
+            if cudnn_was_enabled:
+                torch.backends.cuda.enable_cudnn_sdp(True)
         x = x + self.attn_out(attended.transpose(1, 2).reshape(batch, length, width))
         return x + self.linear2(F.gelu(self.linear1(self.norm2(x))))
 
