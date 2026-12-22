@@ -171,7 +171,7 @@ def main():
     sequencer = ObjectSequencer(hf_config)
     rows = [[sequencer.build(make_record(i, image_only_fraction=0.0))] for i in range(MBS)]
     packed = PackedCollator(hf_config, seq_len=SEQ_LEN).collate_rows(rows)
-    flat = flatten_packed_batch(packed, hf_config, SEQ_LEN)
+    flat = flatten_packed_batch(packed, hf_config)
     flat = {k: v.cuda() for k, v in flat.items()}
 
     out = model(**flat)

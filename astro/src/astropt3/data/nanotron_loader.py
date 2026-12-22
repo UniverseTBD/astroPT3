@@ -21,7 +21,7 @@ import torch
 import torch.distributed as dist
 
 from ..configuration_astropt3 import AstroPT3Config
-from ..modalities import BOX_DIM, photon_group
+from ..modalities import BOX_DIM, packed_cu_seqlens, photon_group
 from .echo import echo_draw, validate_echo_factor
 from .hf_listing import share_hats_metadata, share_hf_listing
 from .packing import ObjectSequencer, PackedCollator
@@ -45,24 +45,33 @@ def hf_config_from_modalities(modalities, **extra) -> AstroPT3Config:
     )
 
 
-def flatten_packed_batch(batch: dict, config: AstroPT3Config, seq_len: int) -> dict:
-    """Convert ``PackedCollator`` output to nanotron's flat input contract."""
+def flatten_packed_batch(batch: dict, config: AstroPT3Config) -> dict:
+    """Convert ``PackedCollator`` output to nanotron's flat input contract.
+
+    Precomputes flat ``int64`` token indices and ``int32`` ``cu_seqlens`` on CPU
+    so training avoids GPU ``aten::nonzero`` syncs on boolean masks.
+    """
     registry = config.modality_registry()
-    batch_size = batch["input_ids"].shape[0]
+    input_ids = batch["input_ids"]
+    position_ids = batch["position_ids"]
     flat = {
-        "input_ids": batch["input_ids"],
-        "position_ids": batch["position_ids"],
+        "input_ids": input_ids,
+        "position_ids": position_ids,
+        "cu_seqlens": packed_cu_seqlens(input_ids, position_ids, config.pad_token_id),
     }
     for name in registry.names():
         modality = registry.get_config(name)
         if name in batch["modality_masks"]:
-            flat[f"{name}_mask"] = batch["modality_masks"][name]
+            mask = batch["modality_masks"][name]
+            if mask.shape[1] > 0 and mask[:, 0].any():
+                raise ValueError(
+                    f"modality {name!r} token at sequence position 0 has no preceding token"
+                )
+            flat[f"{name}_indices"] = mask.reshape(-1).nonzero(as_tuple=True)[0]
             flat[f"{name}_values"] = batch["modality_values"][name]
             flat[f"{name}_positions"] = batch["modality_positions"][name]
         else:
-            flat[f"{name}_mask"] = torch.zeros(
-                (batch_size, seq_len), dtype=torch.bool
-            )
+            flat[f"{name}_indices"] = torch.empty((0,), dtype=torch.long)
             flat[f"{name}_values"] = torch.empty(
                 (0, modality.input_size), dtype=torch.float32
             )
@@ -76,24 +85,23 @@ def flatten_packed_batch(batch: dict, config: AstroPT3Config, seq_len: int) -> d
 
 def regroup_micro_batch(flat: dict, names) -> dict:
     """Convert a flat nanotron micro-batch to HF model keyword arguments."""
+    shape = flat["input_ids"].shape
+    device = flat["input_ids"].device
+
+    def mask_for(name: str) -> torch.Tensor:
+        if f"{name}_indices" in flat:
+            mask = torch.zeros(shape[0] * shape[1], dtype=torch.bool, device=device)
+            mask[flat[f"{name}_indices"]] = True
+            return mask.view(shape)
+        return flat[f"{name}_mask"]
+
+    active = [name for name in names if flat[f"{name}_values"].shape[0]]
     return {
         "input_ids": flat["input_ids"],
         "position_ids": flat["position_ids"],
-        "modality_values": {
-            name: flat[f"{name}_values"]
-            for name in names
-            if flat[f"{name}_values"].shape[0]
-        },
-        "modality_masks": {
-            name: flat[f"{name}_mask"]
-            for name in names
-            if flat[f"{name}_mask"].any()
-        },
-        "modality_positions": {
-            name: flat[f"{name}_positions"]
-            for name in names
-            if flat[f"{name}_values"].shape[0]
-        },
+        "modality_values": {name: flat[f"{name}_values"] for name in active},
+        "modality_masks": {name: mask_for(name) for name in active},
+        "modality_positions": {name: flat[f"{name}_positions"] for name in active},
     }
 
 
@@ -348,7 +356,7 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         by_anchor: dict[str, dict[str, int]] = {}
 
         def flatten(batch):
-            flat = flatten_packed_batch(batch, self.config, self.seq_len)
+            flat = flatten_packed_batch(batch, self.config)
             if by_anchor:
                 flat[ANCHOR_METADATA] = by_anchor
             return flat

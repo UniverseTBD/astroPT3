@@ -71,8 +71,9 @@ def _flat_batch(config):
     }
     values = {name: [] for name in names}
     positions = {name: [] for name in names}
-    for name in names:
-        batch[f"{name}_mask"] = torch.zeros((2, SEQ_LEN), dtype=torch.bool)
+    from astropt3.modalities import packed_cu_seqlens
+
+    masks = {name: torch.zeros((2, SEQ_LEN), dtype=torch.bool) for name in names}
     generator = torch.Generator().manual_seed(19)
     for row, lengths in enumerate(((3, 2), (1,))):
         cursor = 0
@@ -85,7 +86,7 @@ def _flat_batch(config):
                 begin, placeholder, end = modality["token_ids"]
                 tokens.append(begin)
                 start = cursor + len(tokens)
-                batch[f"{name}_mask"][row, start : start + length] = True
+                masks[name][row, start : start + length] = True
                 tokens.extend([placeholder] * length + [end])
                 if categories := modality.get("categories", 0):
                     labels = torch.randint(categories, (length,), generator=generator)
@@ -100,7 +101,9 @@ def _flat_batch(config):
             batch["input_ids"][row, cursor : cursor + len(tokens)] = torch.tensor(tokens)
             batch["position_ids"][row, cursor : cursor + len(tokens)] = torch.arange(len(tokens))
             cursor += len(tokens)
+    batch["cu_seqlens"] = packed_cu_seqlens(batch["input_ids"], batch["position_ids"], config.pad_token_id)
     for name in names:
+        batch[f"{name}_indices"] = masks[name].reshape(-1).nonzero(as_tuple=True)[0]
         batch[f"{name}_values"] = torch.cat(values[name])
         batch[f"{name}_positions"] = torch.cat(positions[name])
     return {key: value.cuda() for key, value in batch.items()}
@@ -302,7 +305,7 @@ def test_hf_nanotron_parity_and_exact_conversion(nt, tmp_path):
                     hf_model.module_key(name),
                     flat[f"{name}_values"],
                     flat[f"{name}_positions"],
-                    flow_object_ids(flat["position_ids"], flat[f"{name}_mask"]),
+                    flow_object_ids(flat["position_ids"], kwargs["modality_masks"][name]),
                 )
                 tol = 0.0 if name == "galaxies" else 5e-3
                 torch.testing.assert_close(z, predictions[f"{name}_z"], atol=tol, rtol=tol)

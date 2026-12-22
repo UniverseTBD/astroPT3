@@ -90,7 +90,7 @@ def test_image_token_budget_and_packed_utilization(config):
     ids = batch["input_ids"]
     assert ids.shape == (3, 4096)
     assert (ids != PAD_ID).sum(dim=1).tolist() == [3640] * 3
-    flat = flatten_packed_batch(collator([by_source[0]]), config, 4096)
+    flat = flatten_packed_batch(collator([by_source[0]]), config)
     assert flat["legacy_north_g_values"].shape == (144, 64)
-    assert not flat["legacy_south_g_mask"].any()
+    assert flat["legacy_south_g_indices"].shape == (0,) and flat["legacy_south_g_indices"].dtype == torch.long
     assert flat["legacy_south_g_values"].shape == (0, 64)

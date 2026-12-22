@@ -140,7 +140,7 @@ stages is implicit and easy to break, so understand it before editing:
 implementation is the release/probing artifact and CPU test target; actual
 pretraining happens in the nanotron fork (`../nanotron` git submodule)
 that consumes flat micro-batch dicts built by `data/nanotron_loader.py`
-(`{m}_values`/`{m}_positions`/`{m}_mask` + `input_ids`/`position_ids` —
+(`{m}_values`/`{m}_positions`/`{m}_indices` + `input_ids`/`position_ids`/`cu_seqlens` —
 flat because nanotron's device mover only transfers top-level tensors).
 The fork adds `src/nanotron/{models/astropt3.py,config/astropt3_config.py}`,
 the `astropt3_streaming` dataset type in `run_train.py`, and

@@ -73,6 +73,21 @@ def test_step_counters_match_a_hand_computed_micro_batch():
     assert drained["rows_per_s"] == 0.0
 
 
+def test_step_counters_count_precomputed_indices():
+    input_ids = torch.tensor([[BOS_ID, NORTH_G_ID, NORTH_G_ID, PAD_ID], [BOS_ID, NORTH_G_ID, PAD_ID, PAD_ID]])
+    flat = {
+        "input_ids": input_ids,
+        "legacy_north_g_indices": torch.tensor([1, 2, 5], dtype=torch.long),
+        "legacy_north_g_values": torch.zeros((3, 64)),
+        "spectra_indices": torch.empty((0,), dtype=torch.long),
+        "spectra_values": torch.empty((0, 256)),
+    }
+    telemetry.observe_micro_batch(flat, wait_s=0.25)
+    record = telemetry.drain_step()
+    assert record["loss_tokens"] == {"legacy_north_g": 3}
+    assert record["target_values"] == {"legacy_north_g": 3 * 64}
+
+
 def test_counters_accumulate_across_the_micro_batches_of_one_step():
     flat = {
         "input_ids": torch.tensor([[BOS_ID, NORTH_G_ID, PAD_ID, PAD_ID]]),
