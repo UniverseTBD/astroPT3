@@ -52,6 +52,24 @@ def test_transformer_matches_torch_encoder_layer():
     )
 
 
+def test_flow_transformer_block_excludes_cudnn_sdpa(monkeypatch):
+    import astropt3.flows as flows_mod
+
+    seen = []
+    orig_sdpa = flows_mod.F.scaled_dot_product_attention
+
+    def spy_sdpa(*args, **kwargs):
+        seen.append(torch.backends.cuda.cudnn_sdp_enabled())
+        return orig_sdpa(*args, **kwargs)
+
+    monkeypatch.setattr(flows_mod.F, "scaled_dot_product_attention", spy_sdpa)
+    was_enabled = torch.backends.cuda.cudnn_sdp_enabled()
+    block = FlowTransformerBlock(8, 2).eval()
+    block(torch.randn(2, 3, 8), None)
+    assert seen == [False]
+    assert torch.backends.cuda.cudnn_sdp_enabled() == was_enabled
+
+
 @pytest.mark.parametrize("pos_type", ["index", "continuous"])
 def test_roundtrip_and_logdet_with_ragged_objects(pos_type):
     torch.manual_seed(2)

@@ -14,8 +14,17 @@ from itertools import pairwise
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.checkpoint import checkpoint
+
+# Exclude cuDNN SDPA: variable object counts trigger ~40-70 ms graph compiles per new batch shape
+# (and hit cuDNN 9.20 backward stride-cache mismatches).
+_FLOW_SDPA_BACKENDS = [
+    SDPBackend.FLASH_ATTENTION,
+    SDPBackend.EFFICIENT_ATTENTION,
+    SDPBackend.MATH,
+]
 
 
 def pre_flow_noise_scale(frac: float) -> float:
@@ -50,7 +59,8 @@ class FlowTransformerBlock(nn.Module):
             batch, length, 3, self.num_heads, width // self.num_heads
         )
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-        attended = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed_keys)
+        with sdpa_kernel(_FLOW_SDPA_BACKENDS):
+            attended = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed_keys)
         x = x + self.attn_out(attended.transpose(1, 2).reshape(batch, length, width))
         return x + self.linear2(F.gelu(self.linear1(self.norm2(x))))
 
