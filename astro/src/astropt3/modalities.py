@@ -506,6 +506,8 @@ def embed_modalities(
     """Flow patch values, encode 4D boxes / standalone positions, and scatter-add onto ``embeds``."""
     if modality_indices is None and modality_masks is None:
         raise ValueError("embed_modalities requires modality_indices or modality_masks")
+    if modality_indices is not None:
+        modality_masks = None
     plan: ModalityPlan = owner.modality_plan
     box_embedder, encoders, flows, pos_embeds = owner.box_embedder, owner.encoders, owner.flows, owner.pos_embeds
     if add_noise is None:

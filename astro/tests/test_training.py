@@ -657,7 +657,7 @@ def echo_batch(default_recipe):
     packed = PackedCollator(hf, seq_len=1024).collate_rows(
         [objects[:2], objects[2:], []]
     )
-    return hf, run.loader.flatten_packed_batch(packed, hf, 1024)
+    return hf, run.loader.flatten_packed_batch(packed, hf)
 
 
 def test_echo_shuffle_preserves_multi_object_rows_and_patch_alignment(echo_batch):
@@ -721,7 +721,7 @@ def test_echo_runs_independent_model_optimizer_updates(echo_batch, tiny_config, 
     config, batch = echo_batch
     if hsc_only:
         sequence = ObjectSequencer(config).build({"object_id": "hsc-only", "hsc_image": hsc_image()})
-        batch = run.loader.flatten_packed_batch(PackedCollator(config, seq_len=512)([sequence]), config, 512)
+        batch = run.loader.flatten_packed_batch(PackedCollator(config, seq_len=512)([sequence]), config)
     model = AstroPT3Model(AstroPT3Config(**{
         **tiny_config.to_dict(), "modalities": config.modalities, "vocab_size": config.vocab_size,
     })).train()

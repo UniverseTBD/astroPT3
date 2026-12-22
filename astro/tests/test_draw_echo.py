@@ -76,7 +76,7 @@ def _pack(config, rows, seq_len, epoch=0):
     sequencer = ObjectSequencer(config)
     objects = [[sequencer.build(record, epoch=epoch) for record in row] for row in rows]
     return flatten_packed_batch(
-        PackedCollator(config, seq_len).collate_rows(objects), config, seq_len
+        PackedCollator(config, seq_len).collate_rows(objects), config
     )
 
 

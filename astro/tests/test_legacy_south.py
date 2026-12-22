@@ -84,7 +84,7 @@ def test_packed_south_fills_zeros_and_keeps_all_four_bands(tiny_config):
     torch.testing.assert_close(pixels[expected != 0], expected[expected != 0])
     assert torch.all(pixels[expected == 0] != 0)
 
-    flat = flatten_packed_batch(PackedCollator(config, len(obj))([obj]), config, len(obj))
+    flat = flatten_packed_batch(PackedCollator(config, len(obj))([obj]), config)
     assert config.vocab_size == 223 and flat["legacy_north_g_values"].shape == (0, 64)
     assert flat["legacy_north_g_indices"].shape == (0,) and flat["legacy_north_g_indices"].dtype == torch.long
     with torch.no_grad():
@@ -120,7 +120,7 @@ def test_south_conversion_and_forward_parity():
     nt.from_hf.convert_hf_to_nt(hf, model, config)
     obj = ObjectSequencer(hf_config).build({"legacy_south_image": decode_legacy_south_image(_payload())})
     seq_len = 640
-    flat = flatten_packed_batch(PackedCollator(hf_config, seq_len)([obj]), hf_config, seq_len)
+    flat = flatten_packed_batch(PackedCollator(hf_config, seq_len)([obj]), hf_config)
     flat = {k: v.cuda() for k, v in flat.items()}
     assert flat["legacy_north_g_indices"].shape == (0,) and flat["legacy_north_g_indices"].dtype == torch.long
     assert flat["legacy_north_g_values"].shape == (0, 64)

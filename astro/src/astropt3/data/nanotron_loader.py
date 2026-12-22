@@ -45,7 +45,7 @@ def hf_config_from_modalities(modalities, **extra) -> AstroPT3Config:
     )
 
 
-def flatten_packed_batch(batch: dict, config: AstroPT3Config, seq_len: int) -> dict:
+def flatten_packed_batch(batch: dict, config: AstroPT3Config) -> dict:
     """Convert ``PackedCollator`` output to nanotron's flat input contract.
 
     Precomputes flat ``int64`` token indices and ``int32`` ``cu_seqlens`` on CPU
@@ -356,7 +356,7 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         by_anchor: dict[str, dict[str, int]] = {}
 
         def flatten(batch):
-            flat = flatten_packed_batch(batch, self.config, self.seq_len)
+            flat = flatten_packed_batch(batch, self.config)
             if by_anchor:
                 flat[ANCHOR_METADATA] = by_anchor
             return flat

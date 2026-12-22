@@ -130,7 +130,7 @@ def test_flatten_rejects_modality_at_column_zero(tiny_config):
         "modality_positions": {"Z": torch.zeros((1,), dtype=torch.long)},
     }
     with pytest.raises(ValueError, match="sequence position 0"):
-        nanotron_loader.flatten_packed_batch(batch, tiny_config, 8)
+        nanotron_loader.flatten_packed_batch(batch, tiny_config)
 
 
 def test_batches_feed_hf_model(tiny_config, tiny_model):
@@ -384,7 +384,7 @@ def test_packing_keeps_each_record_once_and_preserves_base_shuffle(tiny_config):
         expected = stream.collator.collate_rows(
             [[objects[2 * index]], [objects[2 * index + 1]]]
         )
-        expected = nanotron_loader.flatten_packed_batch(expected, tiny_config, stream.seq_len)
+        expected = nanotron_loader.flatten_packed_batch(expected, tiny_config)
         for key in batch:
             assert torch.equal(batch[key], expected[key])
     assert len({tuple(obj.input_ids.tolist()) for obj in objects}) > 1
@@ -413,7 +413,7 @@ def test_unequal_objects_keep_emptiest_first_placement_across_flushes(tiny_confi
     assert len(batches) == len(expected_rows)
     for batch, rows in zip(batches, expected_rows, strict=True):
         packed = stream.collator.collate_rows([[objects[i] for i in row] for row in rows])
-        expected = nanotron_loader.flatten_packed_batch(packed, config, 542)
+        expected = nanotron_loader.flatten_packed_batch(packed, config)
         for key in batch:
             assert torch.equal(batch[key], expected[key])
 

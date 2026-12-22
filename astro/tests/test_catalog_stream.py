@@ -514,7 +514,7 @@ def test_stream_retains_matched_and_unpaired_records(recipe, offline):
     ]
     raw = torch.tensor(row["image_hsc"]["flux"], dtype=torch.float32)[:, 32:128, 32:128]
     factor = 10 ** ((22.5 - 27.0) / 2.5) * (0.262 / 0.168) ** 2
-    flat = loader.flatten_packed_batch(dataset.collator(sequences), config, 4096)
+    flat = loader.flatten_packed_batch(dataset.collator(sequences), config)
     for band, plane in zip("grizy", raw, strict=True):
         name = f"hsc_{band}"
         expected = patchify_image(torch.asinh(plane[None] * factor / 0.01), 8)

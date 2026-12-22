@@ -440,9 +440,9 @@ def test_echo_rejects_overlapping_masks_and_preserves_empty_4d_positions():
     cfg = _tiny_4d_config()
     seq = ObjectSequencer(cfg)
     collator = PackedCollator(cfg, seq_len=3200)
-    base = flatten_packed_batch(collator.collate_rows([[seq.build(_make_multiband_record(1))]]), cfg, 3200)
+    base = flatten_packed_batch(collator.collate_rows([[seq.build(_make_multiband_record(1))]]), cfg)
     partial_rec = {k: v for k, v in _make_multiband_record(3).items() if k not in ("hsc_image", "spectrum_sdss")}
-    partial = flatten_packed_batch(collator.collate_rows([[seq.build(partial_rec)]]), cfg, 3200)
+    partial = flatten_packed_batch(collator.collate_rows([[seq.build(partial_rec)]]), cfg)
     assert partial["hsc_g_positions"].shape == (0, BOX_DIM)
     assert partial["sdss_spectra_positions"].shape == (0, BOX_DIM)
     assert len(list(echo_draw([base, partial], cfg, echo_factor=2, seed=5))) == 4
@@ -474,7 +474,7 @@ def test_keep_empty_in_graph_connects_all_params_on_partial_and_empty_photon_gro
     # Include a ragged dual-spectrum batch (DESI + SDSS) to verify zero aten::nonzero in JetFormerFlow unpad too.
     ragged = _make_multiband_record(6)
     for rec in (rgb_only, img_only, spec_only, ragged):
-        flat = flatten_packed_batch(collator.collate_rows([[seq.build(rec)]]), cfg, 3200)
+        flat = flatten_packed_batch(collator.collate_rows([[seq.build(rec)]]), cfg)
         model.zero_grad(set_to_none=True)
         with profile(activities=[ProfilerActivity.CPU]) as prof:
             out, _, _ = embed_modalities(
@@ -499,6 +499,42 @@ def test_keep_empty_in_graph_connects_all_params_on_partial_and_empty_photon_gro
         ):
             missing = [n for n, p in mod.named_parameters() if p.requires_grad and p.grad is None]
             assert not missing, f"{prefix} params missing grad: {missing}"
+
+
+def test_embed_modalities_indices_take_precedence_and_check_col0():
+    cfg = _tiny_4d_config({"legacy_north_g", "spectra"})
+    model = _activate_flows(AstroPT3Model(cfg)).eval()
+    seq = ObjectSequencer(cfg)
+    flat = flatten_packed_batch(
+        PackedCollator(cfg, seq_len=512).collate_rows([[seq.build(_make_multiband_record(1))]]), cfg
+    )
+    names = cfg.modality_registry().names()
+    indices = {n: flat[f"{n}_indices"] for n in names}
+    embeds = model.model.embed_tokens(flat["input_ids"])
+    with torch.no_grad():
+        ref, _, _ = embed_modalities(
+            model, embeds, flat["input_ids"], flat["position_ids"],
+            {n: flat[f"{n}_values"] for n in names}, None,
+            {n: flat[f"{n}_positions"] for n in names},
+            modality_indices=indices, check_col0=True,
+        )
+        with_empty_masks, _, _ = embed_modalities(
+            model, embeds, flat["input_ids"], flat["position_ids"],
+            {n: flat[f"{n}_values"] for n in names}, {},
+            {n: flat[f"{n}_positions"] for n in names},
+            modality_indices=indices, check_col0=True,
+        )
+    assert torch.equal(with_empty_masks, ref)
+
+    bad_indices = {**indices, "legacy_north_g": indices["legacy_north_g"].clone()}
+    bad_indices["legacy_north_g"][0] = 0
+    with pytest.raises(ValueError, match="sequence position 0"):
+        embed_modalities(
+            model, embeds, flat["input_ids"], flat["position_ids"],
+            {n: flat[f"{n}_values"] for n in names}, {},
+            {n: flat[f"{n}_positions"] for n in names},
+            modality_indices=bad_indices, check_col0=True,
+        )
 
 
 def test_nanotron_config_and_weight_map_cpu():
@@ -576,7 +612,7 @@ def test_unified_4d_nanotron_absent_groups_and_flops():
     img_only = {k: v for k, v in _make_multiband_record(4).items() if k not in ("spectrum", "spectrum_sdss")}
     spec_only = {k: v for k, v in _make_multiband_record(5).items() if k in ("object_id", "spectrum")}
     for rec in (rgb_only, img_only, spec_only):
-        flat = {k: v.cuda() for k, v in flatten_packed_batch(collator.collate_rows([[seq.build(rec)]]), hf_config, 3072).items()}
+        flat = {k: v.cuda() for k, v in flatten_packed_batch(collator.collate_rows([[seq.build(rec)]]), hf_config).items()}
         nt_model.zero_grad(set_to_none=True)
         loss = nt_model(**flat)["loss"]
         assert torch.isfinite(loss)
