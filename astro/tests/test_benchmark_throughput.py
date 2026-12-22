@@ -3,6 +3,7 @@
 import copy
 import json
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -207,3 +208,33 @@ def test_capture_reports_actual_catalog_policy(monkeypatch):
     assert report["modalities"] == dataset.config.modalities
     assert report["catalog_stream"] == spec
     assert not {"legacy_catalog", "legacy_columns", "desi_catalog", "desi_columns"} & report.keys()
+
+
+def test_capture_handles_tp_shared_loader_factory(baseline, monkeypatch):
+    def fail_if_called(**_kwargs):
+        raise AssertionError("TP loader factory must not be invoked during context capture")
+
+    build_loader = partial(
+        fail_if_called,
+        dataset_args=SimpleNamespace(catalog_stream=baseline["data_stages"][0]["data"]["dataset"]["catalog_stream"]),
+        model_config=SimpleNamespace(modalities=baseline["model"]["model_config"]["modalities"]),
+        num_workers=2,
+    )
+    tp_loader = partial(lambda *_args: None, build_loader, object(), object())
+    fake_torch = SimpleNamespace(
+        __version__="test", version=SimpleNamespace(cuda=None),
+        cuda=SimpleNamespace(current_device=lambda: 0, get_device_properties=lambda _: SimpleNamespace(
+            name="offline device", total_memory=1234,
+        )),
+    )
+    trainer = SimpleNamespace(
+        config=SimpleNamespace(model=SimpleNamespace(init_method=object())),
+        init_checkpoint_path=None,
+    )
+    monkeypatch.setattr(bench, "capture_flop_estimate", lambda _: {})
+    monkeypatch.setattr(bench, "nic_link_speeds", dict)
+    monkeypatch.setattr(bench, "revision", lambda _: {})
+    context = bench.capture_context(fake_torch, trainer, tp_loader)
+    assert context["num_loading_workers"] == 2
+    assert context["loader"]["catalog_stream"]["min_catalogs"] == 3
+    assert context["loader"]["modalities"] == baseline["model"]["model_config"]["modalities"]

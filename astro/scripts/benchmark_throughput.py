@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import uuid
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -152,6 +153,28 @@ def capture_flop_estimate(trainer) -> dict:
     }
 
 
+def _loader_context(loader) -> tuple[int, dict]:
+    """Extract worker count and resolved stream metadata from a loader or TP factory."""
+    if hasattr(loader, "dataset"):
+        dataset = loader.dataset
+        return loader.num_workers, {
+            "catalog_stream": dataset.catalog_stream.spec,
+            "modalities": dataset.config.modalities,
+        }
+    if isinstance(loader, partial) and loader.args and isinstance(loader.args[0], partial):
+        kw = loader.args[0].keywords
+        from astropt3.data.catalog_stream import CatalogStream
+        from astropt3.data.nanotron_loader import hf_config_from_modalities
+
+        config = hf_config_from_modalities(kw["model_config"].modalities)
+        stream = CatalogStream(kw["dataset_args"].catalog_stream, config)
+        return kw.get("num_workers") or 0, {
+            "catalog_stream": stream.spec,
+            "modalities": config.modalities,
+        }
+    raise TypeError(f"unsupported dataloader for benchmark context capture: {type(loader).__name__}")
+
+
 def capture_context(torch, trainer, loader) -> dict:
     import psutil
 
@@ -165,7 +188,7 @@ def capture_context(torch, trainer, loader) -> dict:
             packages[name] = version(name)
         except PackageNotFoundError:
             packages[name] = "unknown"
-    dataset = loader.dataset
+    num_workers, loader_meta = _loader_context(loader)
     return {
         "host": socket.gethostname(),
         "gpu": {"name": device.name, "vram_bytes": device.total_memory,
@@ -176,11 +199,8 @@ def capture_context(torch, trainer, loader) -> dict:
         "ram_bytes": psutil.virtual_memory().total,
         "software": {"python": platform.python_version(), "cuda": torch.version.cuda, **packages},
         "code": {"astropt3": revision(REPO), "nanotron": revision(REPO / "nanotron")},
-        "num_loading_workers": loader.num_workers,
-        "loader": {
-            "catalog_stream": dataset.catalog_stream.spec,
-            "modalities": dataset.config.modalities,
-        },
+        "num_loading_workers": num_workers,
+        "loader": loader_meta,
         "init_method": trainer.config.model.init_method.__class__.__name__,
         "resumed_from": str(trainer.init_checkpoint_path) if trainer.init_checkpoint_path else None,
     }

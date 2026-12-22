@@ -192,8 +192,9 @@ def _benchmark(directory, *, dp=1, tp=1, warmup=1, start=12, workers=0, duration
             "flops_estimate": {"dtype": "torch.bfloat16", "backbone_flops_per_token": 1e9,
                                "modality_forward_flops_per_token": {"image": 2e6, "spectrum": 4e6}},
         })
-        for consumer in [f"w{worker}" for worker in range(workers)] or ["main"]:
-            (directory / f"bytes.rank{rank}.{consumer}.jsonl").touch()
+        if tp_rank == 0:
+            for consumer in [f"w{worker}" for worker in range(workers)] or ["main"]:
+                (directory / f"bytes.rank{rank}.{consumer}.jsonl").touch()
         records, elapsed = [], 0.0
         for index, (seconds, wait) in enumerate([(100.0, 90.0)] * warmup + durations, 1):
             elapsed += seconds
@@ -247,7 +248,9 @@ def test_benchmark_rates_and_stalls_are_weighted(tmp_path):
 
 
 def test_dp2_tp2_counts_only_logical_data_but_times_all_ranks(tmp_path):
-    _benchmark(tmp_path, dp=2, tp=2)
+    _benchmark(tmp_path, dp=2, tp=2, workers=1)
+    assert not list(tmp_path.glob("bytes.rank1.*.jsonl"))
+    assert not list(tmp_path.glob("bytes.rank3.*.jsonl"))
     path = tmp_path / "steps.rank3.jsonl"
     records = [json.loads(line) for line in path.read_text().splitlines()]
     records[-1]["step_seconds"] += 20  # a slow TP replica holds the whole step
@@ -260,6 +263,12 @@ def test_dp2_tp2_counts_only_logical_data_but_times_all_ranks(tmp_path):
     assert metrics["window"]["loss_tokens"] == {"image": 640, "spectrum": 160}
     assert metrics["useful_tokens_per_s"] == 60
     assert metrics["useful_tokens_per_s_per_gpu"] == 15
+
+    # Missing byte log on a TP0 reader rank still marks the report partial.
+    (tmp_path / "bytes.rank2.w0.jsonl").unlink()
+    partial_report = _report(tmp_path)
+    assert partial_report["status"] == "partial"
+    assert any("bytes.rank2.w0.jsonl" in msg for msg in partial_report["diagnostics"])
 
 
 @pytest.mark.parametrize("workers", [0, 2])
