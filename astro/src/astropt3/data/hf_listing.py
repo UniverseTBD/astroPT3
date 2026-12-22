@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import re
+import threading
 import zlib
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from functools import wraps
 from typing import Any
 
 import pyarrow as pa
@@ -18,6 +21,42 @@ from huggingface_hub import HfFileSystem
 from .hf_io import disable_hf_cat_readahead
 
 _PINNED_RE = re.compile(r"@([a-fA-F0-9]{40})(?:/|$)")
+_SEED_LOCK = threading.Lock()
+_SEED_STATE: tuple[int, int, dict[str, Any], dict[tuple[Any, ...], tuple[bool, None]]] | None = None
+_SEED_VERSION = 0
+
+
+def _apply_seeded_listing(fs: HfFileSystem) -> None:
+    state = _SEED_STATE
+    if state is None:
+        return
+    pid, version, directories, rev_entries = state
+    if pid != os.getpid():
+        return
+    if getattr(fs, "_astropt3_listing_version", None) == version:
+        return
+    for key, entries in directories.items():
+        fs.dircache.setdefault(key, list(entries))
+    fs._repo_and_revision_exists_cache.update(rev_entries)
+    fs._astropt3_listing_version = version
+
+
+def _install_hf_listing_hook() -> None:
+    meta = type(HfFileSystem)
+    current = meta.__call__
+    if getattr(current, "_astropt3_seeded_listing", False):
+        return
+
+    @wraps(current)
+    def seeded_call(cls, *args, **kwargs):
+        skip = bool(kwargs.get("skip_instance_cache", False))
+        fs = current(cls, *args, **kwargs)
+        if not skip and cls is HfFileSystem:
+            _apply_seeded_listing(fs)
+        return fs
+
+    seeded_call._astropt3_seeded_listing = True  # type: ignore[attr-defined]
+    meta.__call__ = seeded_call
 
 
 def _pinned_repos(repos: Iterable[str]) -> list[str]:
@@ -77,16 +116,36 @@ def share_hf_listing(repos: Iterable[str]) -> bytes | None:
 
 
 def seed_hf_listing(listing: bytes | None) -> None:
-    """Populate LSDB's filesystem from the trusted rank-zero snapshot."""
+    """Populate LSDB's filesystem from the trusted rank-zero snapshot.
+
+    ``HfFileSystem`` caches instances per thread and only copies cached state
+    from the main thread's instance. When ``seed_hf_listing`` runs on a
+    background thread (such as draw lookahead with ``echo_factor > 1``), Dask
+    worker threads would otherwise create unseeded instances and hit
+    ``/api/datasets/...`` on every read. Hooking ``HfFileSystem`` creation
+    propagates the snapshot to every thread-local cached instance.
+    """
+    global _SEED_STATE, _SEED_VERSION
     if listing is None:
         return
-    fs = HfFileSystem()
     try:
         directories, revisions = json.loads(zlib.decompress(listing))
     except (ValueError, zlib.error) as exc:
         raise RuntimeError("Invalid AstroPT3 Hub directory snapshot") from exc
-    fs.dircache.update(directories)
-    fs._repo_and_revision_exists_cache.update({tuple(key): (True, None) for key in revisions})
+    rev_entries = {tuple(key): (True, None) for key in revisions}
+    pid = os.getpid()
+    with _SEED_LOCK:
+        _SEED_VERSION += 1
+        version = _SEED_VERSION
+        if _SEED_STATE is not None and _SEED_STATE[0] == pid:
+            merged_dirs = {**_SEED_STATE[2], **directories}
+            merged_revs = {**_SEED_STATE[3], **rev_entries}
+        else:
+            merged_dirs = dict(directories)
+            merged_revs = dict(rev_entries)
+        _SEED_STATE = (pid, version, merged_dirs, merged_revs)
+        _install_hf_listing_hook()
+    _apply_seeded_listing(HfFileSystem())
 
 
 def share_hats_metadata(repos: Iterable[str], *, listing: bytes | None = None) -> bytes | None:
