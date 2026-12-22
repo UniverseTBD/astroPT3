@@ -188,14 +188,9 @@ class JetFormerFlow(nn.Module):
             width = z.shape[1]
             valid = torch.arange(width, device=z.device)[None, :] < counts[:, None]
             allowed_keys = valid[:, None, None, :]
-            row_starts = counts.cumsum(0) - counts
-            row_ids = torch.repeat_interleave(
-                torch.arange(len(lengths), device=z.device), counts, output_size=len(values)
-            )
-            valid_idx = (
-                torch.arange(len(values), device=z.device)
-                + row_ids * width
-                - row_starts.index_select(0, row_ids)
+            row_offsets = torch.arange(len(lengths), device=z.device) * width - (counts.cumsum(0) - counts)
+            valid_idx = torch.arange(len(values), device=z.device) + torch.repeat_interleave(
+                row_offsets, counts, output_size=len(values)
             )
         logdet = z.new_zeros(z.shape[:-1])
         blocks = reversed(self.blocks) if reverse else self.blocks

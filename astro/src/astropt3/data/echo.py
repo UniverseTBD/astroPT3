@@ -95,9 +95,9 @@ def reshuffle_spans(batch, token_ids, *, identity, seed):
         positions = new_indices[name]
         if len(positions) != src.numel():
             raise ValueError("Echo batch requires one contiguous span per modality per object")
-        out = torch.empty((len(positions),), dtype=torch.long, pin_memory=src.is_pinned())
-        if positions:
-            out.copy_(torch.tensor(positions, dtype=torch.long))
+        out = torch.tensor(positions, dtype=torch.long)
+        if src.is_pinned():
+            out = out.pin_memory()
         echoed[f"{name}_indices"] = out
     return echoed
 

@@ -561,17 +561,11 @@ def embed_modalities(
         lengths = [modality_values[n].shape[0] for n in active]
         has_tokens = lengths[0] > 0
         group_idx = torch.cat([index_for(n) for n in active], dim=0)
-        if has_tokens and check_col0:
-            col0 = (
-                torch.stack([modality_masks[n][:, 0] for n in active]).any()
-                if modality_masks is not None
-                else (group_idx % input_ids.shape[1] == 0).any()
+        if has_tokens and check_col0 and (group_idx % input_ids.shape[1] == 0).any():
+            raise ValueError(
+                f"photon group '{group}' token at sequence position 0 has no "
+                "preceding token to query it from (missing <|bos|>?)"
             )
-            if col0:
-                raise ValueError(
-                    f"photon group '{group}' token at sequence position 0 has no "
-                    "preceding token to query it from (missing <|bos|>?)"
-                )
         boxes_g = torch.cat([modality_positions[n] for n in active], dim=0)
         vals_g = torch.cat(
             [
