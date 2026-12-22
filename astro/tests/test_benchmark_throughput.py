@@ -183,12 +183,9 @@ def test_flop_capture_undoes_world_size_and_records_model_costs(monkeypatch):
     }
 
 
-def test_capture_reports_actual_catalog_policy(monkeypatch):
-    spec = {"catalogs": [{"name": "sdss", "repo": "offline/sdss"}], "min_catalogs": 1}
-    dataset = SimpleNamespace(
-        catalog_stream=SimpleNamespace(spec=spec),
-        config=SimpleNamespace(modalities=[{"name": "custom_mode"}]),
-    )
+def test_capture_reports_actual_catalog_policy(baseline, monkeypatch):
+    spec = copy.deepcopy(baseline["data_stages"][0]["data"]["dataset"]["catalog_stream"])
+    spec.pop("how", None)
     fake_torch = SimpleNamespace(
         __version__="test", version=SimpleNamespace(cuda=None),
         cuda=SimpleNamespace(current_device=lambda: 0, get_device_properties=lambda _: SimpleNamespace(
@@ -196,14 +193,23 @@ def test_capture_reports_actual_catalog_policy(monkeypatch):
         )),
     )
     trainer = SimpleNamespace(
-        config=SimpleNamespace(model=SimpleNamespace(init_method=object())),
+        config=SimpleNamespace(
+            model=SimpleNamespace(init_method=object()),
+            data_stages=[SimpleNamespace(data=SimpleNamespace(
+                dataset=SimpleNamespace(catalog_stream=spec),
+                num_loading_workers=2,
+            ))],
+        ),
+        model_config=SimpleNamespace(modalities=baseline["model"]["model_config"]["modalities"]),
         init_checkpoint_path=None,
     )
     monkeypatch.setattr(bench, "capture_flop_estimate", lambda _: {})
     monkeypatch.setattr(bench, "nic_link_speeds", dict)
     monkeypatch.setattr(bench, "revision", lambda _: {})
-    context = bench.capture_context(fake_torch, trainer, SimpleNamespace(dataset=dataset, num_workers=0))
+    context = bench.capture_context(fake_torch, trainer)
     report = context["loader"]
-    assert report["modalities"] == dataset.config.modalities
-    assert report["catalog_stream"] == spec
+    assert context["num_loading_workers"] == 2
+    assert report["modalities"] == baseline["model"]["model_config"]["modalities"]
+    assert report["catalog_stream"]["min_catalogs"] == 3
+    assert report["catalog_stream"]["how"] == "outer"
     assert not {"legacy_catalog", "legacy_columns", "desi_catalog", "desi_columns"} & report.keys()
