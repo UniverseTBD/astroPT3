@@ -211,11 +211,12 @@ tensors).
 - **TP**: the transformer body shards as upstream. The tiny modality
   encoders/decoders/position-embedders stay **replicated** across TP ranks,
   riding nanotron's stock tied-parameter mechanism
-  (`mark_unsharded_params_as_tied_across_tp`, `reduce_op=None` — identical
-  inputs give identical grads by construction; `scripts/tp2_grad_check.py`
-  asserts this). This is why **`tp_mode: ALL_REDUCE` is asserted by the
-  model**: REDUCE_SCATTER would shard the hidden stream over the sequence
-  and break replication.
+  (`mark_unsharded_params_as_tied_across_tp`, `reduce_op=AVG` when `TP > 1`
+  so nondeterministic GPU backwards cannot drift replicated weights, and
+  `reduce_op=None` at `TP = 1`; `scripts/tp2_grad_check.py` asserts this).
+  This is why **`tp_mode: ALL_REDUCE` is asserted by the model**:
+  REDUCE_SCATTER would shard the hidden stream over the sequence and break
+  replication.
 - **DP + ZeRO-1**: standard data parallelism with optimizer-state sharding.
   Note that the flattened modality tensors have *different shapes on each DP
   rank* (different objects → different patch counts), which is why
