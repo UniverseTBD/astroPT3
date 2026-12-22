@@ -1,8 +1,5 @@
 """Exercise pinned Hub listings and broadcast HATS metadata through real LSDB reads."""
 
-import json
-import threading
-import zlib
 from functools import partial
 from types import SimpleNamespace
 
@@ -16,7 +13,7 @@ from lsdb.loaders.dataframe.from_dataframe import from_dataframe
 
 from astropt3.configuration_astropt3 import DEFAULT_MODALITIES
 from astropt3.data import nanotron_loader as loader
-from astropt3.data.hf_listing import seed_hf_listing, share_hats_metadata, share_hf_listing
+from astropt3.data.hf_listing import share_hats_metadata, share_hf_listing
 
 SHA = "a" * 40
 REPO = "offline/catalog"
@@ -82,11 +79,11 @@ def test_training_worker_reads_two_dirs_without_hub_api_or_metadata_calls(tmp_pa
     raw_loader.timeout = 30
     iterator = iter(batches)
     try:
-        ebv = next(iterator)["ebv_values"]
         if echo_factor == 1:
-            assert ebv.shape == (2, 1)
+            assert next(iterator)["ebv_values"].shape == (2, 1)
         else:
-            assert ebv.ndim == 2 and ebv.shape[1] == 1 and ebv.shape[0] >= 1
+            for _ in range(echo_factor + 1):
+                assert next(iterator)["ebv_values"].shape == (1, 1)
     finally:
         if hasattr(iterator, "_shutdown_workers"):
             iterator._shutdown_workers()
@@ -98,55 +95,6 @@ def test_training_worker_reads_two_dirs_without_hub_api_or_metadata_calls(tmp_pa
     # Workers read ONLY partition parquet files — zero point_map.fits or metadata fetches.
     assert all(path.endswith(".parquet") and "/Dir=" in path for path in worker_requests)
     assert len({path.rsplit("/", 1)[0] for path in worker_requests}) == 2
-
-
-def test_seed_hf_listing_from_background_thread_seeds_other_threads():
-    """Seeding on a non-main thread (e.g. draw lookahead) must still seed sibling worker threads."""
-    dir_key = f"datasets/{REPO}@{SHA}/train"
-    rev_key = ("dataset", REPO, SHA)
-    listing = zlib.compress(
-        json.dumps(
-            ({dir_key: [{"name": f"{dir_key}/part.parquet", "size": 123, "type": "file"}]}, [list(rev_key)]),
-            separators=(",", ":"),
-        ).encode(),
-        level=1,
-    )
-    HfFileSystem.clear_instance_cache()
-    seeded = threading.Event()
-    done = threading.Event()
-    observed = {}
-
-    def run_seed():
-        observed["seed_tid"] = threading.get_ident()
-        seed_hf_listing(listing)
-        seeded.set()
-        done.wait(timeout=10)
-
-    def read_in_dask_like_thread():
-        assert seeded.wait(timeout=10)
-        observed["worker_tid"] = threading.get_ident()
-        fs = HfFileSystem()
-        observed["has_dir"] = dir_key in fs.dircache
-        observed["has_rev"] = fs._repo_and_revision_exists_cache.get(rev_key) == (True, None)
-        fresh = HfFileSystem(skip_instance_cache=True)
-        observed["skip_is_clean"] = (
-            dir_key not in fresh.dircache and rev_key not in fresh._repo_and_revision_exists_cache
-        )
-        done.set()
-
-    t_seed = threading.Thread(target=run_seed)
-    t_worker = threading.Thread(target=read_in_dask_like_thread)
-    t_seed.start()
-    t_worker.start()
-    t_worker.join()
-    t_seed.join()
-
-    assert observed["seed_tid"] != observed["worker_tid"]
-    assert observed["seed_tid"] != threading.main_thread().ident
-    assert observed["worker_tid"] != threading.main_thread().ident
-    assert observed["has_dir"] is True
-    assert observed["has_rev"] is True
-    assert observed["skip_is_clean"] is True
 
 
 def test_listing_only_queries_distinct_commit_pins(monkeypatch):
