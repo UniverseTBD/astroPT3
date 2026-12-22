@@ -371,24 +371,27 @@ def test_configured_loader_preserves_alignment_across_echoes(recipe, offline):
             assert flat["input_ids"].device.type == "cpu"
             for name in NORTH_BANDS | HSC_BANDS:
                 assert flat[f"{name}_values"].shape == (144, 64)
+            flat_ids = flat["input_ids"].reshape(-1)
             by_placeholder: dict[int, torch.Tensor] = {}
             for modality in config.modalities:
                 name = modality["name"]
-                mask = flat[f"{name}_mask"]
+                indices = flat[f"{name}_indices"]
                 placeholder = modality["token_ids"][1]
-                assert (flat["input_ids"][mask] == placeholder).all()
+                assert (flat_ids[indices] == placeholder).all()
+                mask = torch.zeros_like(flat_ids, dtype=torch.bool)
+                mask[indices] = True
                 prev = by_placeholder.get(placeholder)
                 if prev is not None:
                     assert not (prev & mask).any()
                     by_placeholder[placeholder] = prev | mask
                 else:
-                    by_placeholder[placeholder] = mask.clone()
-                assert int(mask.sum()) == len(expected.values[name])
+                    by_placeholder[placeholder] = mask
+                assert indices.numel() == len(expected.values[name])
                 torch.testing.assert_close(flat[f"{name}_values"], expected.values[name])
                 torch.testing.assert_close(flat[f"{name}_positions"], expected.positions[name])
                 assert torch.isfinite(flat[f"{name}_values"]).all()
             for placeholder, union_mask in by_placeholder.items():
-                assert torch.equal(union_mask, flat["input_ids"] == placeholder)
+                assert torch.equal(union_mask, flat_ids == placeholder)
     assert offline.closed == ["client", "cluster"]
 
 
@@ -517,8 +520,8 @@ def test_stream_retains_matched_and_unpaired_records(recipe, offline):
         expected = patchify_image(torch.asinh(plane[None] * factor / 0.01), 8)
         torch.testing.assert_close(antispiralise(sequences[-1].values[name]), expected)
         assert flat[f"{name}_values"].shape == (288, 64)
-        assert int(flat[f"{name}_mask"].sum()) == 288
-    assert all(flat[f"{name}_mask"].any() for name in config.modality_registry().names())
+        assert flat[f"{name}_indices"].numel() == 288
+    assert all(flat[f"{name}_indices"].numel() > 0 for name in config.modality_registry().names())
     assert offline.closed == ["client", "cluster"]
 
 

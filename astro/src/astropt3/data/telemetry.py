@@ -206,8 +206,18 @@ def observe_micro_batch(flat: dict, wait_s: float, *, echo_index=0, echo_factor=
             for key, count in anchor_batch.items():
                 totals[key] += count
     for key, value in flat.items():
-        if key.endswith("_mask"):
+        if key.endswith("_indices"):
+            name = key[: -len("_indices")]
+            # pi-lens-ignore: unchecked-throwing-call-python
+            count = int(value.numel())
+            if count:
+                for prefix in prefixes:
+                    totals = _counters[f"{prefix}loss_tokens"]
+                    totals[name] = totals.get(name, 0) + count
+        elif key.endswith("_mask"):
             name = key[: -len("_mask")]
+            if f"{name}_indices" in flat:
+                continue
             # pi-lens-ignore: unchecked-throwing-call-python
             count = int(value.sum().item())
             if count:

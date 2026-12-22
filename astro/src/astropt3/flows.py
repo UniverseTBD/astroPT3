@@ -180,13 +180,23 @@ class JetFormerFlow(nn.Module):
         if min(lengths) == max(lengths):
             z = work.reshape(len(lengths), lengths[0], self.dim)
             pos = positions.reshape(len(lengths), lengths[0], *positions.shape[1:])
-            valid = None
+            valid_idx = None
             allowed_keys = None
         else:
             z = pad_sequence(work.split(lengths), batch_first=True)
             pos = pad_sequence(positions.split(lengths), batch_first=True)
-            valid = torch.arange(z.shape[1], device=z.device)[None, :] < counts[:, None]
+            width = z.shape[1]
+            valid = torch.arange(width, device=z.device)[None, :] < counts[:, None]
             allowed_keys = valid[:, None, None, :]
+            row_starts = counts.cumsum(0) - counts
+            row_ids = torch.repeat_interleave(
+                torch.arange(len(lengths), device=z.device), counts, output_size=len(values)
+            )
+            valid_idx = (
+                torch.arange(len(values), device=z.device)
+                + row_ids * width
+                - row_starts.index_select(0, row_ids)
+            )
         logdet = z.new_zeros(z.shape[:-1])
         blocks = reversed(self.blocks) if reverse else self.blocks
         use_checkpoint = self.checkpoint_couplings and self.training and torch.is_grad_enabled()
@@ -199,6 +209,6 @@ class JetFormerFlow(nn.Module):
             else:
                 z, ld = block(z, pos, allowed_keys, reverse)
             logdet = logdet + ld
-        if valid is None:
+        if valid_idx is None:
             return z.reshape(-1, self.dim), logdet.reshape(-1)
-        return z[valid], logdet[valid]
+        return z.reshape(-1, self.dim).index_select(0, valid_idx), logdet.reshape(-1).index_select(0, valid_idx)

@@ -447,15 +447,20 @@ def test_echo_rejects_overlapping_masks_and_preserves_empty_4d_positions():
     assert partial["sdss_spectra_positions"].shape == (0, BOX_DIM)
     assert len(list(echo_draw([base, partial], cfg, echo_factor=2, seed=5))) == 4
 
-    for target_key in ("legacy_north_r_mask", "Z_mask"):
+    for target_key in ("legacy_north_r_indices", "Z_indices"):
         corrupt = {**base, target_key: base[target_key].clone()}
-        pos = base["legacy_north_g_mask"].nonzero(as_tuple=False)[1]
-        corrupt[target_key][pos[0], pos[1]] = True
+        corrupt[target_key][0] = base["legacy_north_g_indices"][1]
         with pytest.raises(ValueError, match="one contiguous span"):
             list(echo_draw([corrupt], cfg, echo_factor=2, seed=5))
 
+    col0 = {**base, "Z_indices": torch.zeros_like(base["Z_indices"])}
+    with pytest.raises(ValueError, match="sequence position 0"):
+        list(echo_draw([col0], cfg, echo_factor=2, seed=5))
+
 
 def test_keep_empty_in_graph_connects_all_params_on_partial_and_empty_photon_groups():
+    from torch.profiler import ProfilerActivity, profile
+
     torch.manual_seed(29)
     cfg = _tiny_4d_config()
     model = _activate_flows(AstroPT3Model(cfg)).train()
@@ -466,20 +471,26 @@ def test_keep_empty_in_graph_connects_all_params_on_partial_and_empty_photon_gro
     rgb_only = {k: v for k, v in _make_multiband_record(3).items() if k in ("object_id", "galaxy_image", "Z", "ZWARN")}
     img_only = {k: v for k, v in _make_multiband_record(4).items() if k not in ("spectrum", "spectrum_sdss")}
     spec_only = {k: v for k, v in _make_multiband_record(5).items() if k in ("object_id", "spectrum")}
-    for rec in (rgb_only, img_only, spec_only):
+    # Include a ragged dual-spectrum batch (DESI + SDSS) to verify zero aten::nonzero in JetFormerFlow unpad too.
+    ragged = _make_multiband_record(6)
+    for rec in (rgb_only, img_only, spec_only, ragged):
         flat = flatten_packed_batch(collator.collate_rows([[seq.build(rec)]]), cfg, 3200)
         model.zero_grad(set_to_none=True)
-        out, _, _ = embed_modalities(
-            model,
-            model.model.embed_tokens(flat["input_ids"]),
-            flat["input_ids"],
-            flat["position_ids"],
-            {n: flat[f"{n}_values"] for n in names},
-            {n: flat[f"{n}_mask"] for n in names},
-            {n: flat[f"{n}_positions"] for n in names},
-            keep_empty_in_graph=True,
-        )
-        out.sum().backward()
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            out, _, _ = embed_modalities(
+                model,
+                model.model.embed_tokens(flat["input_ids"]),
+                flat["input_ids"],
+                flat["position_ids"],
+                {n: flat[f"{n}_values"] for n in names},
+                None,
+                {n: flat[f"{n}_positions"] for n in names},
+                modality_indices={n: flat[f"{n}_indices"] for n in names},
+                keep_empty_in_graph=True,
+            )
+            out.sum().backward()
+        nonzero_calls = sum(e.count for e in prof.key_averages() if "nonzero" in e.key)
+        assert nonzero_calls == 0, f"expected 0 aten::nonzero calls in embed_modalities, got {nonzero_calls}"
         for prefix, mod in (
             ("box_embedder", model.box_embedder),
             ("encoders", model.encoders),

@@ -126,11 +126,12 @@ def test_draw_schedule_counts_first_exposures_and_keeps_payloads(tiny_config, re
             changed |= not torch.equal(batch["input_ids"], base["input_ids"])
         uses[batch_index] += 1
         for key in base:
-            if key == "position_ids" or key.endswith(("_values", "_positions")):
+            if key in ("position_ids", "cu_seqlens") or key.endswith(("_values", "_positions")):
                 assert torch.equal(batch[key], base[key]), key
         for name in tiny_config.modality_registry().names():
             placeholder = tiny_config.modality_registry().get_config(name).token_ids[1]
-            assert torch.equal(batch[f"{name}_mask"], batch["input_ids"] == placeholder)
+            expected_idx = (batch["input_ids"] == placeholder).reshape(-1).nonzero(as_tuple=True)[0]
+            assert torch.equal(batch[f"{name}_indices"], expected_idx)
     assert changed, "the chosen multimodal replays should redraw span order"
     for base, snapshot in zip(bases, snapshots, strict=True):
         assert ECHO_METADATA not in base
@@ -327,7 +328,7 @@ def test_draw_lookahead_runs_real_local_cluster_on_background_thread(monkeypatch
     with closing(iter(dataset)) as iterator:
         batches = [next(iterator) for _ in range(3)]
     assert [batch[ECHO_METADATA] for batch in batches] == [(0, 2), (1, 2), (0, 2)]
-    assert all(batch["ebv_mask"].any() for batch in batches)
+    assert all(batch["ebv_indices"].numel() > 0 for batch in batches)
     assert not any(t.name == "astropt3-draw-prefetch" and t.is_alive() for t in threading.enumerate())
 
 
@@ -478,8 +479,8 @@ def test_empty_and_tiny_draws_emit_only_nonempty_padded_tails(tiny_config, recor
         assert int((batch["input_ids"] == BOS_ID).sum()) == 1
         assert (batch["input_ids"][1] == PAD_ID).all()
         assert (batch["position_ids"][1] == 0).all()
-    assert sum(bool(batch["legacy_north_g_mask"].any()) for batch in batches) == 2
-    assert sum(bool(batch["spectra_mask"].any()) for batch in batches) == 2
+    assert sum(batch["legacy_north_g_indices"].numel() > 0 for batch in batches) == 2
+    assert sum(batch["spectra_indices"].numel() > 0 for batch in batches) == 2
     assert list(FiniteDraws(
         tiny_config, 2, 200, catalog_stream=TINY_CATALOG_STREAM, draws=[[], []], echo_factor=3
     )) == []
@@ -537,7 +538,7 @@ def test_worker_metadata_is_stripped_with_telemetry_off_or_on(
         assert record["tokens_total"] == 271
         assert record["tokens_nonpad"] == int((batch["input_ids"] != PAD_ID).sum())
         assert record["rows"] == 1
-        anchor = "south" if batch["spectra_mask"].any() else "north"
+        anchor = "south" if batch["spectra_indices"].numel() else "north"
         assert record["anchor_counts"] == {anchor: {"objects": 1, "tokens_nonpad": record["tokens_nonpad"]}}
         assert record["fresh_anchor_counts"] == (record["anchor_counts"] if index == 0 else {})
         assert record["replayed_anchor_counts"] == (record["anchor_counts"] if index else {})
@@ -545,9 +546,9 @@ def test_worker_metadata_is_stripped_with_telemetry_off_or_on(
         for prefix, include in (("fresh", index == 0), ("replayed", index > 0)):
             for field in ("micro_batches", "tokens_nonpad", "rows"):
                 assert record[f"{prefix}_{field}"] == (record[field] if include else 0)
-            for field, suffix in (("loss_tokens", "_mask"), ("target_values", "_values")):
+            for field, suffix in (("loss_tokens", "_indices"), ("target_values", "_values")):
                 counts = {
-                    name.removesuffix(suffix): int(value.sum()) if suffix == "_mask" else value.numel()
+                    name.removesuffix(suffix): value.numel()
                     for name, value in batch.items() if name.endswith(suffix) and value.numel()
                 }
                 counts = {name: count for name, count in counts.items() if count}

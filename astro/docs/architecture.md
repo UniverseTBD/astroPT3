@@ -197,8 +197,9 @@ completed training or scientific scaling study at every size.
 
 The design rule that keeps this manageable: **all modality/packing logic
 lives in `astro/`**; the fork only consumes flat micro-batch dicts
-(`{m}_values`, `{m}_positions`, `{m}_mask`, `input_ids`, `position_ids` —
-flat because nanotron's device mover only transfers top-level tensors).
+(`{m}_values`, `{m}_positions`, `{m}_indices`, `input_ids`, `position_ids`,
+`cu_seqlens` — flat because nanotron's device mover only transfers top-level
+tensors).
 `nanotron_loader.py` must stay importable without nanotron installed.
 
 ## Parallelism semantics

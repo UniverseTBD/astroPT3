@@ -86,7 +86,7 @@ def test_packed_south_fills_zeros_and_keeps_all_four_bands(tiny_config):
 
     flat = flatten_packed_batch(PackedCollator(config, len(obj))([obj]), config, len(obj))
     assert config.vocab_size == 223 and flat["legacy_north_g_values"].shape == (0, 64)
-    assert not flat["legacy_north_g_mask"].any()
+    assert flat["legacy_north_g_indices"].shape == (0,) and flat["legacy_north_g_indices"].dtype == torch.long
     with torch.no_grad():
         out = AstroPT3Model(config).eval()(**regroup_micro_batch(flat, config.modality_registry().names()))
     assert set(out.modality_losses) == {f"legacy_south_{band}" for band in "griz"}
@@ -122,8 +122,7 @@ def test_south_conversion_and_forward_parity():
     seq_len = 640
     flat = flatten_packed_batch(PackedCollator(hf_config, seq_len)([obj]), hf_config, seq_len)
     flat = {k: v.cuda() for k, v in flat.items()}
-    assert flat["legacy_north_g_mask"].shape == (1, seq_len)
-    assert not flat["legacy_north_g_mask"].any()
+    assert flat["legacy_north_g_indices"].shape == (0,) and flat["legacy_north_g_indices"].dtype == torch.long
     assert flat["legacy_north_g_values"].shape == (0, 64)
     assert flat["legacy_north_g_positions"].shape == (0, BOX_DIM)
     with torch.no_grad():

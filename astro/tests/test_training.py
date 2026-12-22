@@ -240,10 +240,10 @@ def test_spawned_worker_includes_hsc(monkeypatch, default_recipe):
         batch = next(iterator)
         assert batch["input_ids"].shape == (1, 1536)
         for band in "grizy":
-            mask = batch[f"hsc_{band}_mask"]
+            indices = batch[f"hsc_{band}_indices"]
             assert batch[f"hsc_{band}_values"].shape == (144, 64)
-            assert int(mask.sum()) == 144
-            assert (batch["input_ids"][mask] == 221).all()
+            assert indices.shape == (144,) and indices.dtype == torch.long
+            assert (batch["input_ids"].reshape(-1)[indices] == 221).all()
         assert all(
             torch.isfinite(value).all()
             for key, value in batch.items()
@@ -665,34 +665,42 @@ def test_echo_shuffle_preserves_multi_object_rows_and_patch_alignment(echo_batch
     before = {key: value.clone() for key, value in batch.items()}
     changed = False
     for echoed in echo_loader([batch], config, echo_factor=3, seed=42):
+        seq_len = echoed["input_ids"].shape[1]
+        flat_ids = echoed["input_ids"].reshape(-1)
         by_placeholder: dict[int, torch.Tensor] = {}
         for name in config.modality_registry().names():
             _, placeholder, _ = config.modality_registry().get_config(name).token_ids
-            mask = echoed[f"{name}_mask"]
-            assert (echoed["input_ids"][mask] == placeholder).all()
+            indices = echoed[f"{name}_indices"]
+            assert (flat_ids[indices] == placeholder).all()
+            mask = torch.zeros_like(flat_ids, dtype=torch.bool)
+            mask[indices] = True
             prev = by_placeholder.get(placeholder)
             if prev is not None:
                 assert not (prev & mask).any()
                 by_placeholder[placeholder] = prev | mask
             else:
-                by_placeholder[placeholder] = mask.clone()
+                by_placeholder[placeholder] = mask
             assert echoed[f"{name}_values"] is batch[f"{name}_values"]
             assert echoed[f"{name}_positions"] is batch[f"{name}_positions"]
         for placeholder, union_mask in by_placeholder.items():
-            assert torch.equal(union_mask, echoed["input_ids"] == placeholder)
+            assert torch.equal(union_mask, flat_ids == placeholder)
         assert echoed["position_ids"] is batch["position_ids"]
+        assert echoed["cu_seqlens"] is batch["cu_seqlens"]
         for r_idx, (old_row, new_row) in enumerate(
             zip(batch["input_ids"].tolist(), echoed["input_ids"].tolist(), strict=True)
         ):
+            row_offset = r_idx * seq_len
             starts = [i for i, token in enumerate(old_row) if token == BOS_ID]
             ends = starts[1:] + [old_row.index(PAD_ID)] if starts else []
             for start, end in zip(starts, ends, strict=True):
                 old_spans, new_spans = {}, {}
+                lo, hi = row_offset + start, row_offset + end
                 for name in config.modality_registry().names():
                     for src, row, spans in ((batch, old_row, old_spans), (echoed, new_row, new_spans)):
-                        positions = src[f"{name}_mask"][r_idx, start:end].nonzero(as_tuple=True)[0]
+                        idx = src[f"{name}_indices"]
+                        positions = idx[(idx >= lo) & (idx < hi)] - row_offset
                         if len(positions):
-                            a, b = start + int(positions[0]) - 1, start + int(positions[-1]) + 1
+                            a, b = int(positions[0]) - 1, int(positions[-1]) + 1
                             spans[name] = row[a:b + 1]
                 assert old_spans == new_spans
                 assert new_row[start] == BOS_ID
