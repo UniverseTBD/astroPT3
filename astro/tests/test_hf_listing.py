@@ -48,7 +48,8 @@ def _install_worker_hub(root, requests, _worker_id):
     set_client_factory(partial(_hub_client, root, requests))
 
 
-def test_training_worker_reads_two_dirs_without_hub_api_or_metadata_calls(tmp_path, monkeypatch):
+@pytest.mark.parametrize("echo_factor", [1, 4])
+def test_training_worker_reads_two_dirs_without_hub_api_or_metadata_calls(tmp_path, monkeypatch, echo_factor):
     root = tmp_path / "repo"
     requests = tmp_path / "requests"
     local = from_dataframe(
@@ -66,20 +67,28 @@ def test_training_worker_reads_two_dirs_without_hub_api_or_metadata_calls(tmp_pa
         patch.setattr(loader.dist, "get_world_size", lambda: 1)
         patch.setattr(_http, "_GLOBAL_CLIENT", client)
         batches = loader.build_astropt3_dataloader(
-            SimpleNamespace(catalog_stream=spec), model, 1, 8, 0, 1, num_workers=1,
+            SimpleNamespace(catalog_stream=spec, echo_factor=echo_factor), model, 1, 8, 0, 1, num_workers=1,
         )
     rank0_requests = requests.read_text().splitlines()
     assert f"/api/datasets/{REPO}/revision/{SHA}" in rank0_requests
     assert f"/api/datasets/{REPO}/tree/{SHA}" in rank0_requests
     assert any("point_map.fits" in path for path in rank0_requests)
     requests.unlink()
-    batches.worker_init_fn = partial(_install_worker_hub, root, requests)
-    batches.timeout = 30
+    raw_loader = getattr(batches, "_loader", batches)
+    raw_loader.worker_init_fn = partial(_install_worker_hub, root, requests)
+    raw_loader.timeout = 30
     iterator = iter(batches)
     try:
-        assert next(iterator)["ebv_values"].shape == (2, 1)
+        if echo_factor == 1:
+            assert next(iterator)["ebv_values"].shape == (2, 1)
+        else:
+            for _ in range(echo_factor + 1):
+                assert next(iterator)["ebv_values"].shape == (1, 1)
     finally:
-        iterator._shutdown_workers()
+        if hasattr(iterator, "_shutdown_workers"):
+            iterator._shutdown_workers()
+        else:
+            iterator.close()
     worker_requests = requests.read_text().splitlines()
     assert worker_requests
     assert all(f"/resolve/{SHA}/" in path for path in worker_requests)

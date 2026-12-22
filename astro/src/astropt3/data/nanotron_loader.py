@@ -23,7 +23,7 @@ import torch.distributed as dist
 from ..configuration_astropt3 import AstroPT3Config
 from ..modalities import BOX_DIM, packed_cu_seqlens, photon_group
 from .echo import echo_draw, validate_echo_factor
-from .hf_listing import share_hats_metadata, share_hf_listing
+from .hf_listing import seed_hf_listing, share_hats_metadata, share_hf_listing
 from .packing import ObjectSequencer, PackedCollator
 from . import telemetry
 from .telemetry import ANCHOR_METADATA, install_byte_probe, instrument, telemetry_dir
@@ -280,6 +280,8 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
 
     def _prefetch_packed_draws(self, worker):
         """Pack the next draw on a background thread while echoing the current one."""
+        # HfFileSystem only copies cached listings to new threads from the main thread's instance.
+        seed_hf_listing(self.catalog_stream.hf_listing)
         ready: queue.Queue[Any] = queue.Queue()
         permits = threading.Semaphore(1)  # 1 lookahead draw beyond the active draw
         stop = threading.Event()
