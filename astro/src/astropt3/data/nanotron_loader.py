@@ -219,8 +219,17 @@ _EXCEPTION_AS_DATA_SUBSCRIPT = re.compile(
 )
 
 
+_RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (httpx.HTTPError, OSError, TimeoutError)
+try:
+    import httpx2  # huggingface_hub >= 2 raises httpx2.HTTPError (not httpx.HTTPError)
+except ImportError:
+    pass
+else:
+    _RETRYABLE_ERRORS = (*_RETRYABLE_ERRORS, httpx2.HTTPError)
+
+
 def _retryable(error: Exception) -> bool:
-    if isinstance(error, (httpx.HTTPError, OSError, TimeoutError)):
+    if isinstance(error, _RETRYABLE_ERRORS):
         return True
     if isinstance(error, RuntimeError) and "client has been closed" in str(error):
         return True

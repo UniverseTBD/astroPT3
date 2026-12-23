@@ -319,6 +319,8 @@ def test_resolved_url_cache_reuses_signed_cdn_strips_auth_and_recovers_on_403(mo
             return _Resp(state["cdn_v1_status"], cdn_v1, history=[], content=b"cdn1")
         if url == cdn_v2:
             assert not any(k.lower() == "authorization" for k in headers)
+            if err := state.get("cdn_v2_raise"):
+                raise err
             return _Resp(206, cdn_v2, history=[], content=b"cdn2")
         raise AssertionError(f"Unexpected URL: {url}")
 
@@ -345,6 +347,17 @@ def test_resolved_url_cache_reuses_signed_cdn_strips_auth_and_recovers_on_403(mo
     calls.clear()
     assert hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs).content == b"cdn2"
     assert [u for u, _ in calls] == [cdn_v2]
+
+    # 3b) Transport/timeout exception on cached CDN evicts cache so next call re-resolves via Hub.
+    calls.clear()
+    state["cdn_v2_raise"] = TimeoutError("read timed out")
+    with pytest.raises(TimeoutError, match="read timed out"):
+        hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs)
+    assert [u for u, _ in calls] == [cdn_v2]
+    calls.clear()
+    state["cdn_v2_raise"] = None
+    assert hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs).content == b"hub"
+    assert [u for u, _ in calls] == [pinned_url]
 
     # 4) Mutable refs (@main) and near-expiry signatures are never cached.
     calls.clear()
