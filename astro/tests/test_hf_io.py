@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -21,12 +22,14 @@ from pandas.testing import assert_frame_equal
 
 from astropt3.data import hf_io
 from astropt3.data.hf_io import (
+    DEFAULT_HF_DOWNLOAD_TIMEOUT,
     _CoalescedReadUnsupported,
     _read_coalesced_parquet_to_nestedframe,
     disable_hf_cat_readahead,
     enable_hf_coalesced_parquet_reads,
     enable_hf_concurrent_ranges,
     enable_hf_resolved_url_cache,
+    set_default_hf_download_timeout,
 )
 
 
@@ -83,11 +86,15 @@ def test_disable_hf_cat_readahead_fetches_exact_range(monkeypatch):
 
 
 def test_concurrent_cat_ranges_and_chunked_fetch_range(monkeypatch):
+    import huggingface_hub.constants as hf_constants
+
     orig_cat_file = getattr(HfFileSystem.cat_file, "__wrapped__", HfFileSystem.cat_file)
     orig_cat_ranges = getattr(HfFileSystem.cat_ranges, "__wrapped__", HfFileSystem.cat_ranges)
     orig_fetch = HfFileSystemFile._fetch_range
     monkeypatch.setattr(HfFileSystem, "cat_file", orig_cat_file)
     monkeypatch.setattr(HfFileSystem, "cat_ranges", orig_cat_ranges)
+    monkeypatch.delenv("HF_HUB_DOWNLOAD_TIMEOUT", raising=False)
+    monkeypatch.setattr(hf_constants, "HF_HUB_DOWNLOAD_TIMEOUT", 10)
 
     payload = bytes(range(256)) * 4096  # 1 MiB
     calls: list[tuple[int, int]] = []
@@ -108,6 +115,7 @@ def test_concurrent_cat_ranges_and_chunked_fetch_range(monkeypatch):
 
     monkeypatch.setattr(HfFileSystemFile, "_fetch_range", fake_base_fetch)
     enable_hf_concurrent_ranges(chunk_bytes=256 * 1024)
+    assert hf_constants.HF_HUB_DOWNLOAD_TIMEOUT == DEFAULT_HF_DOWNLOAD_TIMEOUT
 
     # 1) Large single _fetch_range splits into 4 concurrent 256 KiB sub-ranges.
     dummy_file = object.__new__(HfFileSystemFile)
@@ -374,3 +382,28 @@ def test_resolved_url_cache_reuses_signed_cdn_strips_auth_and_recovers_on_403(mo
 
     hf_io._url_cache.clear()
     monkeypatch.setattr(hf_fs_mod, "http_backoff", orig_backoff)
+
+
+def test_set_default_hf_download_timeout_respects_caller_override(monkeypatch):
+    import huggingface_hub.constants as hf_constants
+
+    monkeypatch.delenv("HF_HUB_DOWNLOAD_TIMEOUT", raising=False)
+    monkeypatch.setattr(hf_constants, "HF_HUB_DOWNLOAD_TIMEOUT", 10)
+
+    set_default_hf_download_timeout()
+    assert os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] == str(DEFAULT_HF_DOWNLOAD_TIMEOUT)
+    assert hf_constants.HF_HUB_DOWNLOAD_TIMEOUT == DEFAULT_HF_DOWNLOAD_TIMEOUT == 60
+
+    # Empty env string behaves like unset.
+    monkeypatch.setenv("HF_HUB_DOWNLOAD_TIMEOUT", "")
+    monkeypatch.setattr(hf_constants, "HF_HUB_DOWNLOAD_TIMEOUT", 10)
+    set_default_hf_download_timeout()
+    assert os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] == "60"
+    assert hf_constants.HF_HUB_DOWNLOAD_TIMEOUT == 60
+
+    # Explicit caller override is preserved.
+    monkeypatch.setenv("HF_HUB_DOWNLOAD_TIMEOUT", "120")
+    monkeypatch.setattr(hf_constants, "HF_HUB_DOWNLOAD_TIMEOUT", 120)
+    set_default_hf_download_timeout()
+    assert os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] == "120"
+    assert hf_constants.HF_HUB_DOWNLOAD_TIMEOUT == 120
