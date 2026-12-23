@@ -306,11 +306,26 @@ def test_decoder_never_bool_checks_nested_image_scalar():
     assert image["flux"].shape == (3, 160, 160)
 
 
-@pytest.mark.parametrize("error", [
+_TRANSIENT_ERRORS: list[Exception] = [
     OSError("simulated storage blip"),
     TypeError("can't concat HfHubHTTPError to bytes"),
     TypeError("'HfHubHTTPError' object is not subscriptable"),
-])
+]
+try:
+    import httpx as _httpx
+except ImportError:
+    pass
+else:
+    _TRANSIENT_ERRORS.append(_httpx.ReadTimeout("simulated httpx timeout"))
+try:
+    import httpx2 as _httpx2
+except ImportError:
+    pass
+else:
+    _TRANSIENT_ERRORS.append(_httpx2.ReadTimeout("simulated httpx2 timeout"))
+
+
+@pytest.mark.parametrize("error", _TRANSIENT_ERRORS)
 def test_transient_error_reopens_configured_stream(tiny_config, fake_lsdb, error):
     frame = _frame()
 

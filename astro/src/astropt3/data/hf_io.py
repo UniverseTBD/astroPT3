@@ -178,7 +178,11 @@ def enable_hf_resolved_url_cache() -> None:
             cdn_kwargs = dict(kwargs)
             if "headers" in cdn_kwargs:
                 cdn_kwargs["headers"] = _strip_auth(cdn_kwargs["headers"])
-            resp = current(method, cached, *args, **cdn_kwargs)
+            try:
+                resp = current(method, cached, *args, **cdn_kwargs)
+            except Exception:
+                _evict_cached_cdn_url(url, cached)
+                raise
             if resp.status_code not in _CDN_STALE_STATUSES:
                 return resp
             _evict_cached_cdn_url(url, cached)
