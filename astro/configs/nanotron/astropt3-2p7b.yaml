@@ -1,10 +1,10 @@
 # AstroPT3 2.7B multimodal pretraining (alpha-2 ladder #113; recipe: 64 GPUs,
-# TP=2, DP=32, ZeRO-1 — see astro/EXPERIMENTS.md Part I parallelism table).
+# TP=1, DP=64, ZeRO-1 — see astro/EXPERIMENTS.md Part I parallelism table).
 #
 #   sbatch --nodes=8 astro/scripts/launch_slurm.sbatch \
 #       astro/configs/nanotron/astropt3-2p7b.yaml
 #
-# GBS = dp(32) x mbs(4) x acc(4) x seq(4096) = 2.10M tokens/step.
+# GBS = dp(64) x mbs(4) x acc(2) x seq(4096) = 2.10M tokens/step.
 # Dry-run 100 steps at the target topology first (see the sbatch header).
 # For a smaller box, scale `parallelism.dp` down and
 # `batch_accumulation_per_replica` up to keep GBS.
@@ -439,15 +439,15 @@ model:
     _fused_rotary_emb: true
     log_attn_probs: false
 parallelism:
-  dp: 32
+  dp: 64
   pp: 1 # PP=1 everywhere by design
-  tp: 2 # inside the NVLink node only
+  tp: 1 # fits 96 GiB GH200 without TP (~1.68x faster than TP=2 with #152)
   context_parallel_size: 1
   expert_parallel_size: 1
   pp_engine: 1f1b
   tp_mode: ALL_REDUCE # required: modality modules are TP-replicated
   tp_linear_async_communication: false
-  # 1.26x faster compute on GH200 at mbs=4, ga=4 (~63.5 GiB/GPU at DP=32 ZeRO-1; ~70 GiB at DP=2).
+  # No recompute (~84 GiB resv projected at DP=64 ZeRO-1, 91.9 GiB at DP=4); set recompute_num_layers: 4 on 80 GB GPUs.
   recompute_layer: false
 data_stages:
   - name: multimodal
@@ -598,8 +598,8 @@ data_stages:
           partitions_per_chunk: 4
           worker_memory_limit: 64GiB
       seed: 42
-      # Cap at 4 for TP=2 (8 workers/node on 4-GPU boxes; avoids 48h host RAM creep).
-      num_loading_workers: 4
+      # Cap at 2 for TP=1 (8 workers/node on 4-GPU boxes; avoids 48h host RAM creep).
+      num_loading_workers: 2
 optimizer:
   accumulate_grad_in_fp32: true
   clip_grad: 1.0
@@ -627,7 +627,7 @@ tokens:
   sequence_length: 4096
   train_steps: 100000 # 209.7B padded slots (~167B non-pad @ ~80% fill; ~1 fresh DR11 mc=3 pass at echo=4)
   micro_batch_size: 4
-  batch_accumulation_per_replica: 4
+  batch_accumulation_per_replica: 2
   val_check_interval: 100
   validation_objects: 1024
   limit_val_batches: 0 # eval never runs in the trainer (ADR 0015 defers
