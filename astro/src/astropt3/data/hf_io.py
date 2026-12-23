@@ -14,6 +14,7 @@ from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
 import fsspec.parquet
+import huggingface_hub.constants as hf_constants
 import huggingface_hub.hf_file_system as hf_fs_mod
 import nested_pandas as npd
 import pyarrow as pa
@@ -28,6 +29,8 @@ from huggingface_hub.hf_file_system import HfFileSystemFile
 RANGE_CHUNK_BYTES = 32 * 1024 * 1024
 MAX_CAT_RANGE_WORKERS = 4
 MAX_CHUNK_WORKERS = 8
+# huggingface_hub defaults to 10s, which aborts tail-latency CDN range reads under multi-node load.
+DEFAULT_HF_DOWNLOAD_TIMEOUT = 60
 
 _FOOTER_SAMPLE_BYTES = 256_000
 _PREFETCH_MAX_GAP = 64_000
@@ -70,6 +73,13 @@ def _pools() -> tuple[ThreadPoolExecutor, ThreadPoolExecutor]:
             )
             _pool_pid = pid
         return _cat_pool, _chunk_pool
+
+
+def set_default_hf_download_timeout(timeout: int = DEFAULT_HF_DOWNLOAD_TIMEOUT) -> None:
+    """Raise huggingface_hub's 10s default download timeout unless the caller set one."""
+    if not os.environ.get("HF_HUB_DOWNLOAD_TIMEOUT", "").strip():
+        os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = str(timeout)
+        hf_constants.HF_HUB_DOWNLOAD_TIMEOUT = timeout
 
 
 def disable_hf_cat_readahead() -> None:
@@ -211,6 +221,7 @@ def enable_hf_concurrent_ranges(
     ``pyarrow.parquet.ParquetFile`` reads (which call ``HfFileSystemFile._fetch_range``).
     Preserves exact byte accounting when combined with ``telemetry.install_byte_probe``.
     """
+    set_default_hf_download_timeout()
     disable_hf_cat_readahead()
     enable_hf_resolved_url_cache()
 
