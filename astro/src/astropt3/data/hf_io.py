@@ -5,12 +5,17 @@ from __future__ import annotations
 import io
 import math
 import os
+import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from threading import Lock
 from typing import cast
+from urllib.parse import parse_qs, urlsplit
 
 import fsspec.parquet
+import huggingface_hub.constants as hf_constants
+import huggingface_hub.hf_file_system as hf_fs_mod
 import nested_pandas as npd
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -24,15 +29,28 @@ from huggingface_hub.hf_file_system import HfFileSystemFile
 RANGE_CHUNK_BYTES = 32 * 1024 * 1024
 MAX_CAT_RANGE_WORKERS = 4
 MAX_CHUNK_WORKERS = 8
+# huggingface_hub defaults to 10s, which aborts tail-latency CDN range reads under multi-node load.
+DEFAULT_HF_DOWNLOAD_TIMEOUT = 60
 
 _FOOTER_SAMPLE_BYTES = 256_000
 _PREFETCH_MAX_GAP = 64_000
 _PREFETCH_MAX_BLOCK = 32_000_000
 
+_PINNED_RESOLVE_RE = re.compile(r"/resolve/[0-9a-fA-F]{40}/")
+_URL_CACHE_MAX = 2048
+_URL_CACHE_MAX_TTL_S = 1800.0
+_URL_CACHE_DEFAULT_TTL_S = 600.0
+_URL_EXPIRY_MARGIN_S = 120.0
+_CDN_STALE_STATUSES = (401, 403, 404, 410)
+
 _pool_lock = Lock()
 _pool_pid: int | None = None
 _cat_pool: ThreadPoolExecutor | None = None
 _chunk_pool: ThreadPoolExecutor | None = None
+
+_url_cache_lock = Lock()
+_url_cache_pid: int | None = None
+_url_cache: dict[str, tuple[str, float]] = {}
 
 
 def _pools() -> tuple[ThreadPoolExecutor, ThreadPoolExecutor]:
@@ -55,6 +73,13 @@ def _pools() -> tuple[ThreadPoolExecutor, ThreadPoolExecutor]:
             )
             _pool_pid = pid
         return _cat_pool, _chunk_pool
+
+
+def set_default_hf_download_timeout(timeout: int = DEFAULT_HF_DOWNLOAD_TIMEOUT) -> None:
+    """Raise huggingface_hub's 10s default download timeout unless the caller set one."""
+    if not os.environ.get("HF_HUB_DOWNLOAD_TIMEOUT", "").strip():
+        os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = str(timeout)
+        hf_constants.HF_HUB_DOWNLOAD_TIMEOUT = timeout
 
 
 def disable_hf_cat_readahead() -> None:
@@ -81,6 +106,112 @@ def disable_hf_cat_readahead() -> None:
     HfFileSystem.cat_file = cat_file
 
 
+def _cdn_expiry(cdn_url: str, now: float) -> float:
+    query = parse_qs(urlsplit(cdn_url).query)
+    raw = query.get("Expires") or query.get("expires")
+    if raw:
+        try:
+            return min(float(raw[0]) - _URL_EXPIRY_MARGIN_S, now + _URL_CACHE_MAX_TTL_S)
+        except ValueError:
+            pass
+    return now + _URL_CACHE_DEFAULT_TTL_S
+
+
+def _strip_auth(headers: dict | None) -> dict | None:
+    if headers is None:
+        return None
+    return {k: v for k, v in headers.items() if k.lower() != "authorization"}
+
+
+def _reset_url_cache_if_forked() -> None:
+    global _url_cache_pid
+    pid = os.getpid()
+    if _url_cache_pid != pid:
+        _url_cache.clear()
+        _url_cache_pid = pid
+
+
+def _get_cached_cdn_url(orig_url: str) -> str | None:
+    now = time.time()
+    with _url_cache_lock:
+        _reset_url_cache_if_forked()
+        entry = _url_cache.get(orig_url)
+        if entry is None:
+            return None
+        cdn_url, deadline = entry
+        if now >= deadline:
+            _url_cache.pop(orig_url, None)
+            return None
+        return cdn_url
+
+
+def _put_cached_cdn_url(orig_url: str, cdn_url: str, deadline: float) -> None:
+    now = time.time()
+    with _url_cache_lock:
+        _reset_url_cache_if_forked()
+        if len(_url_cache) >= _URL_CACHE_MAX and orig_url not in _url_cache:
+            expired = [k for k, (_, d) in _url_cache.items() if now >= d]
+            for k in expired:
+                _url_cache.pop(k, None)
+            if len(_url_cache) >= _URL_CACHE_MAX:
+                _url_cache.pop(next(iter(_url_cache)), None)
+        _url_cache[orig_url] = (cdn_url, deadline)
+
+
+def _evict_cached_cdn_url(orig_url: str, cdn_url: str) -> None:
+    with _url_cache_lock:
+        _reset_url_cache_if_forked()
+        entry = _url_cache.get(orig_url)
+        if entry is not None and entry[0] == cdn_url:
+            _url_cache.pop(orig_url, None)
+
+
+def enable_hf_resolved_url_cache() -> None:
+    """Cache 302-resolved CDN URLs for commit-pinned Hub range GETs.
+
+    Each Parquet partition issues a small footer read followed by several range
+    GETs (and sub-range chunks). Reusing the signed CDN URL avoids repeating
+    ``huggingface.co/.../resolve/...`` redirects that trigger Hub 429 limits
+    at high multi-node worker counts.
+    """
+    current = hf_fs_mod.http_backoff
+    if getattr(current, "_astropt3_resolved_url_cache", False):
+        return
+
+    @wraps(current)
+    def http_backoff_cached(method, url, *args, **kwargs):
+        if method != "GET" or not _PINNED_RESOLVE_RE.search(url):
+            return current(method, url, *args, **kwargs)
+
+        cached = _get_cached_cdn_url(url)
+        if cached is not None:
+            cdn_kwargs = dict(kwargs)
+            if "headers" in cdn_kwargs:
+                cdn_kwargs["headers"] = _strip_auth(cdn_kwargs["headers"])
+            try:
+                resp = current(method, cached, *args, **cdn_kwargs)
+            except Exception:
+                _evict_cached_cdn_url(url, cached)
+                raise
+            if resp.status_code not in _CDN_STALE_STATUSES:
+                return resp
+            _evict_cached_cdn_url(url, cached)
+
+        resp = current(method, url, *args, **kwargs)
+        if resp.status_code in (200, 206) and getattr(resp, "history", None):
+            final_url = str(resp.url)
+            final_host = urlsplit(final_url).netloc
+            if final_host and final_host != urlsplit(url).netloc:
+                now = time.time()
+                deadline = _cdn_expiry(final_url, now)
+                if deadline > now + 30.0:
+                    _put_cached_cdn_url(url, final_url, deadline)
+        return resp
+
+    http_backoff_cached._astropt3_resolved_url_cache = True  # type: ignore[attr-defined]
+    hf_fs_mod.http_backoff = http_backoff_cached
+
+
 def enable_hf_concurrent_ranges(
     *, chunk_bytes: int = RANGE_CHUNK_BYTES, max_range_workers: int = MAX_CAT_RANGE_WORKERS
 ) -> None:
@@ -90,7 +221,9 @@ def enable_hf_concurrent_ranges(
     ``pyarrow.parquet.ParquetFile`` reads (which call ``HfFileSystemFile._fetch_range``).
     Preserves exact byte accounting when combined with ``telemetry.install_byte_probe``.
     """
+    set_default_hf_download_timeout()
     disable_hf_cat_readahead()
+    enable_hf_resolved_url_cache()
 
     current_cat_ranges = HfFileSystem.cat_ranges
     if not getattr(current_cat_ranges, "_astropt3_concurrent_ranges", False):

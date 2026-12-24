@@ -1031,6 +1031,87 @@ peak LR (`6e-4` per Hägele et al. 2024 / Schaipp et al. 2025):
   or cooldown fraction) stays within WSD, which also preserves intermediate-
   checkpoint cooldown branching on 100k runs.
 
+## 18. Anchor 1 (`85M`) LR calibration at `GBS = 2.10M` (#125, PR #131) (2026-12-10/16)
+
+Full WSD 80/20 linear-to-zero + Control JetFormer noise sweeps at fixed
+`GBS = 2,097,152` on `origin/main` (`a4535af` / `nanotron@884b560`, DR11 North,
+`echo_factor: 4`, pinned 1,024-object DR11 validation panel), following the
+Olmicro 2-anchor plan (`85M` + `1B`) in Issue #125.
+
+- **2-seed calibration (`1948` vs `1949`, `85M @ 5.24B`, `GBS = 524k`, `3e-4`,
+  seeds `42` / `137`):** `Δ_seed(val/image_family) = 0.0038`,
+  `Δ_seed(val/spectrum_family) = 0.0010`, `Δ_seed(val/galaxies) = 1.90`,
+  `Δ_seed(val/scalar_family) = 0.56` (dominated by `val/hsc_psf_shape_loss`,
+  `-3.91` vs `+4.88`). Primary fits use `img+spec = val/image_family + val/spectrum_family`,
+  with `val/galaxies`, `val/Z`, and `grad_norm` as guardrails.
+
+**`85M` (`99.5M` active) 3-horizon sweep (`GBS = 2.10M`, `dp=2, mbs=32, ga=8`, lower is better):**
+
+| Horizon `D` (steps, w/s/d) | Slurm IDs | Grid tested | Winner | `img+spec` min (`avg3`) | `img+spec` $\eta^*$ (final / `avg3`) | `composite` $\eta^*$ | `val/gal` best |
+|---|---|---|---:|---|---:|---:|---:|
+| `5.24B` (`2.5k`, `250/2k/500`) | `1950–1952, 1955–1956` | `3e-4 .. 1.2e-3` (5 pts) | `6e-4` | `-0.5677` (`-0.5657`) | `6.02e-4` / `5.89e-4` | `4.89e-4` | `-66.5` (`3e-4`; `-65.1` @ `6e-4`) |
+| `10.5B` (`5.0k`, `500/4k/1k`) | `1974–1977` | `3e-4 .. 8.5e-4` (4 pts) | `6e-4` | `-0.6379` (`-0.6360`) | `6.08e-4` / `6.16e-4` | `5.14e-4` | `-76.6` (`6e-4`) |
+| `21.0B` (`10k`, `1k/8k/2k`) | `1996–1999, 2024–2025` | `3e-4 .. 1.7e-3` (6 pts) | `8.5e-4` | `-0.6903` (`-0.6884`) | `1.20e-3` / `1.08e-3` | `7.67e-4` | `-83.1` (`8.5e-4`) |
+
+- **Why `6e-4` (not upward extrapolation) is promoted for `100k` steps:**
+  - `5.24B` and `10.5B` both peaked cleanly at `6.0e-4` (`0` spikes `> 20`),
+    while `21.0B` shifted right to `8.5e-4` (`img+spec` flat within `Δ_seed`
+    across `8.5e-4–1.7e-3`, while `val/galaxies` `-83.1 → -80.9` and `val/scal`
+    `-3.24 → -2.91` degrade past `8.5e-4`; step-8k plateau loss still favored
+    `6e-4` at `-0.5936` vs `-0.5827`). The upward shift over `5.24B → 21.0B`
+    reflects fixed `GBS = 2.10M` moving from `B > B_crit` with short warmup/cooldown
+    and `wd × lr × T < 0.36` into a `2k`-step cooldown / `wd × lr × T ~ 1`
+    regime, so naive negative-$\alpha_D$ power-law extrapolation (`~2.7e-3`) is
+    invalid.
+  - Meanwhile `3e-4` clearly under-trains at `21.0B` (`+0.0246` worse on
+    `img+spec`, `201` late-cooldown `gn > 20` spikes vs `40–54` at `6e-4–8.5e-4`).
+  - Applying standard post-transition decay ($\alpha_D \approx 0.15\text{–}0.25$)
+    from `21.0B`'s `8.5e-4` to `209.7B` (`10×` longer) lands in
+    `4.8e-4–6.0e-4`, placing **`6e-4`** dead-center with wide stability margin.
+- **Decision (Anchor 1 tier):** Promote **`learning_rate: 0.0006`** to the
+  Anchor 1 small-model tier (**`15M`, `85M`, `190M`**) in PR #131.
+
+## 19. Anchor 2 (`1B`) LR calibration & final PR #131 ladder lock (#125, PR #131) (2026-12-12/19)
+
+Completed Anchor 2 (`1B`, `1.13B` active params) full WSD 80/20 + Control noise
+sweeps at fixed `GBS = 2,097,152` (`dp=2, mbs=8, ga=32, recompute_layer=true`,
+pinned 1,024-object DR11 validation panel) across two horizons (`2.10B` and
+`4.19B` slots), closing out the Olmicro 2-anchor calibration plan in Issue #125.
+
+**`1B` (`1.13B` active) 2-horizon sweep (`GBS = 2.10M`, lower is better):**
+
+| Horizon `D` (steps, w/s/d) | Slurm IDs | Grid tested | Winner | `img+spec` min (`avg3`) | `img+spec` $\eta^*$ | `val/img` $\eta^*$ | `val/gal` $\eta^*$ |
+|---|---|---|---:|---|---:|---:|---:|
+| `2.10B` (`1k`, `100/800/200`) | `1978, 1993–1995, 2022–2023` | `1.5e-4 .. 8.5e-4` (6 pts) | `4.24e-4` | `-0.4710` (`-0.4660`) | `3.22e-4` (6pt) / `4.23e-4` (5pt\*) | `2.98e-4` | `2.76e-4` |
+| `4.19B` (`2k`, `200/1.6k/400`) | `2029–2031, 2073` | `2.12e-4 .. 6e-4` (4 pts†) | `3.0e-4` | `-0.5432` (`-0.5388`) | `2.73e-4` (3pt st2k) / `2.61e-4` (4pt st1960) | `2.68e-4` / `2.55e-4` | `2.56e-4` |
+
+\*5-pt fit excludes the steep `+0.032` right cliff at `8.5e-4` (`-0.4390`; `3e-4`
+and `6e-4` tie identically at `-0.4660` around `4.24e-4`).
+†`2031` (`6e-4`) hit an expired HF OAuth token at step `1963/2000` (`98.2%`),
+already `+0.030` worse than `3e-4` at matched step `1960` (`-0.5090` vs
+`-0.5393`); `2073` (`2.12e-4`, rerun on a long-lived HF PAT) finished cleanly at
+`-0.5398`, closing the left wall (`R² = 0.998` across all 4 arms at step `1960`).
+
+- **Cross-scale & horizon analysis:**
+  - **Size slope ($\alpha_N$, `85M → 1B`, `11.37×` params):** Tightly consistent
+    at **$\alpha_N \approx 0.33\text{–}0.39$** (`2.2–2.6×` ratio) across matched-`D`
+    `img+spec` (`85M @ 5.24B` `6.02e-4` vs `1B @ 4.19B` `2.61–2.73e-4` → `0.33–0.34`),
+    `composite` (`7.67e-4` vs `3.09e-4` → `0.37`), and `val/galaxies` (`6.64e-4` vs
+    `2.56e-4` → `0.39`).
+  - **Horizon slope ($\alpha_D$) on `1B` (`4.19B → 209.7B`, `50×` extrapolation):**
+    While short-horizon `val/spec` pulled the `1k`-step `2.10B` `img+spec` peak up
+    to `4.23e-4`, `val/img` (95% of loss tokens) moved gently (`2.98e-4 → 2.68e-4`,
+    $\alpha_D = 0.153$ → `1.47e-4` at `209.7B`) and `val/galaxies` moved
+    `2.76e-4 → 2.56e-4` ($\alpha_D = 0.109$ → `1.67e-4` at `209.7B`), while
+    transferring `85M = 6e-4` via $\alpha_N = 0.36$ predicts `2.50e-4` for `1B`.
+    Selecting **`2.0e-4`** sits cleanly in the middle of the `1.5e-4–2.5e-4`
+    envelope (`0` grad spikes `> 20` at `3e-4` and `4.24e-4`).
+- **Final PR #131 ladder lock (literal Olmicro 2-anchor buckets at `GBS = 2.10M`, `100k` steps, WSD 80/20):**
+  - **`15M`, `85M`, `190M`** → **`6e-4`** (`0.0006`, Anchor 1)
+  - **`450M`, `1B`** → **`2e-4`** (`0.0002`, Anchor 2)
+  - **`2.7B`** → **`1e-4`** (`0.0001`, `0.5×` Anchor 2; verify with 500–1k-step flow-cap + `tp=2` stability probe before full `100k` run)
+  - **`7B`, `12B`** → **`5e-5`** (`0.00005`, `0.25×` Anchor 2)
+
 ## Open items / not pursued
 
 - **Paired-object echo weighting**: echo paired objects more often than

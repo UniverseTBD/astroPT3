@@ -176,7 +176,7 @@ def _blank() -> dict[str, Any]:
 def observe_micro_batch(flat: dict, wait_s: float, *, echo_index=0, echo_factor=1, anchor_counts=None) -> None:
     """Accumulate one flat micro-batch into the current step's counters.
 
-    ``{m}_mask`` counts loss-bearing tokens per modality (which is also the
+    ``{m}_indices`` (or legacy ``{m}_mask``) counts loss-bearing tokens per modality (which is also the
     per-step composition measurement ADR 0014 §4 wants — exact, unlike
     inferring composition from object ids); ``{m}_values`` counts the valid
     target dimensions behind ``E_values``. ``rows`` counts galaxies (packed
@@ -206,22 +206,24 @@ def observe_micro_batch(flat: dict, wait_s: float, *, echo_index=0, echo_factor=
             for key, count in anchor_batch.items():
                 totals[key] += count
     for key, value in flat.items():
-        if key.endswith("_mask"):
+        if key.endswith("_indices"):
+            # pi-lens-ignore: unchecked-throwing-call-python
+            name, field, count = key[: -len("_indices")], "loss_tokens", int(value.numel())
+        elif key.endswith("_mask"):
             name = key[: -len("_mask")]
+            if f"{name}_indices" in flat:
+                continue
             # pi-lens-ignore: unchecked-throwing-call-python
-            count = int(value.sum().item())
-            if count:
-                for prefix in prefixes:
-                    totals = _counters[f"{prefix}loss_tokens"]
-                    totals[name] = totals.get(name, 0) + count
+            field, count = "loss_tokens", int(value.sum().item())
         elif key.endswith("_values"):
-            name = key[: -len("_values")]
             # pi-lens-ignore: unchecked-throwing-call-python
-            count = int(value.numel())
-            if count:
-                for prefix in prefixes:
-                    totals = _counters[f"{prefix}target_values"]
-                    totals[name] = totals.get(name, 0) + count
+            name, field, count = key[: -len("_values")], "target_values", int(value.numel())
+        else:
+            continue
+        if count:
+            for prefix in prefixes:
+                totals = _counters[f"{prefix}{field}"]
+                totals[name] = totals.get(name, 0) + count
 
 
 def drain_step() -> dict[str, Any]:

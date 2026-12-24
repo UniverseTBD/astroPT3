@@ -52,6 +52,46 @@ def test_transformer_matches_torch_encoder_layer():
     )
 
 
+def test_flow_transformer_block_excludes_cudnn_sdpa(monkeypatch):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    import astropt3.flows as flows_mod
+
+    seen = []
+    orig_sdpa = flows_mod.F.scaled_dot_product_attention
+
+    def spy_sdpa(*args, **kwargs):
+        seen.append(
+            (
+                torch.backends.cuda.cudnn_sdp_enabled(),
+                torch.backends.cuda.flash_sdp_enabled(),
+                torch.backends.cuda.mem_efficient_sdp_enabled(),
+            )
+        )
+        return orig_sdpa(*args, **kwargs)
+
+    monkeypatch.setattr(flows_mod.F, "scaled_dot_product_attention", spy_sdpa)
+    block = FlowTransformerBlock(8, 2).eval()
+    x = torch.randn(2, 3, 8)
+
+    was_enabled = torch.backends.cuda.cudnn_sdp_enabled()
+    torch.backends.cuda.enable_cudnn_sdp(True)
+    try:
+        block(x, None)
+        assert seen == [
+            (False, torch.backends.cuda.flash_sdp_enabled(), torch.backends.cuda.mem_efficient_sdp_enabled())
+        ]
+        assert torch.backends.cuda.cudnn_sdp_enabled() is True
+
+        seen.clear()
+        with sdpa_kernel(SDPBackend.MATH):
+            block(x, None)
+            assert seen == [(False, False, False)]
+        assert torch.backends.cuda.cudnn_sdp_enabled() is True
+    finally:
+        torch.backends.cuda.enable_cudnn_sdp(was_enabled)
+
+
 @pytest.mark.parametrize("pos_type", ["index", "continuous"])
 def test_roundtrip_and_logdet_with_ragged_objects(pos_type):
     torch.manual_seed(2)

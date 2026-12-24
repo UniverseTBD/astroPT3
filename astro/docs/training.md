@@ -340,9 +340,11 @@ CLI > checkpoint factor on resume > recipe/default. It is saved in checkpoint YA
   rank (`steps.rankN.jsonl`).
 - Later exposures reshuffle whole modality spans with private RNG; orders can
   repeat. Targets, positions, patch order, model noise, and schedules stay unchanged.
-- The cache adds **one packed draw per worker**, on top of normal prefetch, and
-  increases startup latency. Echoes do not fetch data; prefetch can still fetch
-  ahead. Stopping mid-draw can leave uneven exposure counts.
+- Each worker holds up to **two packed draws** (the active draw being echoed plus
+  one background-packed lookahead draw) on top of LSDB's Dask prefetch, hiding
+  per-draw decode and packing latency behind the echo window. Echoes do not fetch
+  data; the lookahead thread fetches and packs the next draw in the background.
+  Stopping mid-draw can leave uneven exposure counts.
 - Remove obsolete `ar_replicas` / `replica_placement` keys from older YAMLs.
 
 Telemetry reports processed and `fresh_*` / `replayed_*` counts and zero-based

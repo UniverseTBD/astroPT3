@@ -50,7 +50,16 @@ class FlowTransformerBlock(nn.Module):
             batch, length, 3, self.num_heads, width // self.num_heads
         )
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-        attended = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed_keys)
+        # Exclude cuDNN SDPA without overriding outer backend restrictions: variable object counts
+        # trigger ~40-70 ms graph compiles per new batch shape (and hit cuDNN 9.20 backward cache bugs).
+        cudnn_was_enabled = torch.backends.cuda.cudnn_sdp_enabled()
+        if cudnn_was_enabled:
+            torch.backends.cuda.enable_cudnn_sdp(False)
+        try:
+            attended = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed_keys)
+        finally:
+            if cudnn_was_enabled:
+                torch.backends.cuda.enable_cudnn_sdp(True)
         x = x + self.attn_out(attended.transpose(1, 2).reshape(batch, length, width))
         return x + self.linear2(F.gelu(self.linear1(self.norm2(x))))
 
@@ -180,13 +189,18 @@ class JetFormerFlow(nn.Module):
         if min(lengths) == max(lengths):
             z = work.reshape(len(lengths), lengths[0], self.dim)
             pos = positions.reshape(len(lengths), lengths[0], *positions.shape[1:])
-            valid = None
+            valid_idx = None
             allowed_keys = None
         else:
             z = pad_sequence(work.split(lengths), batch_first=True)
             pos = pad_sequence(positions.split(lengths), batch_first=True)
-            valid = torch.arange(z.shape[1], device=z.device)[None, :] < counts[:, None]
+            width = z.shape[1]
+            valid = torch.arange(width, device=z.device)[None, :] < counts[:, None]
             allowed_keys = valid[:, None, None, :]
+            row_offsets = torch.arange(len(lengths), device=z.device) * width - (counts.cumsum(0) - counts)
+            valid_idx = torch.arange(len(values), device=z.device) + torch.repeat_interleave(
+                row_offsets, counts, output_size=len(values)
+            )
         logdet = z.new_zeros(z.shape[:-1])
         blocks = reversed(self.blocks) if reverse else self.blocks
         use_checkpoint = self.checkpoint_couplings and self.training and torch.is_grad_enabled()
@@ -199,6 +213,6 @@ class JetFormerFlow(nn.Module):
             else:
                 z, ld = block(z, pos, allowed_keys, reverse)
             logdet = logdet + ld
-        if valid is None:
+        if valid_idx is None:
             return z.reshape(-1, self.dim), logdet.reshape(-1)
-        return z[valid], logdet[valid]
+        return z.reshape(-1, self.dim).index_select(0, valid_idx), logdet.reshape(-1).index_select(0, valid_idx)

@@ -152,8 +152,10 @@ def capture_flop_estimate(trainer) -> dict:
     }
 
 
-def capture_context(torch, trainer, loader) -> dict:
+def capture_context(torch, trainer) -> dict:
     import psutil
+    from astropt3.data.catalog_stream import CatalogStream
+    from astropt3.data.nanotron_loader import hf_config_from_modalities
 
     device = torch.cuda.get_device_properties(torch.cuda.current_device())
     cpuinfo = Path("/proc/cpuinfo")
@@ -165,7 +167,9 @@ def capture_context(torch, trainer, loader) -> dict:
             packages[name] = version(name)
         except PackageNotFoundError:
             packages[name] = "unknown"
-    dataset = loader.dataset
+    stage_data = trainer.config.data_stages[0].data
+    config = hf_config_from_modalities(trainer.model_config.modalities)
+    stream = CatalogStream(stage_data.dataset.catalog_stream, config)
     return {
         "host": socket.gethostname(),
         "gpu": {"name": device.name, "vram_bytes": device.total_memory,
@@ -176,10 +180,10 @@ def capture_context(torch, trainer, loader) -> dict:
         "ram_bytes": psutil.virtual_memory().total,
         "software": {"python": platform.python_version(), "cuda": torch.version.cuda, **packages},
         "code": {"astropt3": revision(REPO), "nanotron": revision(REPO / "nanotron")},
-        "num_loading_workers": loader.num_workers,
+        "num_loading_workers": stage_data.num_loading_workers or 0,
         "loader": {
-            "catalog_stream": dataset.catalog_stream.spec,
-            "modalities": dataset.config.modalities,
+            "catalog_stream": stream.spec,
+            "modalities": config.modalities,
         },
         "init_method": trainer.config.model.init_method.__class__.__name__,
         "resumed_from": str(trainer.init_checkpoint_path) if trainer.init_checkpoint_path else None,
@@ -206,7 +210,7 @@ def run_training(output: Path, warmup_steps: int, steps: int, state: dict, start
             start_step=trainer.metadata.last_train_step,
             dp_rank=dist.get_rank(trainer.parallel_context.dp_pg),
             tp_rank=dist.get_rank(trainer.parallel_context.tp_pg),
-            **capture_context(torch, trainer, next(iter(dataloaders.values()))),
+            **capture_context(torch, trainer),
         )
         if state["rank"] == 0:
             trainer.config.save_as_yaml(output / "resolved.yaml")
