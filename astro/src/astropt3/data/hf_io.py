@@ -111,10 +111,7 @@ def enable_hf_thread_local_sessions() -> None:
             client, cached_factory, cached_pid = cached
             if cached_factory is factory and cached_pid == pid:
                 return client
-            _session_local.session = None
-            if cached_pid == pid:
-                with suppress(Exception):
-                    client.close()
+            close_session()
         client = factory()
         _session_local.session = (client, factory, pid)
         return client
@@ -131,7 +128,6 @@ def enable_hf_thread_local_sessions() -> None:
     get_session.__wrapped__ = orig_get  # type: ignore[attr-defined]
     close_session.__wrapped__ = orig_close  # type: ignore[attr-defined]
     get_session._astropt3_thread_local_session = True  # type: ignore[attr-defined]
-    close_session._astropt3_thread_local_session = True  # type: ignore[attr-defined]
 
     # Close any pre-existing shared client, then rebind all loaded callers.
     orig_close()

@@ -86,35 +86,10 @@ def test_disable_hf_cat_readahead_fetches_exact_range(monkeypatch):
     assert "cache_type" not in after.open_kwargs[-1]
 
 
-def _reset_hf_sessions(monkeypatch) -> None:
-    import sys
-    import types
-    import huggingface_hub.utils._http as hf_http
-
-    cur_get = hf_http.get_session
-    cur_close = hf_http.close_session
-    orig_get = getattr(cur_get, "__wrapped__", cur_get)
-    orig_close = getattr(cur_close, "__wrapped__", cur_close)
-    for mod in list(sys.modules.values()):
-        if not isinstance(mod, types.ModuleType):
-            continue
-        d = mod.__dict__
-        get_val = d.get("get_session")
-        if get_val is cur_get or get_val is orig_get:
-            monkeypatch.setattr(mod, "get_session", orig_get)
-        close_val = d.get("close_session")
-        if close_val is cur_close or close_val is orig_close:
-            monkeypatch.setattr(mod, "close_session", orig_close)
-    monkeypatch.setattr(hf_http, "_GLOBAL_CLIENT", None)
-    monkeypatch.setattr(hf_http, "_GLOBAL_CLIENT_FACTORY", hf_http._GLOBAL_CLIENT_FACTORY)
-    hf_io._session_local.session = None
-
-
-def test_concurrent_cat_ranges_and_chunked_fetch_range(monkeypatch):
+def test_concurrent_cat_ranges_and_chunked_fetch_range(monkeypatch, reset_hf_sessions):
     import huggingface_hub.constants as hf_constants
     import huggingface_hub.utils._http as hf_http
 
-    _reset_hf_sessions(monkeypatch)
     assert not getattr(hf_http.get_session, "_astropt3_thread_local_session", False)
 
     orig_cat_file = getattr(HfFileSystem.cat_file, "__wrapped__", HfFileSystem.cat_file)
@@ -439,14 +414,13 @@ def test_set_default_hf_download_timeout_respects_caller_override(monkeypatch):
     assert hf_constants.HF_HUB_DOWNLOAD_TIMEOUT == 120
 
 
-def test_thread_local_hf_sessions_isolate_close_on_connect_error(monkeypatch):
+def test_thread_local_hf_sessions_isolate_close_on_connect_error(monkeypatch, reset_hf_sessions):
     import huggingface_hub.utils._http as hf_http
     import transformers.utils.hub as transformers_hub
 
     httpx_mod = getattr(hf_http, "httpx2", None) or getattr(hf_http, "httpx", None)
     assert httpx_mod is not None
 
-    _reset_hf_sessions(monkeypatch)
     orig_get = hf_http.get_session
     assert transformers_hub.get_session is orig_get
 
@@ -523,19 +497,37 @@ def test_thread_local_hf_sessions_isolate_close_on_connect_error(monkeypatch):
     assert a_first.closed
     assert a_second is not a_first and not a_second.closed
 
-    # set_client_factory() cleanly rotates the current thread's client.
+    # set_client_factory() cleanly rotates both the calling thread and sibling threads.
     c1 = hf_http.get_session()
     hf_http.set_client_factory(lambda: _FakeClient())
     c2 = hf_http.get_session()
     assert c1.closed and c2 is not c1 and not c2.closed
+
+    rotator = threading.Thread(target=lambda: hf_http.set_client_factory(lambda: _FakeClient()))
+    rotator.start()
+    rotator.join(timeout=5.0)
+    assert not c2.closed
+    c3 = hf_http.get_session()
+    assert c2.closed and c3 is not c2 and not c3.closed
+
+    # Forked children drop the inherited parent client without calling .close() on it.
+    child_pid = os.getpid() + 1
+    with monkeypatch.context() as fork_patch:
+        fork_patch.setattr(os, "getpid", lambda: child_pid)
+        c4 = hf_http.get_session()
+        assert c4 is not c3 and not c3.closed and not c4.closed
+        fork_patch.setattr(os, "getpid", lambda: child_pid + 1)
+        hf_http.close_session()
+        assert not c4.closed
+
+    c5 = hf_http.get_session()
     hf_http.close_session()
-    assert c2.closed
+    assert c5.closed
 
 
-def test_enable_hf_thread_local_sessions_fails_loudly_on_missing_internal(monkeypatch):
+def test_enable_hf_thread_local_sessions_fails_loudly_on_missing_internal(monkeypatch, reset_hf_sessions):
     import huggingface_hub.utils._http as hf_http
 
-    _reset_hf_sessions(monkeypatch)
     monkeypatch.delattr(hf_http, "_GLOBAL_CLIENT_FACTORY")
     with pytest.raises(AttributeError):
         enable_hf_thread_local_sessions()
