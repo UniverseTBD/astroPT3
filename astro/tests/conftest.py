@@ -80,3 +80,40 @@ def tiny_model(tiny_config):
     model = AstroPT3Model(tiny_config)
     model.eval()
     return model
+
+
+@pytest.fixture
+def reset_hf_sessions(monkeypatch):
+    """Reset and restore huggingface_hub session bindings around a test."""
+    import sys
+    import types
+    import huggingface_hub.utils._http as hf_http
+    from astropt3.data import hf_io
+
+    prev_get, prev_close = hf_http.get_session, hf_http.close_session
+    orig_get = getattr(prev_get, "__wrapped__", prev_get)
+    orig_close = getattr(prev_close, "__wrapped__", prev_close)
+
+    def _rebind(target_get, target_close) -> None:
+        cur_get = getattr(hf_http, "get_session", None)
+        cur_close = getattr(hf_http, "close_session", None)
+        for mod in list(sys.modules.values()):
+            if not isinstance(mod, types.ModuleType):
+                continue
+            d = mod.__dict__
+            gv = d.get("get_session")
+            if gv is not None and (gv is orig_get or gv is prev_get or gv is cur_get):
+                setattr(mod, "get_session", target_get)
+            cv = d.get("close_session")
+            if cv is not None and (cv is orig_close or cv is prev_close or cv is cur_close):
+                setattr(mod, "close_session", target_close)
+
+    _rebind(orig_get, orig_close)
+    monkeypatch.setattr(hf_http, "_GLOBAL_CLIENT", None)
+    monkeypatch.setattr(hf_http, "_GLOBAL_CLIENT_FACTORY", hf_http._GLOBAL_CLIENT_FACTORY)
+    hf_io._session_local.session = None
+    try:
+        yield
+    finally:
+        _rebind(prev_get, prev_close)
+        hf_io._session_local.session = None

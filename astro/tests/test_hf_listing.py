@@ -18,6 +18,8 @@ from astropt3.data.hf_listing import share_hats_metadata, share_hf_listing
 SHA = "a" * 40
 REPO = "offline/catalog"
 
+pytestmark = pytest.mark.usefixtures("reset_hf_sessions")
+
 
 def _hub_client(root, requests, *, list_tree=False):
     def respond(request):
@@ -63,12 +65,14 @@ def test_training_worker_reads_two_dirs_without_hub_api_or_metadata_calls(tmp_pa
     model = SimpleNamespace(modalities=[m for m in DEFAULT_MODALITIES if m["name"] == "ebv"])
     monkeypatch.delenv("ASTROPT3_TELEMETRY_DIR", raising=False)
     with monkeypatch.context() as patch, _hub_client(root, requests, list_tree=True) as client:
+        assert not getattr(_http.get_session, "_astropt3_thread_local_session", False)
         patch.setattr(loader.dist, "is_initialized", lambda: True)
         patch.setattr(loader.dist, "get_world_size", lambda: 1)
-        patch.setattr(_http, "_GLOBAL_CLIENT", client)
+        patch.setattr(_http, "_GLOBAL_CLIENT_FACTORY", lambda: client)
         batches = loader.build_astropt3_dataloader(
             SimpleNamespace(catalog_stream=spec, echo_factor=echo_factor), model, 1, 8, 0, 1, num_workers=1,
         )
+        assert getattr(_http.get_session, "_astropt3_thread_local_session", False)
     rank0_requests = requests.read_text().splitlines()
     assert f"/api/datasets/{REPO}/revision/{SHA}" in rank0_requests
     assert f"/api/datasets/{REPO}/tree/{SHA}" in rank0_requests
@@ -134,7 +138,9 @@ def test_hats_metadata_skips_unpinned_and_publishes_failure(monkeypatch):
         raise OSError("Hub metadata unavailable")
 
     monkeypatch.setattr(hc, "read_hats", fail)
+    assert not getattr(_http.get_session, "_astropt3_thread_local_session", False)
     with pytest.raises(RuntimeError, match="Rank zero failed to load HATS metadata") as error:
         share_hats_metadata([f"{REPO}@{SHA}"])
+    assert getattr(_http.get_session, "_astropt3_thread_local_session", False)
     assert isinstance(error.value.__cause__, OSError)
     assert calls == [([None], 0)]
