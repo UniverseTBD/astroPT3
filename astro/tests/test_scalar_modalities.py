@@ -356,3 +356,13 @@ def test_catalog_rejects_categorical_head_with_wrong_class_count(categorical_lab
     wrong = {**categorical_label, "categories": 3, "input_size": 3}
     with pytest.raises(ValueError, match="categories disagree"):
         CatalogStream(spec, AstroPT3Config(modalities=[wrong]))
+
+
+def test_positive_log10_scalars_reject_fp32_underflow():
+    from astropt3.data.scalar_registry import scalar_valid
+
+    tiny_sub_fp32 = 1e-50
+    for name in ("gwh_petro_radius", "gwh_est_petro_th50", "gwh_sersic_n", "gwh_W50", "sdss_vdisp"):
+        rec = {"sdss_ZWARNING": 0.0} if name == "sdss_vdisp" else {}
+        vals = [tiny_sub_fp32, tiny_sub_fp32] if name == "gwh_petro_radius" else [tiny_sub_fp32]
+        assert not scalar_valid(name, vals, rec), name
