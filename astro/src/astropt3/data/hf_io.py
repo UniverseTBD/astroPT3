@@ -6,8 +6,11 @@ import io
 import math
 import os
 import re
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from functools import wraps
 from threading import Lock
 from typing import cast
@@ -16,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 import fsspec.parquet
 import huggingface_hub.constants as hf_constants
 import huggingface_hub.hf_file_system as hf_fs_mod
+import huggingface_hub.utils._http as hf_http
 import nested_pandas as npd
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -51,6 +55,7 @@ _chunk_pool: ThreadPoolExecutor | None = None
 _url_cache_lock = Lock()
 _url_cache_pid: int | None = None
 _url_cache: dict[str, tuple[str, float]] = {}
+_session_local = threading.local()
 
 
 def _pools() -> tuple[ThreadPoolExecutor, ThreadPoolExecutor]:
@@ -80,6 +85,72 @@ def set_default_hf_download_timeout(timeout: int = DEFAULT_HF_DOWNLOAD_TIMEOUT) 
     if not os.environ.get("HF_HUB_DOWNLOAD_TIMEOUT", "").strip():
         os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = str(timeout)
         hf_constants.HF_HUB_DOWNLOAD_TIMEOUT = timeout
+
+
+def enable_hf_thread_local_sessions() -> None:
+    """Give each thread its own ``huggingface_hub`` HTTP client.
+
+    ``huggingface_hub`` shares one global client across threads and calls
+    ``close_session()`` on ``ConnectError``, closing active sockets held by
+    sibling threads in ``SSL_read()``. Under PyTorch ``file_descriptor`` sharing,
+    OpenSSL can then read from and write TLS fatal alerts into a reused
+    ``/dev/shm`` tensor FD.
+    """
+    orig_get = getattr(hf_http, "get_session", None)
+    orig_close = getattr(hf_http, "close_session", None)
+    if (
+        orig_get is None
+        or orig_close is None
+        or not hasattr(hf_http, "_GLOBAL_CLIENT_FACTORY")
+        or getattr(orig_get, "_astropt3_thread_local_session", False)
+    ):
+        return
+
+    def get_session():
+        # Preserve test monkeypatches that inject hf_http._GLOBAL_CLIENT directly.
+        if (shared := getattr(hf_http, "_GLOBAL_CLIENT", None)) is not None:
+            return shared
+        factory = hf_http._GLOBAL_CLIENT_FACTORY
+        pid = os.getpid()
+        cached = getattr(_session_local, "session", None)
+        if cached is not None:
+            client, cached_factory, cached_pid = cached
+            if cached_factory is factory and cached_pid == pid:
+                return client
+            _session_local.session = None
+            if cached_pid == pid:
+                with suppress(Exception):
+                    client.close()
+        client = factory()
+        _session_local.session = (client, factory, pid)
+        return client
+
+    def close_session() -> None:
+        cached = getattr(_session_local, "session", None)
+        _session_local.session = None
+        if cached is not None:
+            client, _, cached_pid = cached
+            if cached_pid == os.getpid():
+                with suppress(Exception):
+                    client.close()
+
+    get_session.__wrapped__ = orig_get  # type: ignore[attr-defined]
+    close_session.__wrapped__ = orig_close  # type: ignore[attr-defined]
+    get_session._astropt3_thread_local_session = True  # type: ignore[attr-defined]
+    close_session._astropt3_thread_local_session = True  # type: ignore[attr-defined]
+
+    # Clear any pre-existing shared client once so threads do not fall back to it.
+    orig_close()
+    for name, mod in list(sys.modules.items()):
+        if not name.startswith("huggingface_hub") or mod is None:
+            continue
+        mod_dict = getattr(mod, "__dict__", None)
+        if mod_dict is None:
+            continue
+        if mod_dict.get("get_session") is orig_get:
+            setattr(mod, "get_session", get_session)
+        if mod_dict.get("close_session") is orig_close:
+            setattr(mod, "close_session", close_session)
 
 
 def disable_hf_cat_readahead() -> None:
@@ -222,6 +293,7 @@ def enable_hf_concurrent_ranges(
     Preserves exact byte accounting when combined with ``telemetry.install_byte_probe``.
     """
     set_default_hf_download_timeout()
+    enable_hf_thread_local_sessions()
     disable_hf_cat_readahead()
     enable_hf_resolved_url_cache()
 

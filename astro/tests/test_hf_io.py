@@ -29,6 +29,7 @@ from astropt3.data.hf_io import (
     enable_hf_coalesced_parquet_reads,
     enable_hf_concurrent_ranges,
     enable_hf_resolved_url_cache,
+    enable_hf_thread_local_sessions,
     set_default_hf_download_timeout,
 )
 
@@ -116,6 +117,8 @@ def test_concurrent_cat_ranges_and_chunked_fetch_range(monkeypatch):
     monkeypatch.setattr(HfFileSystemFile, "_fetch_range", fake_base_fetch)
     enable_hf_concurrent_ranges(chunk_bytes=256 * 1024)
     assert hf_constants.HF_HUB_DOWNLOAD_TIMEOUT == DEFAULT_HF_DOWNLOAD_TIMEOUT
+    import huggingface_hub.utils._http as hf_http
+    assert getattr(hf_http.get_session, "_astropt3_thread_local_session", False)
 
     # 1) Large single _fetch_range splits into 4 concurrent 256 KiB sub-ranges.
     dummy_file = object.__new__(HfFileSystemFile)
@@ -407,3 +410,110 @@ def test_set_default_hf_download_timeout_respects_caller_override(monkeypatch):
     set_default_hf_download_timeout()
     assert os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] == "120"
     assert hf_constants.HF_HUB_DOWNLOAD_TIMEOUT == 120
+
+
+def test_thread_local_hf_sessions_isolate_close_on_connect_error(monkeypatch):
+    import sys
+    import huggingface_hub.utils._http as hf_http
+
+    httpx_mod = getattr(hf_http, "httpx2", None) or getattr(hf_http, "httpx", None)
+    assert httpx_mod is not None
+
+    orig_get = getattr(hf_http.get_session, "__wrapped__", hf_http.get_session)
+    orig_close = getattr(hf_http.close_session, "__wrapped__", hf_http.close_session)
+    for name, mod in list(sys.modules.items()):
+        if not name.startswith("huggingface_hub") or mod is None:
+            continue
+        d = getattr(mod, "__dict__", {})
+        if "get_session" in d:
+            monkeypatch.setattr(mod, "get_session", orig_get)
+        if "close_session" in d:
+            monkeypatch.setattr(mod, "close_session", orig_close)
+    monkeypatch.setattr(hf_http, "_GLOBAL_CLIENT", None)
+    monkeypatch.setattr(hf_http, "_GLOBAL_CLIENT_FACTORY", hf_http._GLOBAL_CLIENT_FACTORY)
+
+    enable_hf_thread_local_sessions()
+    wrapped_get = hf_http.get_session
+    enable_hf_thread_local_sessions()
+    assert hf_http.get_session is wrapped_get  # idempotent
+
+    # Direct _GLOBAL_CLIENT injection (used by tests) is still honored.
+    sentinel = object()
+    monkeypatch.setattr(hf_http, "_GLOBAL_CLIENT", sentinel)
+    assert hf_http.get_session() is sentinel
+    monkeypatch.setattr(hf_http, "_GLOBAL_CLIENT", None)
+
+    b_in_flight = threading.Event()
+    a_closed = threading.Event()
+
+    class _FakeResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+    class _FakeClient:
+        def __init__(self):
+            self.closed = False
+
+        def request(self, method, url, **kwargs):
+            if self.closed:
+                raise RuntimeError("Cannot send a request, as the client has been closed.")
+            if url == "https://example.test/b":
+                b_in_flight.set()
+                assert a_closed.wait(timeout=5.0)
+                assert not self.closed, "sibling thread's active client was closed!"
+                return _FakeResp()
+            if url == "https://example.test/a":
+                raise httpx_mod.ConnectError("TLS EOF")
+            return _FakeResp()
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(hf_http, "_GLOBAL_CLIENT_FACTORY", _FakeClient)
+
+    errors: list[BaseException] = []
+    clients_seen: dict[str, list[_FakeClient]] = {}
+
+    def run_b():
+        try:
+            clients_seen["b"] = [hf_http.get_session()]
+            resp = hf_http.http_backoff("GET", "https://example.test/b", max_retries=1)
+            assert resp.status_code == 200
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def run_a():
+        try:
+            assert b_in_flight.wait(timeout=5.0)
+            first = hf_http.get_session()
+            with pytest.raises(httpx_mod.ConnectError, match="TLS EOF"):
+                hf_http.http_backoff("GET", "https://example.test/a", max_retries=0)
+            second = hf_http.get_session()
+            clients_seen["a"] = [first, second]
+            a_closed.set()
+        except BaseException as exc:  # pragma: no cover
+            a_closed.set()
+            errors.append(exc)
+
+    tb = threading.Thread(target=run_b)
+    ta = threading.Thread(target=run_a)
+    tb.start()
+    ta.start()
+    tb.join(timeout=10.0)
+    ta.join(timeout=10.0)
+    assert not errors, errors
+
+    b_client = clients_seen["b"][0]
+    a_first, a_second = clients_seen["a"]
+    assert b_client is not a_first
+    assert not b_client.closed
+    assert a_first.closed
+    assert a_second is not a_first and not a_second.closed
+
+    # Replacing _GLOBAL_CLIENT_FACTORY cleanly rotates the current thread's client.
+    c1 = hf_http.get_session()
+    monkeypatch.setattr(hf_http, "_GLOBAL_CLIENT_FACTORY", lambda: _FakeClient())
+    c2 = hf_http.get_session()
+    assert c1.closed and c2 is not c1 and not c2.closed
+    hf_http.close_session()
+    assert c2.closed
