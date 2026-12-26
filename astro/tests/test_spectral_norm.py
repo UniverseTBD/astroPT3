@@ -138,3 +138,18 @@ def test_spectral_clamp_bounds_extreme_flux_and_tail_tokens():
     torch.testing.assert_close(decoded[0], max_flam[0])
     torch.testing.assert_close(decoded[1], -max_flam[1])
     assert (decoded.abs() <= max_flam + 1e-9).all()
+
+
+def test_sequencer_replaces_unmasked_nonfinite_spectrum_bins(tiny_config):
+    from legacy_fixture import make_record
+    from astropt3.data.packing import ObjectSequencer
+
+    record = make_record(3, image_only_fraction=0.0, spectrum_only_fraction=1.0)
+    record["spectrum"]["flux"] = record["spectrum"]["flux"].copy()
+    record["spectrum"]["mask"] = record["spectrum"]["mask"].copy()
+    record["spectrum"]["flux"][10] = np.nan
+    record["spectrum"]["flux"][20] = np.inf
+    record["spectrum"]["mask"][10] = False
+    record["spectrum"]["mask"][20] = False
+    seq = ObjectSequencer(tiny_config).build(record)
+    assert torch.isfinite(seq.values["spectra"]).all()
