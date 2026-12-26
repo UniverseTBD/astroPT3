@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import wraps
@@ -96,20 +97,13 @@ def enable_hf_thread_local_sessions() -> None:
     OpenSSL can then read from and write TLS fatal alerts into a reused
     ``/dev/shm`` tensor FD.
     """
-    orig_get = getattr(hf_http, "get_session", None)
-    orig_close = getattr(hf_http, "close_session", None)
-    if (
-        orig_get is None
-        or orig_close is None
-        or not hasattr(hf_http, "_GLOBAL_CLIENT_FACTORY")
-        or getattr(orig_get, "_astropt3_thread_local_session", False)
-    ):
+    orig_get = hf_http.get_session
+    if getattr(orig_get, "_astropt3_thread_local_session", False):
         return
+    orig_close = hf_http.close_session
+    _ = hf_http._GLOBAL_CLIENT_FACTORY
 
     def get_session():
-        # Preserve test monkeypatches that inject hf_http._GLOBAL_CLIENT directly.
-        if (shared := getattr(hf_http, "_GLOBAL_CLIENT", None)) is not None:
-            return shared
         factory = hf_http._GLOBAL_CLIENT_FACTORY
         pid = os.getpid()
         cached = getattr(_session_local, "session", None)
@@ -139,14 +133,12 @@ def enable_hf_thread_local_sessions() -> None:
     get_session._astropt3_thread_local_session = True  # type: ignore[attr-defined]
     close_session._astropt3_thread_local_session = True  # type: ignore[attr-defined]
 
-    # Clear any pre-existing shared client once so threads do not fall back to it.
+    # Close any pre-existing shared client, then rebind all loaded callers.
     orig_close()
-    for name, mod in list(sys.modules.items()):
-        if not name.startswith("huggingface_hub") or mod is None:
+    for mod in list(sys.modules.values()):
+        if not isinstance(mod, types.ModuleType):
             continue
-        mod_dict = getattr(mod, "__dict__", None)
-        if mod_dict is None:
-            continue
+        mod_dict = mod.__dict__
         if mod_dict.get("get_session") is orig_get:
             setattr(mod, "get_session", get_session)
         if mod_dict.get("close_session") is orig_close:

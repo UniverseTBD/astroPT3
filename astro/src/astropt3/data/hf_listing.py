@@ -15,7 +15,11 @@ import pyarrow as pa
 import torch.distributed as dist
 from huggingface_hub import HfFileSystem
 
-from .hf_io import disable_hf_cat_readahead, set_default_hf_download_timeout
+from .hf_io import (
+    disable_hf_cat_readahead,
+    enable_hf_thread_local_sessions,
+    set_default_hf_download_timeout,
+)
 
 _PINNED_RE = re.compile(r"@([a-fA-F0-9]{40})(?:/|$)")
 
@@ -35,6 +39,7 @@ def share_hf_listing(repos: Iterable[str]) -> bytes | None:
         return None
 
     def collect() -> bytes:
+        enable_hf_thread_local_sessions()
         dircache: dict[str, Any] = {}
         revisions: set[tuple[Any, ...]] = set()
 
@@ -104,6 +109,7 @@ def share_hats_metadata(repos: Iterable[str], *, listing: bytes | None = None) -
 
         seed_hf_listing(listing)
         set_default_hf_download_timeout()
+        enable_hf_thread_local_sessions()
         disable_hf_cat_readahead()
         with suppress(pa.ArrowKeyError):
             pa.unregister_extension_type("datasets.features.features.Array2DExtensionType")

@@ -65,10 +65,12 @@ def test_training_worker_reads_two_dirs_without_hub_api_or_metadata_calls(tmp_pa
     with monkeypatch.context() as patch, _hub_client(root, requests, list_tree=True) as client:
         patch.setattr(loader.dist, "is_initialized", lambda: True)
         patch.setattr(loader.dist, "get_world_size", lambda: 1)
-        patch.setattr(_http, "_GLOBAL_CLIENT", client)
+        patch.setattr(_http, "_GLOBAL_CLIENT", None)
+        patch.setattr(_http, "_GLOBAL_CLIENT_FACTORY", lambda: client)
         batches = loader.build_astropt3_dataloader(
             SimpleNamespace(catalog_stream=spec, echo_factor=echo_factor), model, 1, 8, 0, 1, num_workers=1,
         )
+        assert getattr(_http.get_session, "_astropt3_thread_local_session", False)
     rank0_requests = requests.read_text().splitlines()
     assert f"/api/datasets/{REPO}/revision/{SHA}" in rank0_requests
     assert f"/api/datasets/{REPO}/tree/{SHA}" in rank0_requests
