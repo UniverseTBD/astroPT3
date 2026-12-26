@@ -317,17 +317,27 @@ def test_forward_loss_parity(nt, matched_models, training, frac):
 
 def test_heavily_padded_large_microbatch_forward_and_parity(nt, matched_models):
     """32x4096 (>65,535 pad tokens) stays under FA2's CUDA grid limit and matches unpadded loss."""
+    from astropt3.modalities import packed_cu_seqlens
+
     _, nt_model, nt_config, hf_config = matched_models
     base = micro_batch(hf_config, device="cuda")
     mbs, seq_len = 32, 4096
+    old_seq_len = base["input_ids"].shape[1]
     padded = {}
     for key, val in base.items():
-        if key in ("input_ids", "position_ids") or key.endswith("_mask"):
+        if key in ("input_ids", "position_ids"):
             full = torch.zeros((mbs, seq_len), dtype=val.dtype, device=val.device)
             full[: val.shape[0], : val.shape[1]] = val
             padded[key] = full
+        elif key.endswith("_indices"):
+            padded[key] = (val // old_seq_len) * seq_len + (val % old_seq_len)
+        elif key == "cu_seqlens":
+            continue
         else:
             padded[key] = val
+    padded["cu_seqlens"] = packed_cu_seqlens(
+        padded["input_ids"], padded["position_ids"], nt_config.pad_token_id
+    )
 
     with torch.no_grad():
         base_out = nt_model(**base)
@@ -349,7 +359,7 @@ def test_validation_disables_noise_and_restores_training(nt, matched_models):
     model.set_jet_noise_frac(0.0)
     batch = micro_batch(hf_config, device="cpu")
     names = nt_config.modality_names()
-    expected = sum(batch[f"{name}_mask"].sum().item() for name in names if nt_config.modality(name)["family"] == "image")
+    expected = sum(batch[f"{name}_indices"].numel() for name in names if nt_config.modality(name)["family"] == "image")
     metrics = []
     try:
         for _ in range(2):
@@ -491,7 +501,7 @@ def test_categorical_scalar_parity_and_conversion(nt, categorical_label):
     spec = deepcopy(TINY_CATALOG_STREAM)
     spec["anchors"][0]["scalar_columns"]["test_label"] = "test_label"
     flat = micro_batch(hf_config, catalog_stream=spec, record=lambda i: {**make_record(i), "test_label": i % 4})
-    assert flat["test_label_mask"].any()
+    assert flat["test_label_indices"].numel() > 0
     names = hf_config.modality_registry().names()
     with torch.no_grad():
         nt_out = nt_model(**flat)

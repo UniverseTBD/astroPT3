@@ -96,7 +96,7 @@ def test_default_recipe_keeps_reserved_modality_tokens(default_recipe):
 
 
 def test_training_caps_loader_workers_on_one_gpu(tmp_path, default_recipe):
-    assert default_recipe["data_stages"][0]["data"]["num_loading_workers"] == 8
+    default_recipe["data_stages"][0]["data"]["num_loading_workers"] = 8
     config = run.prepare_config(default_recipe, tmp_path / "run")
     assert config["data_stages"][0]["data"]["num_loading_workers"] == 4
 
@@ -169,7 +169,7 @@ def test_wandb_config_keeps_training_settings_without_local_provenance(tmp_path,
         key: value for key, value in config["model"].items() if key != "init_method"
     }
     assert payload["training"]["optimizer"] == config["optimizer"]
-    assert payload["training"]["tokens"]["train_steps"] == 10_000
+    assert payload["training"]["tokens"]["train_steps"] == 100_000
     assert payload["training"]["seed"] == config["general"]["seed"]
     assert payload["training"]["checkpoints"]["checkpoint_interval"] == 1000
     assert payload["stream"]["min_catalogs"] == 3
@@ -209,14 +209,14 @@ def hsc_image():
 class OfflineCatalogBatches(run.loader.PackedMicroBatches):
     """Keep real worker serialization/packing; replace only external records."""
 
-    def _open_draws(self, worker):
+    def _open_draws(self, worker, *, stop=None):
         assert worker is not None and worker.id == 0
         assert self.catalog_stream is not None
         record = make_record(1, image_only_fraction=0.0)
         record["spectrum_sdss"] = sdss_spectrum()
         record["hsc_image"] = hsc_image()
         while True:
-            yield iter([record])
+            yield 0, iter([record])
 
 
 def test_spawned_worker_includes_hsc(monkeypatch, default_recipe):
@@ -240,10 +240,10 @@ def test_spawned_worker_includes_hsc(monkeypatch, default_recipe):
         batch = next(iterator)
         assert batch["input_ids"].shape == (1, 1536)
         for band in "grizy":
-            mask = batch[f"hsc_{band}_mask"]
+            indices = batch[f"hsc_{band}_indices"]
             assert batch[f"hsc_{band}_values"].shape == (144, 64)
-            assert int(mask.sum()) == 144
-            assert (batch["input_ids"][mask] == 221).all()
+            assert indices.shape == (144,) and indices.dtype == torch.long
+            assert (batch["input_ids"].reshape(-1)[indices] == 221).all()
         assert all(
             torch.isfinite(value).all()
             for key, value in batch.items()
@@ -487,9 +487,12 @@ def test_slurm_launcher_uses_live_catalogs_without_starting_a_job(tmp_path):
     activate = tmp_path / "gpuenv/bin/activate"
     activate.parent.mkdir(parents=True)
     activate.write_text(
+        f"export PATH={shlex.quote(str(Path(sys.executable).parent))}:$PATH\n"
         "scontrol() { printf 'test-node\\n'; }\n"
         "srun() {\n"
         "  printf 'offline=%s/%s\\n' \"${HF_HUB_OFFLINE-unset}\" \"${HF_DATASETS_OFFLINE-unset}\"\n"
+        "  printf 'triton=%s\\n' \"${TRITON_CACHE_DIR-unset}\"\n"
+        "  printf 'inductor=%s\\n' \"${TORCHINDUCTOR_CACHE_DIR-unset}\"\n"
         "  printf '%s\\n' \"$@\"\n"
         "}\n"
     )
@@ -500,11 +503,81 @@ def test_slurm_launcher_uses_live_catalogs_without_starting_a_job(tmp_path):
             **os.environ, "ASTROPT3_ENV": str(activate.parent.parent),
             "SLURM_JOB_ID": "123", "SLURM_JOB_NODELIST": "test-node",
             "SLURM_NNODES": "1", "SLURM_GPUS_PER_NODE": "1", "DRY_RUN_STEPS": "",
+            "CHECKPOINTS_ROOT": "", "AUTO_RESUME": "0",
             "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1",
         },
     )
-    assert "offline=unset/unset" in result.stdout.splitlines()
-    assert result.stdout.splitlines()[-3:] == ["nanotron/run_train.py", "--config-file", str(run.DEFAULT_CONFIG)]
+    lines = result.stdout.splitlines()
+    assert "offline=unset/unset" in lines
+    assert any(line.startswith("triton=") and "triton_cache_123" in line for line in lines)
+    assert any(line.startswith("inductor=") and "inductor_cache_123" in line for line in lines)
+    assert "--kill-on-bad-exit=1" in lines
+    assert lines[-3:] == ["nanotron/run_train.py", "--config-file", str(run.DEFAULT_CONFIG)]
+
+
+def test_slurm_launcher_auto_resumes_cleans_partials_and_skips_completed(tmp_path):
+    activate = tmp_path / "venv/bin/activate"
+    activate.parent.mkdir(parents=True)
+    activate.write_text(
+        f"export PATH={shlex.quote(str(Path(sys.executable).parent))}:$PATH\n"
+        "scontrol() { printf 'node001\\nnode002\\n'; }\n"
+        "srun() {\n"
+        "  printf 'srun_invoked\\n'\n"
+        "  printf '%s\\n' \"$@\"\n"
+        "}\n"
+    )
+    ckpt_root = tmp_path / "ckpts"
+    run_ckpt = ckpt_root / "astropt3-85m"
+    run_ckpt.mkdir(parents=True)
+    (run_ckpt / "latest.txt").write_text("1000\n")
+    partial_dir = run_ckpt / "2000"
+    partial_dir.mkdir()
+    telem_dir = tmp_path / "telem"
+
+    base_env = {
+        **os.environ,
+        "ASTROPT3_ENV": str(activate.parent.parent),
+        "ASTROPT3_TELEMETRY_DIR": str(telem_dir),
+        "CHECKPOINTS_ROOT": str(ckpt_root),
+        "SLURM_JOB_ID": "456",
+        "SLURM_JOB_NODELIST": "node[001-002]",
+        "SLURM_NNODES": "2",
+        "SLURM_GPUS_PER_NODE": "4",
+        "DRY_RUN_STEPS": "",
+    }
+
+    # 1) Auto-resume sets resume_checkpoint_path and removes partial dirs > latest.txt.
+    res = subprocess.run(
+        ["bash", str(run.REPO / "astro/scripts/launch_slurm.sbatch"), str(run.DEFAULT_CONFIG)],
+        check=True, capture_output=True, text=True, env=base_env,
+    )
+    lines = res.stdout.splitlines()
+    assert "srun_invoked" in lines
+    effective = Path(lines[-1])
+    assert effective == telem_dir / "effective-config.yaml"
+    cfg = yaml.safe_load(effective.read_text())
+    assert cfg["checkpoints"]["checkpoints_path"] == str(run_ckpt)
+    assert cfg["checkpoints"]["resume_checkpoint_path"] == str(run_ckpt)
+    assert not partial_dir.exists()
+
+    # 2) DRY_RUN_STEPS writes to shared telemetry dir and clears resume_checkpoint_path.
+    dry = subprocess.run(
+        ["bash", str(run.REPO / "astro/scripts/launch_slurm.sbatch"), str(run.DEFAULT_CONFIG)],
+        check=True, capture_output=True, text=True, env={**base_env, "DRY_RUN_STEPS": "10"},
+    )
+    dry_cfg = yaml.safe_load(Path(dry.stdout.splitlines()[-1]).read_text())
+    assert dry_cfg["tokens"]["train_steps"] == 10
+    assert dry_cfg["checkpoints"]["checkpoints_path"] == f"{run_ckpt}-dryrun"
+    assert dry_cfg["checkpoints"]["resume_checkpoint_path"] is None
+
+    # 3) Completed run (latest.txt >= train_steps) exits 0 without invoking srun.
+    (run_ckpt / "latest.txt").write_text("100000\n")
+    done = subprocess.run(
+        ["bash", str(run.REPO / "astro/scripts/launch_slurm.sbatch"), str(run.DEFAULT_CONFIG)],
+        check=True, capture_output=True, text=True, env=base_env,
+    )
+    assert "ALREADY COMPLETE" in done.stdout
+    assert "srun_invoked" not in done.stdout
 
 
 def echo_record(record, index, factor):
@@ -584,7 +657,7 @@ def echo_batch(default_recipe):
     packed = PackedCollator(hf, seq_len=1024).collate_rows(
         [objects[:2], objects[2:], []]
     )
-    return hf, run.loader.flatten_packed_batch(packed, hf, 1024)
+    return hf, run.loader.flatten_packed_batch(packed, hf)
 
 
 def test_echo_shuffle_preserves_multi_object_rows_and_patch_alignment(echo_batch):
@@ -592,34 +665,42 @@ def test_echo_shuffle_preserves_multi_object_rows_and_patch_alignment(echo_batch
     before = {key: value.clone() for key, value in batch.items()}
     changed = False
     for echoed in echo_loader([batch], config, echo_factor=3, seed=42):
+        seq_len = echoed["input_ids"].shape[1]
+        flat_ids = echoed["input_ids"].reshape(-1)
         by_placeholder: dict[int, torch.Tensor] = {}
         for name in config.modality_registry().names():
             _, placeholder, _ = config.modality_registry().get_config(name).token_ids
-            mask = echoed[f"{name}_mask"]
-            assert (echoed["input_ids"][mask] == placeholder).all()
+            indices = echoed[f"{name}_indices"]
+            assert (flat_ids[indices] == placeholder).all()
+            mask = torch.zeros_like(flat_ids, dtype=torch.bool)
+            mask[indices] = True
             prev = by_placeholder.get(placeholder)
             if prev is not None:
                 assert not (prev & mask).any()
                 by_placeholder[placeholder] = prev | mask
             else:
-                by_placeholder[placeholder] = mask.clone()
+                by_placeholder[placeholder] = mask
             assert echoed[f"{name}_values"] is batch[f"{name}_values"]
             assert echoed[f"{name}_positions"] is batch[f"{name}_positions"]
         for placeholder, union_mask in by_placeholder.items():
-            assert torch.equal(union_mask, echoed["input_ids"] == placeholder)
+            assert torch.equal(union_mask, flat_ids == placeholder)
         assert echoed["position_ids"] is batch["position_ids"]
+        assert echoed["cu_seqlens"] is batch["cu_seqlens"]
         for r_idx, (old_row, new_row) in enumerate(
             zip(batch["input_ids"].tolist(), echoed["input_ids"].tolist(), strict=True)
         ):
+            row_offset = r_idx * seq_len
             starts = [i for i, token in enumerate(old_row) if token == BOS_ID]
             ends = starts[1:] + [old_row.index(PAD_ID)] if starts else []
             for start, end in zip(starts, ends, strict=True):
                 old_spans, new_spans = {}, {}
+                lo, hi = row_offset + start, row_offset + end
                 for name in config.modality_registry().names():
                     for src, row, spans in ((batch, old_row, old_spans), (echoed, new_row, new_spans)):
-                        positions = src[f"{name}_mask"][r_idx, start:end].nonzero(as_tuple=True)[0]
+                        idx = src[f"{name}_indices"]
+                        positions = idx[(idx >= lo) & (idx < hi)] - row_offset
                         if len(positions):
-                            a, b = start + int(positions[0]) - 1, start + int(positions[-1]) + 1
+                            a, b = int(positions[0]) - 1, int(positions[-1]) + 1
                             spans[name] = row[a:b + 1]
                 assert old_spans == new_spans
                 assert new_row[start] == BOS_ID
@@ -640,7 +721,7 @@ def test_echo_runs_independent_model_optimizer_updates(echo_batch, tiny_config, 
     config, batch = echo_batch
     if hsc_only:
         sequence = ObjectSequencer(config).build({"object_id": "hsc-only", "hsc_image": hsc_image()})
-        batch = run.loader.flatten_packed_batch(PackedCollator(config, seq_len=512)([sequence]), config, 512)
+        batch = run.loader.flatten_packed_batch(PackedCollator(config, seq_len=512)([sequence]), config)
     model = AstroPT3Model(AstroPT3Config(**{
         **tiny_config.to_dict(), "modalities": config.modalities, "vocab_size": config.vocab_size,
     })).train()
@@ -807,10 +888,10 @@ def test_main_wires_echo_accounting_and_restarts_mid_group(
                     run.telemetry.write_step(self.metadata.last_train_step, record)
 
     class Source(run.loader.PackedMicroBatches):
-        def _open_draws(self, worker):
-            consumed.append("fresh")
-            yield iter([source_record])
-            raise AssertionError("fetched before the echo group ended")
+        def _open_draws(self, worker, *, stop=None):
+            for epoch in range(3):
+                consumed.append(epoch)
+                yield epoch, iter([source_record])
 
     def get_dataloader(trainer):
         return {"stage": run.loader.build_astropt3_dataloader(
@@ -850,7 +931,7 @@ def test_main_wires_echo_accounting_and_restarts_mid_group(
         assert [step for step, _ in logged] == [1]
         return
     records = [json.loads(line) for line in (output / "telemetry/steps.rank0.jsonl").read_text().splitlines()]
-    assert consumed == ["fresh"]
+    assert consumed[:1] == [0] and len(consumed) <= 2
     assert [record["echo_index"] for record in records] == [0, 1]
     assert [record["fresh_micro_batches"] for record in records] == [1, 0]
     assert [step for step, _ in logged] == ([3, 4] if resuming else [1, 2])

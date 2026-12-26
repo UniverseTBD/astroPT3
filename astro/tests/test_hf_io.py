@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -19,12 +20,17 @@ from huggingface_hub import HfFileSystem
 from huggingface_hub.hf_file_system import HfFileSystemFile
 from pandas.testing import assert_frame_equal
 
+from astropt3.data import hf_io
 from astropt3.data.hf_io import (
+    DEFAULT_HF_DOWNLOAD_TIMEOUT,
     _CoalescedReadUnsupported,
     _read_coalesced_parquet_to_nestedframe,
     disable_hf_cat_readahead,
     enable_hf_coalesced_parquet_reads,
     enable_hf_concurrent_ranges,
+    enable_hf_resolved_url_cache,
+    enable_hf_thread_local_sessions,
+    set_default_hf_download_timeout,
 )
 
 
@@ -80,12 +86,19 @@ def test_disable_hf_cat_readahead_fetches_exact_range(monkeypatch):
     assert "cache_type" not in after.open_kwargs[-1]
 
 
-def test_concurrent_cat_ranges_and_chunked_fetch_range(monkeypatch):
+def test_concurrent_cat_ranges_and_chunked_fetch_range(monkeypatch, reset_hf_sessions):
+    import huggingface_hub.constants as hf_constants
+    import huggingface_hub.utils._http as hf_http
+
+    assert not getattr(hf_http.get_session, "_astropt3_thread_local_session", False)
+
     orig_cat_file = getattr(HfFileSystem.cat_file, "__wrapped__", HfFileSystem.cat_file)
     orig_cat_ranges = getattr(HfFileSystem.cat_ranges, "__wrapped__", HfFileSystem.cat_ranges)
     orig_fetch = HfFileSystemFile._fetch_range
     monkeypatch.setattr(HfFileSystem, "cat_file", orig_cat_file)
     monkeypatch.setattr(HfFileSystem, "cat_ranges", orig_cat_ranges)
+    monkeypatch.delenv("HF_HUB_DOWNLOAD_TIMEOUT", raising=False)
+    monkeypatch.setattr(hf_constants, "HF_HUB_DOWNLOAD_TIMEOUT", 10)
 
     payload = bytes(range(256)) * 4096  # 1 MiB
     calls: list[tuple[int, int]] = []
@@ -106,6 +119,8 @@ def test_concurrent_cat_ranges_and_chunked_fetch_range(monkeypatch):
 
     monkeypatch.setattr(HfFileSystemFile, "_fetch_range", fake_base_fetch)
     enable_hf_concurrent_ranges(chunk_bytes=256 * 1024)
+    assert hf_constants.HF_HUB_DOWNLOAD_TIMEOUT == DEFAULT_HF_DOWNLOAD_TIMEOUT
+    assert getattr(hf_http.get_session, "_astropt3_thread_local_session", False)
 
     # 1) Large single _fetch_range splits into 4 concurrent 256 KiB sub-ranges.
     dummy_file = object.__new__(HfFileSystemFile)
@@ -278,3 +293,241 @@ def test_enable_hf_coalesced_parquet_reads_routes_only_hf_single_files(tmp_path,
     # Restore original function after test.
     monkeypatch.setattr(hats_file_io_mod, "read_parquet_file_to_pandas", orig_fn)
     monkeypatch.setattr(hats_file_io_pkg, "read_parquet_file_to_pandas", orig_fn)
+
+
+def test_resolved_url_cache_reuses_signed_cdn_strips_auth_and_recovers_on_403(monkeypatch):
+    import huggingface_hub.hf_file_system as hf_fs_mod
+
+    orig_backoff = getattr(hf_fs_mod.http_backoff, "__wrapped__", hf_fs_mod.http_backoff)
+    monkeypatch.setattr(hf_fs_mod, "http_backoff", orig_backoff)
+    hf_io._url_cache.clear()
+
+    sha = "a" * 40
+    pinned_url = f"https://huggingface.co/datasets/org/repo/resolve/{sha}/part.parquet"
+    mutable_url = "https://huggingface.co/datasets/org/repo/resolve/main/part.parquet"
+    future_exp = int(time.time()) + 3600
+    cdn_v1 = f"https://us.aws.cdn.hf.co/xet/blob1?Expires={future_exp}&Signature=v1"
+    cdn_v2 = f"https://us.aws.cdn.hf.co/xet/blob1?Expires={future_exp + 600}&Signature=v2"
+    cdn_short = f"https://us.aws.cdn.hf.co/xet/short?Expires={int(time.time()) + 60}"
+    calls: list[tuple[str, dict]] = []
+    state = {"cdn_v1_status": 206, "redirect_target": cdn_v1}
+
+    class _Resp:
+        def __init__(self, status_code: int, url: str, history: list, content: bytes = b"ok"):
+            self.status_code = status_code
+            self.url = url
+            self.history = history
+            self.content = content
+
+    def fake_backoff(method, url, *args, **kwargs):
+        headers = dict(kwargs.get("headers") or {})
+        calls.append((url, headers))
+        if url == pinned_url:
+            assert headers.get("Authorization") == "Bearer hf_secret"
+            return _Resp(206, state["redirect_target"], history=[object()], content=b"hub")
+        if url == mutable_url:
+            return _Resp(206, cdn_v1, history=[object()], content=b"mutable")
+        if url == cdn_v1:
+            assert not any(k.lower() == "authorization" for k in headers)
+            return _Resp(state["cdn_v1_status"], cdn_v1, history=[], content=b"cdn1")
+        if url == cdn_v2:
+            assert not any(k.lower() == "authorization" for k in headers)
+            if err := state.get("cdn_v2_raise"):
+                raise err
+            return _Resp(206, cdn_v2, history=[], content=b"cdn2")
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(hf_fs_mod, "http_backoff", fake_backoff)
+    enable_hf_resolved_url_cache()
+    wrapped = hf_fs_mod.http_backoff
+    enable_hf_resolved_url_cache()
+    assert hf_fs_mod.http_backoff is wrapped  # idempotent
+
+    hdrs = {"range": "bytes=0-15", "Authorization": "Bearer hf_secret"}
+    # 1) Cold pinned GET hits Hub and caches the signed CDN URL.
+    assert hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs).content == b"hub"
+    # 2) Subsequent range GETs bypass Hub and strip Authorization.
+    assert hf_fs_mod.http_backoff("GET", pinned_url, headers={"range": "bytes=16-31", "Authorization": "Bearer hf_secret"}).content == b"cdn1"
+    assert [u for u, _ in calls] == [pinned_url, cdn_v1]
+
+    # 3) Expired/revoked CDN URL (403) evicts cache and falls back to Hub with auth restored.
+    calls.clear()
+    state["cdn_v1_status"] = 403
+    state["redirect_target"] = cdn_v2
+    assert hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs).content == b"hub"
+    assert [u for u, _ in calls] == [cdn_v1, pinned_url]
+    # Next call uses the refreshed v2 CDN URL.
+    calls.clear()
+    assert hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs).content == b"cdn2"
+    assert [u for u, _ in calls] == [cdn_v2]
+
+    # 3b) Transport/timeout exception on cached CDN evicts cache so next call re-resolves via Hub.
+    calls.clear()
+    state["cdn_v2_raise"] = TimeoutError("read timed out")
+    with pytest.raises(TimeoutError, match="read timed out"):
+        hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs)
+    assert [u for u, _ in calls] == [cdn_v2]
+    calls.clear()
+    state["cdn_v2_raise"] = None
+    assert hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs).content == b"hub"
+    assert [u for u, _ in calls] == [pinned_url]
+
+    # 4) Mutable refs (@main) and near-expiry signatures are never cached.
+    calls.clear()
+    hf_fs_mod.http_backoff("GET", mutable_url, headers=hdrs)
+    hf_fs_mod.http_backoff("GET", mutable_url, headers=hdrs)
+    assert [u for u, _ in calls] == [mutable_url, mutable_url]
+
+    hf_io._url_cache.clear()
+    calls.clear()
+    state["redirect_target"] = cdn_short
+    hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs)
+    hf_fs_mod.http_backoff("GET", pinned_url, headers=hdrs)
+    assert [u for u, _ in calls] == [pinned_url, pinned_url]
+
+    hf_io._url_cache.clear()
+    monkeypatch.setattr(hf_fs_mod, "http_backoff", orig_backoff)
+
+
+def test_set_default_hf_download_timeout_respects_caller_override(monkeypatch):
+    import huggingface_hub.constants as hf_constants
+
+    monkeypatch.delenv("HF_HUB_DOWNLOAD_TIMEOUT", raising=False)
+    monkeypatch.setattr(hf_constants, "HF_HUB_DOWNLOAD_TIMEOUT", 10)
+
+    set_default_hf_download_timeout()
+    assert os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] == str(DEFAULT_HF_DOWNLOAD_TIMEOUT)
+    assert hf_constants.HF_HUB_DOWNLOAD_TIMEOUT == DEFAULT_HF_DOWNLOAD_TIMEOUT == 60
+
+    # Empty env string behaves like unset.
+    monkeypatch.setenv("HF_HUB_DOWNLOAD_TIMEOUT", "")
+    monkeypatch.setattr(hf_constants, "HF_HUB_DOWNLOAD_TIMEOUT", 10)
+    set_default_hf_download_timeout()
+    assert os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] == "60"
+    assert hf_constants.HF_HUB_DOWNLOAD_TIMEOUT == 60
+
+    # Explicit caller override is preserved.
+    monkeypatch.setenv("HF_HUB_DOWNLOAD_TIMEOUT", "120")
+    monkeypatch.setattr(hf_constants, "HF_HUB_DOWNLOAD_TIMEOUT", 120)
+    set_default_hf_download_timeout()
+    assert os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] == "120"
+    assert hf_constants.HF_HUB_DOWNLOAD_TIMEOUT == 120
+
+
+def test_thread_local_hf_sessions_isolate_close_on_connect_error(monkeypatch, reset_hf_sessions):
+    import huggingface_hub.utils._http as hf_http
+    import transformers.utils.hub as transformers_hub
+
+    httpx_mod = getattr(hf_http, "httpx2", None) or getattr(hf_http, "httpx", None)
+    assert httpx_mod is not None
+
+    orig_get = hf_http.get_session
+    assert transformers_hub.get_session is orig_get
+
+    enable_hf_thread_local_sessions()
+    wrapped_get = hf_http.get_session
+    assert transformers_hub.get_session is wrapped_get
+    enable_hf_thread_local_sessions()
+    assert hf_http.get_session is wrapped_get  # idempotent
+
+    b_in_flight = threading.Event()
+    a_closed = threading.Event()
+
+    class _FakeResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+    class _FakeClient:
+        def __init__(self):
+            self.closed = False
+
+        def request(self, method, url, **kwargs):
+            if self.closed:
+                raise RuntimeError("Cannot send a request, as the client has been closed.")
+            if url == "https://example.test/b":
+                b_in_flight.set()
+                assert a_closed.wait(timeout=5.0)
+                assert not self.closed, "sibling thread's active client was closed!"
+                return _FakeResp()
+            if url == "https://example.test/a":
+                raise httpx_mod.ConnectError("TLS EOF")
+            return _FakeResp()
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(hf_http, "_GLOBAL_CLIENT_FACTORY", _FakeClient)
+
+    errors: list[BaseException] = []
+    clients_seen: dict[str, list[_FakeClient]] = {}
+
+    def run_b():
+        try:
+            clients_seen["b"] = [hf_http.get_session()]
+            resp = hf_http.http_backoff("GET", "https://example.test/b", max_retries=1)
+            assert resp.status_code == 200
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def run_a():
+        try:
+            assert b_in_flight.wait(timeout=5.0)
+            first = hf_http.get_session()
+            with pytest.raises(httpx_mod.ConnectError, match="TLS EOF"):
+                hf_http.http_backoff("GET", "https://example.test/a", max_retries=0)
+            second = hf_http.get_session()
+            clients_seen["a"] = [first, second]
+            a_closed.set()
+        except BaseException as exc:  # pragma: no cover
+            a_closed.set()
+            errors.append(exc)
+
+    tb = threading.Thread(target=run_b)
+    ta = threading.Thread(target=run_a)
+    tb.start()
+    ta.start()
+    tb.join(timeout=10.0)
+    ta.join(timeout=10.0)
+    assert not errors, errors
+
+    b_client = clients_seen["b"][0]
+    a_first, a_second = clients_seen["a"]
+    assert b_client is not a_first
+    assert not b_client.closed
+    assert a_first.closed
+    assert a_second is not a_first and not a_second.closed
+
+    # set_client_factory() cleanly rotates both the calling thread and sibling threads.
+    c1 = hf_http.get_session()
+    hf_http.set_client_factory(lambda: _FakeClient())
+    c2 = hf_http.get_session()
+    assert c1.closed and c2 is not c1 and not c2.closed
+
+    rotator = threading.Thread(target=lambda: hf_http.set_client_factory(lambda: _FakeClient()))
+    rotator.start()
+    rotator.join(timeout=5.0)
+    assert not c2.closed
+    c3 = hf_http.get_session()
+    assert c2.closed and c3 is not c2 and not c3.closed
+
+    # Forked children drop the inherited parent client without calling .close() on it.
+    child_pid = os.getpid() + 1
+    with monkeypatch.context() as fork_patch:
+        fork_patch.setattr(os, "getpid", lambda: child_pid)
+        c4 = hf_http.get_session()
+        assert c4 is not c3 and not c3.closed and not c4.closed
+        fork_patch.setattr(os, "getpid", lambda: child_pid + 1)
+        hf_http.close_session()
+        assert not c4.closed
+
+    c5 = hf_http.get_session()
+    hf_http.close_session()
+    assert c5.closed
+
+
+def test_enable_hf_thread_local_sessions_fails_loudly_on_missing_internal(monkeypatch, reset_hf_sessions):
+    import huggingface_hub.utils._http as hf_http
+
+    monkeypatch.delattr(hf_http, "_GLOBAL_CLIENT_FACTORY")
+    with pytest.raises(AttributeError):
+        enable_hf_thread_local_sessions()

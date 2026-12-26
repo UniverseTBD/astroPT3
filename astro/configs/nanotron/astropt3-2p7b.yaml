@@ -1,10 +1,10 @@
 # AstroPT3 2.7B multimodal pretraining (alpha-2 ladder #113; recipe: 64 GPUs,
-# TP=2, DP=32, ZeRO-1 — see astro/EXPERIMENTS.md Part I parallelism table).
+# TP=1, DP=64, ZeRO-1 — see astro/EXPERIMENTS.md Part I parallelism table).
 #
 #   sbatch --nodes=8 astro/scripts/launch_slurm.sbatch \
 #       astro/configs/nanotron/astropt3-2p7b.yaml
 #
-# GBS = dp(32) x mbs(8) x acc(2) x seq(4096) = 2.10M tokens/step.
+# GBS = dp(64) x mbs(4) x acc(2) x seq(4096) = 2.10M tokens/step.
 # Dry-run 100 steps at the target topology first (see the sbatch header).
 # For a smaller box, scale `parallelism.dp` down and
 # `batch_accumulation_per_replica` up to keep GBS.
@@ -439,15 +439,16 @@ model:
     _fused_rotary_emb: true
     log_attn_probs: false
 parallelism:
-  dp: 32
+  dp: 64
   pp: 1 # PP=1 everywhere by design
-  tp: 2 # inside the NVLink node only
+  tp: 1 # fits 96 GiB GH200 without TP (~1.68x faster than TP=2 with #152)
   context_parallel_size: 1
   expert_parallel_size: 1
   pp_engine: 1f1b
   tp_mode: ALL_REDUCE # required: modality modules are TP-replicated
   tp_linear_async_communication: false
-  recompute_layer: true
+  # No recompute (~84 GiB resv projected at DP=64 ZeRO-1, 91.9 GiB at DP=4); set recompute_num_layers: 4 on 80 GB GPUs.
+  recompute_layer: false
 data_stages:
   - name: multimodal
     start_training_step: 1
@@ -597,19 +598,19 @@ data_stages:
           partitions_per_chunk: 4
           worker_memory_limit: 64GiB
       seed: 42
-      # Each worker owns a catalog stream; size for available CPU/RAM.
-      num_loading_workers: 8
+      # Cap at 2 for TP=1 (8 workers/node on 4-GPU boxes; avoids 48h host RAM creep).
+      num_loading_workers: 2
 optimizer:
   accumulate_grad_in_fp32: true
   clip_grad: 1.0
   learning_rate_scheduler:
-    learning_rate: 0.00016 # alpha-2 (#113): WSD 80/20 linear-to-zero
+    learning_rate: 0.0001 # Anchor 2 (1B) LR sweep (#125): Olmicro 0.5x step-down, GBS=2.10M WSD 80/20
     lr_warmup_steps: 2000
     lr_warmup_style: linear
     lr_decay_style: linear
     # explicit: nanotron helpers.py subtracts both warmup and decay_starting_step when null
-    lr_decay_steps: 2000
-    lr_decay_starting_step: 8000
+    lr_decay_steps: 20000
+    lr_decay_starting_step: 80000
     min_decay_lr: 0.0
   optimizer_factory:
     adam_beta1: 0.9
@@ -624,10 +625,8 @@ optimizer:
   zero_stage: 1
 tokens:
   sequence_length: 4096
-  train_steps:
-    10000 # placeholder ~21B tokens (~4 pilot epochs);
-    # token budget finalized at launch (Phase 5)
-  micro_batch_size: 8
+  train_steps: 100000 # 209.7B padded slots (~167B non-pad @ ~80% fill; ~1 fresh DR11 mc=3 pass at echo=4)
+  micro_batch_size: 4
   batch_accumulation_per_replica: 2
   val_check_interval: 100
   validation_objects: 1024
@@ -635,6 +634,7 @@ tokens:
   limit_test_batches: 0 # source-backed val/probe sweeps)
 checkpoints:
   checkpoints_path: ../astroPTv3_checkpoints/astropt3-2p7b-dual-anchor
+  checkpoints_path_is_shared_file_system: true
   checkpoint_schedule: pythia # steps 1,2,4,...,512 + every interval
   checkpoint_interval: 1000
   save_initial_state: false

@@ -284,9 +284,9 @@ class ObjectSequencer:
         flux = torch.as_tensor(spec["flux"], dtype=torch.float32)
         lam = torch.as_tensor(spec["lambda"], dtype=torch.float32)
         mask = torch.as_tensor(spec["mask"], dtype=torch.bool)
-        # Masked and exact-zero bins carry no measurement; zero before normalization
-        # so masked garbage never reaches arcsinh, then fill along the local continuum.
-        invalid = mask | (flux == 0)
+        # Masked, non-finite, and exact-zero bins carry no measurement; zero before
+        # normalization so garbage never reaches arcsinh, then fill along the local continuum.
+        invalid = mask | ~torch.isfinite(flux) | (flux == 0)
         flux = torch.where(invalid, torch.zeros_like(flux), flux)
         flux = spectral_normalize(
             flux, lam, divisor=self.spectra_norm_divisor, source=mod.source or ""

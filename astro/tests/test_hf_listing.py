@@ -18,6 +18,8 @@ from astropt3.data.hf_listing import share_hats_metadata, share_hf_listing
 SHA = "a" * 40
 REPO = "offline/catalog"
 
+pytestmark = pytest.mark.usefixtures("reset_hf_sessions")
+
 
 def _hub_client(root, requests, *, list_tree=False):
     def respond(request):
@@ -48,7 +50,8 @@ def _install_worker_hub(root, requests, _worker_id):
     set_client_factory(partial(_hub_client, root, requests))
 
 
-def test_training_worker_reads_two_dirs_without_hub_api_or_metadata_calls(tmp_path, monkeypatch):
+@pytest.mark.parametrize("echo_factor", [1, 4])
+def test_training_worker_reads_two_dirs_without_hub_api_or_metadata_calls(tmp_path, monkeypatch, echo_factor):
     root = tmp_path / "repo"
     requests = tmp_path / "requests"
     local = from_dataframe(
@@ -62,24 +65,34 @@ def test_training_worker_reads_two_dirs_without_hub_api_or_metadata_calls(tmp_pa
     model = SimpleNamespace(modalities=[m for m in DEFAULT_MODALITIES if m["name"] == "ebv"])
     monkeypatch.delenv("ASTROPT3_TELEMETRY_DIR", raising=False)
     with monkeypatch.context() as patch, _hub_client(root, requests, list_tree=True) as client:
+        assert not getattr(_http.get_session, "_astropt3_thread_local_session", False)
         patch.setattr(loader.dist, "is_initialized", lambda: True)
         patch.setattr(loader.dist, "get_world_size", lambda: 1)
-        patch.setattr(_http, "_GLOBAL_CLIENT", client)
+        patch.setattr(_http, "_GLOBAL_CLIENT_FACTORY", lambda: client)
         batches = loader.build_astropt3_dataloader(
-            SimpleNamespace(catalog_stream=spec), model, 1, 8, 0, 1, num_workers=1,
+            SimpleNamespace(catalog_stream=spec, echo_factor=echo_factor), model, 1, 8, 0, 1, num_workers=1,
         )
+        assert getattr(_http.get_session, "_astropt3_thread_local_session", False)
     rank0_requests = requests.read_text().splitlines()
     assert f"/api/datasets/{REPO}/revision/{SHA}" in rank0_requests
     assert f"/api/datasets/{REPO}/tree/{SHA}" in rank0_requests
     assert any("point_map.fits" in path for path in rank0_requests)
     requests.unlink()
-    batches.worker_init_fn = partial(_install_worker_hub, root, requests)
-    batches.timeout = 30
+    raw_loader = getattr(batches, "_loader", batches)
+    raw_loader.worker_init_fn = partial(_install_worker_hub, root, requests)
+    raw_loader.timeout = 30
     iterator = iter(batches)
     try:
-        assert next(iterator)["ebv_values"].shape == (2, 1)
+        if echo_factor == 1:
+            assert next(iterator)["ebv_values"].shape == (2, 1)
+        else:
+            for _ in range(echo_factor + 1):
+                assert next(iterator)["ebv_values"].shape == (1, 1)
     finally:
-        iterator._shutdown_workers()
+        if hasattr(iterator, "_shutdown_workers"):
+            iterator._shutdown_workers()
+        else:
+            iterator.close()
     worker_requests = requests.read_text().splitlines()
     assert worker_requests
     assert all(f"/resolve/{SHA}/" in path for path in worker_requests)
@@ -125,7 +138,9 @@ def test_hats_metadata_skips_unpinned_and_publishes_failure(monkeypatch):
         raise OSError("Hub metadata unavailable")
 
     monkeypatch.setattr(hc, "read_hats", fail)
+    assert not getattr(_http.get_session, "_astropt3_thread_local_session", False)
     with pytest.raises(RuntimeError, match="Rank zero failed to load HATS metadata") as error:
         share_hats_metadata([f"{REPO}@{SHA}"])
+    assert getattr(_http.get_session, "_astropt3_thread_local_session", False)
     assert isinstance(error.value.__cause__, OSError)
     assert calls == [([None], 0)]

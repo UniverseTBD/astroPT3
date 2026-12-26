@@ -96,7 +96,7 @@ def load_validation_panel(model_config, objects, seq_len, batch_size, dp_size):
             batch_rows = local_rows[start:start + batch_size]
             length = max(sum(map(len, row)) for row in batch_rows)
             packed = PackedCollator(config, length).collate_rows(batch_rows)
-            batches.append(flatten_packed_batch(packed, config, length))
+            batches.append(flatten_packed_batch(packed, config))
         shards.append(batches)
     return list(panel), shards
 

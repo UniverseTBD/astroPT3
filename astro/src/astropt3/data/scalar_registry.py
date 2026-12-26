@@ -133,7 +133,9 @@ SCALAR_TRANSFORMS = {
 # need x > 0; -99 is the photo-z / MPA-JHU "not measured" fill; the rest are
 # the ADR 0014 A8 predicates and published caps (SDSS VDISP saturates at 850).
 _ABOVE_FILL = (-99.0, math.inf)
-_POSITIVE = (0.0, math.inf)
+# Exclude sub-fp32 positive floats that underflow to 0.0 before log10.
+_FP32_TINY = float(torch.finfo(torch.float32).tiny)
+_POSITIVE = (_FP32_TINY, math.inf)
 _AB_MAG = (10.0, 30.0)
 # Exclude values that round to -1 in the fp32 tensor passed to log1p.
 _LOG1P_RANGE = (-1.0 + torch.finfo(torch.float32).eps / 4, math.inf)
@@ -156,7 +158,7 @@ VALID_RANGES = {
     "psfdepth": _POSITIVE,
     "psf_fwhm": (0.0, 5.0),
     "hsc_cmodel_mag": _AB_MAG,
-    "sdss_vdisp": (0.0, 850.0),
+    "sdss_vdisp": (_FP32_TINY, 850.0),
     "provabgs_MAG_W1": _AB_MAG,
     "gwh_petro_ba": _POSITIVE,
 }

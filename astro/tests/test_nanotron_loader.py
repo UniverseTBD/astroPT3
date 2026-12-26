@@ -23,8 +23,8 @@ from astropt3.data.nanotron_loader import (
 from astropt3.data.nanotron_loader import (
     regroup_micro_batch as regroup,
 )
-from astropt3.modalities import BOX_DIM
-from astropt3.tokenization import BOS_ID, modality_token_ids
+from astropt3.modalities import BOX_DIM, packed_cu_seqlens
+from astropt3.tokenization import BOS_ID, PAD_ID, modality_token_ids
 
 MBS = 2
 SEQ_LEN = 896
@@ -87,28 +87,50 @@ def test_micro_batch_contract(tiny_config):
             assert flat["input_ids"].shape == (MBS, SEQ_LEN)
             assert flat["position_ids"].shape == (MBS, SEQ_LEN)
             assert flat["input_ids"].dtype == torch.long
+            assert not any(k.endswith("_mask") for k in flat)
+            expected_cu = packed_cu_seqlens(flat["input_ids"], flat["position_ids"], PAD_ID)
+            assert flat["cu_seqlens"].dtype == torch.int32
+            assert torch.equal(flat["cu_seqlens"], expected_cu)
+            flat_ids = flat["input_ids"].reshape(-1)
             by_placeholder: dict[int, torch.Tensor] = {}
             for name in registry.names():
                 mod = registry.get_config(name)
-                mask = flat[f"{name}_mask"]
+                indices = flat[f"{name}_indices"]
                 values = flat[f"{name}_values"]
                 positions = flat[f"{name}_positions"]
-                assert mask.shape == (MBS, SEQ_LEN) and mask.dtype == torch.bool
-                assert mask.any(), name
-                assert values.shape == (int(mask.sum()), mod.input_size)
+                assert indices.ndim == 1 and indices.dtype == torch.long
+                assert indices.numel() > 0, name
+                assert torch.equal(indices, indices.sort().values)
+                assert values.shape == (indices.numel(), mod.input_size)
                 assert values.dtype == torch.float32
                 assert torch.isfinite(values).all()
                 assert len(positions) == len(values)
                 _, placeholder_id, _ = modality_token_ids(name)
-                assert (flat["input_ids"][mask] == placeholder_id).all()
+                assert (flat_ids[indices] == placeholder_id).all()
+                assert (indices % SEQ_LEN != 0).all()
+                mask = torch.zeros(MBS * SEQ_LEN, dtype=torch.int)
+                mask[indices] = 1
                 prev = by_placeholder.get(placeholder_id)
-                by_placeholder[placeholder_id] = mask.int() if prev is None else prev + mask.int()
-                assert not mask[:, 0].any()
+                by_placeholder[placeholder_id] = mask if prev is None else prev + mask
             for placeholder_id, counts in by_placeholder.items():
                 assert int(counts.max()) == 1
-                assert torch.equal(counts.bool(), flat["input_ids"] == placeholder_id)
+                assert torch.equal(counts.bool(), flat_ids == placeholder_id)
             assert (flat["position_ids"][:, 0] == 0).all()
             assert (flat["input_ids"][:, 0] == BOS_ID).all()
+
+
+def test_flatten_rejects_modality_at_column_zero(tiny_config):
+    bad_mask = torch.zeros((1, 8), dtype=torch.bool)
+    bad_mask[0, 0] = True
+    batch = {
+        "input_ids": torch.zeros((1, 8), dtype=torch.long),
+        "position_ids": torch.arange(8, dtype=torch.long).unsqueeze(0),
+        "modality_masks": {"Z": bad_mask},
+        "modality_values": {"Z": torch.zeros((1, 1))},
+        "modality_positions": {"Z": torch.zeros((1,), dtype=torch.long)},
+    }
+    with pytest.raises(ValueError, match="sequence position 0"):
+        nanotron_loader.flatten_packed_batch(batch, tiny_config)
 
 
 def test_batches_feed_hf_model(tiny_config, tiny_model):
@@ -125,7 +147,7 @@ def test_image_only_records_ship_empty_spectra_tensors(tiny_config, tiny_model, 
     fake_lsdb.frames = lambda: repeat(_frame(image_only=True))
     with closing(iter(_stream(tiny_config))) as batches:
         flat = next(batches)
-    assert not flat["spectra_mask"].any()
+    assert flat["spectra_indices"].shape == (0,) and flat["spectra_indices"].dtype == torch.long
     assert flat["spectra_values"].shape == (0, 64)
     assert flat["spectra_values"].dtype == torch.float32
     assert flat["spectra_positions"].shape == (0, BOX_DIM)
@@ -140,11 +162,12 @@ def test_image_only_records_ship_empty_spectra_tensors(tiny_config, tiny_model, 
 def test_open_draws_delegates_identity_and_epoch(tiny_config, fake_lsdb):
     stream = _stream(tiny_config, rank=2, seed=19)
     with closing(stream._open_draws(SimpleNamespace(id=3, num_workers=1))) as draws:
-        for epoch in range(2):
-            records = list(next(draws))
+        for expected_epoch in range(2):
+            epoch, draw_records = next(draws)
+            records = list(draw_records)
             assert len(records) == 6
             assert records[0]["object_id"] == "legacy:synth_00000000"
-            assert stream._epoch == epoch
+            assert epoch == expected_epoch
     assert len(fake_lsdb.streams) == 1
     assert fake_lsdb.streams[0].seed == consumer_seed(19, 2, 3, 0)
 
@@ -283,11 +306,26 @@ def test_decoder_never_bool_checks_nested_image_scalar():
     assert image["flux"].shape == (3, 160, 160)
 
 
-@pytest.mark.parametrize("error", [
+_TRANSIENT_ERRORS: list[Exception] = [
     OSError("simulated storage blip"),
     TypeError("can't concat HfHubHTTPError to bytes"),
     TypeError("'HfHubHTTPError' object is not subscriptable"),
-])
+]
+try:
+    import httpx as _httpx
+except ImportError:
+    pass
+else:
+    _TRANSIENT_ERRORS.append(_httpx.ReadTimeout("simulated httpx timeout"))
+try:
+    import httpx2 as _httpx2
+except ImportError:
+    pass
+else:
+    _TRANSIENT_ERRORS.append(_httpx2.ReadTimeout("simulated httpx2 timeout"))
+
+
+@pytest.mark.parametrize("error", _TRANSIENT_ERRORS)
 def test_transient_error_reopens_configured_stream(tiny_config, fake_lsdb, error):
     frame = _frame()
 
@@ -361,7 +399,7 @@ def test_packing_keeps_each_record_once_and_preserves_base_shuffle(tiny_config):
         expected = stream.collator.collate_rows(
             [[objects[2 * index]], [objects[2 * index + 1]]]
         )
-        expected = nanotron_loader.flatten_packed_batch(expected, tiny_config, stream.seq_len)
+        expected = nanotron_loader.flatten_packed_batch(expected, tiny_config)
         for key in batch:
             assert torch.equal(batch[key], expected[key])
     assert len({tuple(obj.input_ids.tolist()) for obj in objects}) > 1
@@ -390,7 +428,7 @@ def test_unequal_objects_keep_emptiest_first_placement_across_flushes(tiny_confi
     assert len(batches) == len(expected_rows)
     for batch, rows in zip(batches, expected_rows, strict=True):
         packed = stream.collator.collate_rows([[objects[i] for i in row] for row in rows])
-        expected = nanotron_loader.flatten_packed_batch(packed, config, 542)
+        expected = nanotron_loader.flatten_packed_batch(packed, config)
         for key in batch:
             assert torch.equal(batch[key], expected[key])
 

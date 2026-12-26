@@ -318,9 +318,11 @@ def build_benchmark_report(directory: Path, slow: float = 60.0) -> dict:
         start = meta.get("start_step", 0)
         if [record.get("step") for record in records] != list(range(start + 1, start + warmup + measured + 1)):
             problems.append(f"steps.rank{rank}.jsonl: expected exactly steps {start + 1}-{start + warmup + measured}")
-        for consumer in [f"w{worker}" for worker in range(meta.get("num_loading_workers", 0))] or ["main"]:
-            if not (directory / f"bytes.rank{rank}.{consumer}.jsonl").is_file():
-                problems.append(f"bytes.rank{rank}.{consumer}.jsonl: missing (byte probe never installed)")
+        # Under TP > 1 only tp_rank == 0 reads from the catalog stream (share_tp_batches).
+        if meta.get("tp_rank", 0) == 0:
+            for consumer in [f"w{worker}" for worker in range(meta.get("num_loading_workers", 0))] or ["main"]:
+                if not (directory / f"bytes.rank{rank}.{consumer}.jsonl").is_file():
+                    problems.append(f"bytes.rank{rank}.{consumer}.jsonl: missing (byte probe never installed)")
     if problems:
         return report
 

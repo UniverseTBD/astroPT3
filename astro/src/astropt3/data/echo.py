@@ -22,6 +22,8 @@ def reshuffle_spans(batch, token_ids, *, identity, seed):
     original = batch["input_ids"]
     if original.device.type != "cpu":
         raise ValueError("Echoing requires CPU batches before device transfer")
+    seq_len = original.shape[1]
+    total = original.numel()
     ids = torch.empty_like(original, pin_memory=original.is_pinned())
     ids.copy_(original)
     by_begin = {begin: (placeholder, end) for begin, placeholder, end in token_ids.values()}
@@ -31,18 +33,26 @@ def reshuffle_spans(batch, token_ids, *, identity, seed):
         name for name in token_ids
         if (vals := batch.get(f"{name}_values")) is None or vals.shape[0] > 0
     ]
-    owner = torch.full(original.shape, -1, dtype=torch.int16)
+    owner = torch.full((total,), -1, dtype=torch.int16)
     for idx, name in enumerate(active_names):
-        mask = batch[f"{name}_mask"]
-        if (owner[mask] != -1).any():
-            raise ValueError("Echo batch requires one contiguous span per modality per object")
-        owner[mask] = idx
-    owner_rows = owner.tolist()
+        positions = batch[f"{name}_indices"]
+        if positions.numel():
+            if int(positions.min()) < 0 or int(positions.max()) >= total:
+                raise ValueError("Echo batch requires one contiguous span per modality per object")
+            if seq_len > 0 and bool((positions % seq_len == 0).any()):
+                raise ValueError(
+                    f"modality {name!r} token at sequence position 0 has no preceding token"
+                )
+            if (owner[positions] != -1).any():
+                raise ValueError("Echo batch requires one contiguous span per modality per object")
+            owner[positions] = idx
+            if int((owner == idx).sum()) != positions.numel():
+                raise ValueError("Echo batch requires one contiguous span per modality per object")
+    owner_rows = owner.view(original.shape).tolist()
     echoed = {**batch, "input_ids": ids}
-    for name in token_ids:
-        mask = batch[f"{name}_mask"]
-        echoed[f"{name}_mask"] = torch.zeros_like(mask, pin_memory=mask.is_pinned())
+    new_indices: dict[str, list[int]] = {name: [] for name in token_ids}
     for row_index, (row, owner_row) in enumerate(zip(original.tolist(), owner_rows, strict=True)):
+        row_offset = row_index * seq_len
         cursor = 0
         while cursor < len(row) and row[cursor] != PAD_ID:
             if row[cursor] != BOS_ID:
@@ -78,8 +88,17 @@ def reshuffle_spans(batch, token_ids, *, identity, seed):
             write = start
             for name in order:
                 span_len = len(spans[name])
-                echoed[f"{name}_mask"][row_index, write + 1 : write + span_len - 1] = True
+                new_indices[name].extend(range(row_offset + write + 1, row_offset + write + span_len - 1))
                 write += span_len
+    for name in token_ids:
+        src = batch[f"{name}_indices"]
+        positions = new_indices[name]
+        if len(positions) != src.numel():
+            raise ValueError("Echo batch requires one contiguous span per modality per object")
+        out = torch.tensor(positions, dtype=torch.long)
+        if src.is_pinned():
+            out = out.pin_memory()
+        echoed[f"{name}_indices"] = out
     return echoed
 
 

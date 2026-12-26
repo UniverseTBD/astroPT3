@@ -1,7 +1,10 @@
 """Offline draw-local echoes: packing, scheduling, and worker/main accounting."""
 
 import random
+import threading
 from collections import Counter
+from contextlib import closing, contextmanager, nullcontext
+from itertools import repeat
 from types import SimpleNamespace
 
 import pytest
@@ -26,11 +29,10 @@ class FiniteDraws(PackedMicroBatches):
         self.draws = draws
         self.fetched = []
 
-    def _open_draws(self, worker):  # pyright: ignore[reportIncompatibleMethodOverride] -- deliberately finite test source
+    def _open_draws(self, worker, *, stop=None):  # pyright: ignore[reportIncompatibleMethodOverride] -- deliberately finite test source
         for epoch, records in enumerate(self.draws):
-            self._epoch = epoch
             self.fetched.append(epoch)
-            yield iter(records)
+            yield epoch, iter(records)
 
 
 def _no_io(*args, **kwargs):
@@ -74,7 +76,7 @@ def _pack(config, rows, seq_len, epoch=0):
     sequencer = ObjectSequencer(config)
     objects = [[sequencer.build(record, epoch=epoch) for record in row] for row in rows]
     return flatten_packed_batch(
-        PackedCollator(config, seq_len).collate_rows(objects), config, seq_len
+        PackedCollator(config, seq_len).collate_rows(objects), config
     )
 
 
@@ -124,11 +126,12 @@ def test_draw_schedule_counts_first_exposures_and_keeps_payloads(tiny_config, re
             changed |= not torch.equal(batch["input_ids"], base["input_ids"])
         uses[batch_index] += 1
         for key in base:
-            if key == "position_ids" or key.endswith(("_values", "_positions")):
+            if key in ("position_ids", "cu_seqlens") or key.endswith(("_values", "_positions")):
                 assert torch.equal(batch[key], base[key]), key
         for name in tiny_config.modality_registry().names():
             placeholder = tiny_config.modality_registry().get_config(name).token_ids[1]
-            assert torch.equal(batch[f"{name}_mask"], batch["input_ids"] == placeholder)
+            expected_idx = (batch["input_ids"] == placeholder).reshape(-1).nonzero(as_tuple=True)[0]
+            assert torch.equal(batch[f"{name}_indices"], expected_idx)
     assert changed, "the chosen multimodal replays should redraw span order"
     for base, snapshot in zip(bases, snapshots, strict=True):
         assert ECHO_METADATA not in base
@@ -143,12 +146,12 @@ def test_draw_schedule_counts_first_exposures_and_keeps_payloads(tiny_config, re
 
 
 @pytest.mark.parametrize("modality,seq_len", [("image", 200), ("spectrum", 160), (None, 300)])
-def test_two_draws_never_mix_or_fetch_early_and_keep_tail(
+def test_draws_never_mix_prefetch_at_most_one_ahead_and_keep_tail(
     tiny_config, records, modality, seq_len, monkeypatch
 ):
     if modality:
         records = [_only(record, modality) for record in records]
-    draws = [records[:5], records[5:]]
+    draws = [records[:3], records[3:6], records[6:9]]
     dataset = FiniteDraws(
         tiny_config, 2, seq_len, catalog_stream=TINY_CATALOG_STREAM,
         draws=draws, echo_factor=3, seed=19, rank=2,
@@ -167,16 +170,295 @@ def test_two_draws_never_mix_or_fetch_early_and_keep_tail(
         actual = []
         for reference in expected:
             batch = next(iterator)
-            assert dataset.fetched == list(range(epoch + 1)), "fetched the next draw during echoes"
+            # Bounded depth-1 lookahead: draw epoch+1 may pack during epoch, never epoch+2.
+            assert dataset.fetched[: epoch + 1] == list(range(epoch + 1))
+            assert len(dataset.fetched) <= min(len(draws), epoch + 2), "prefetched more than one draw ahead"
             assert batch[ECHO_METADATA] == reference[ECHO_METADATA]
             _assert_tensors_equal(batch, reference)
             actual.append(batch)
         assert Counter(_payload_key(batch) for batch in actual) == {
             _payload_key(base): 3 for base in bases
         }
-        assert sum(int((batch["input_ids"] == BOS_ID).sum()) for batch in actual) == 15
+        assert sum(int((batch["input_ids"] == BOS_ID).sum()) for batch in actual) == 9
     with pytest.raises(StopIteration):
         next(iterator)
+
+
+def test_draw_lookahead_overlaps_next_draw_and_bounds_depth(tiny_config, records, monkeypatch):
+    """Next draw begins preparing during draw 0 echoes, but draw 2 blocks until draw 0 finishes."""
+    draw1_started = threading.Event()
+    release_draw1 = threading.Event()
+    draw1_consumed = threading.Event()
+    draw2_started = threading.Event()
+    closed = threading.Event()
+
+    class GatedDraws(PackedMicroBatches):
+        def _open_draws(self, worker, *, stop=None):  # pyright: ignore[reportIncompatibleMethodOverride]
+            def draw1_records():
+                yield records[1]
+                draw1_consumed.set()
+
+            try:
+                yield 0, iter([records[0]])
+                draw1_started.set()
+                assert release_draw1.wait(timeout=5.0), "draw 1 was never released"
+                yield 1, draw1_records()
+                draw2_started.set()
+                yield 2, iter([records[2]])
+            finally:
+                closed.set()
+
+    dataset = GatedDraws(
+        tiny_config, 1, 300, catalog_stream=TINY_CATALOG_STREAM, echo_factor=3, seed=7
+    )
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: SimpleNamespace(id=0))
+    with closing(iter(dataset)) as iterator:
+        first = next(iterator)
+        assert first[ECHO_METADATA] == (0, 3)
+        # Draw 1 starts preparing in the background while draw 0 is still echoing.
+        assert draw1_started.wait(timeout=2.0), "draw 1 did not start prefetching during draw 0"
+        release_draw1.set()
+        assert draw1_consumed.wait(timeout=2.0), "draw 1 did not finish packing during draw 0"
+        # Even after draw 1 finishes packing, draw 2 must NOT be pulled until draw 0 finishes.
+        assert not draw2_started.wait(timeout=0.15), "prefetched draw 2 while draw 0 was still active"
+        assert next(iterator)[ECHO_METADATA] == (1, 3)
+        assert next(iterator)[ECHO_METADATA] == (2, 3)
+        # Transitioning to draw 1 immediately serves the already-packed draw 1 and unblocks draw 2.
+        draw1_first = next(iterator)
+        assert draw1_first[ECHO_METADATA] == (0, 3)
+        assert draw2_started.wait(timeout=2.0), "draw 2 did not start after draw 0 completed"
+    assert closed.is_set(), "closing iterator early must close the upstream draw generator"
+
+
+def test_draw_lookahead_aborts_packing_on_early_close(tiny_config, records, monkeypatch):
+    """Closing the iterator while draw 1 is packing stops without finishing the draw."""
+    draw1_packing = threading.Event()
+    closed = threading.Event()
+
+    class InfiniteSecondDraw(PackedMicroBatches):
+        def _open_draws(self, worker, *, stop=None):  # pyright: ignore[reportIncompatibleMethodOverride]
+            def infinite_records():
+                for i, record in enumerate(repeat(records[1])):
+                    if i == 2:
+                        draw1_packing.set()
+                    yield record
+
+            try:
+                yield 0, iter([records[0]])
+                yield 1, infinite_records()
+            finally:
+                closed.set()
+
+    dataset = InfiniteSecondDraw(
+        tiny_config, 1, 300, catalog_stream=TINY_CATALOG_STREAM, echo_factor=2, seed=7
+    )
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: SimpleNamespace(id=0))
+    with closing(iter(dataset)) as iterator:
+        assert next(iterator)[ECHO_METADATA] == (0, 2)
+        assert draw1_packing.wait(timeout=2.0), "draw 1 did not start packing during draw 0"
+    assert closed.is_set(), "early close must abort mid-pack and close the upstream draw generator"
+
+
+def test_draw_lookahead_defers_errors_until_draw_boundary(tiny_config, records, monkeypatch):
+    """A failure while prefetching draw 1 must not corrupt draw 0 and must surface at draw 1."""
+    draw1_failed = threading.Event()
+    closed = threading.Event()
+
+    class FailingSecondDraw(PackedMicroBatches):
+        def _open_draws(self, worker, *, stop=None):  # pyright: ignore[reportIncompatibleMethodOverride]
+            try:
+                yield 0, iter([records[0]])
+                draw1_failed.set()
+                raise ValueError("bad draw 1")
+            finally:
+                closed.set()
+
+    dataset = FailingSecondDraw(
+        tiny_config, 1, 300, catalog_stream=TINY_CATALOG_STREAM, echo_factor=2, seed=5
+    )
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: SimpleNamespace(id=0))
+    with closing(iter(dataset)) as iterator:
+        assert next(iterator)[ECHO_METADATA] == (0, 2)
+        assert next(iterator)[ECHO_METADATA] == (1, 2)
+        with pytest.raises(ValueError, match="bad draw 1"):
+            next(iterator)
+    assert closed.is_set()
+
+    # Closing after draw 0's first exposure suppresses the prefetched draw-1 error cleanly.
+    draw1_failed.clear()
+    closed.clear()
+    with closing(iter(dataset)) as iterator:
+        assert next(iterator)[ECHO_METADATA] == (0, 2)
+        assert draw1_failed.wait(timeout=2.0)
+    assert closed.is_set()
+
+
+_EBV_SPEC = {
+    "anchors": [{
+        "name": "north", "draw_weight": 1, "repo": "offline/north",
+        "decoder": "scalars", "scalar_columns": {"ebv": "ebv"},
+    }],
+    "catalogs": [],
+    "partitions_per_chunk": 1,
+}
+
+
+def _ebv_config():
+    from astropt3.configuration_astropt3 import DEFAULT_MODALITIES, AstroPT3Config
+
+    return AstroPT3Config(modalities=[m for m in DEFAULT_MODALITIES if m["name"] == "ebv"])
+
+
+def test_draw_lookahead_runs_real_local_cluster_on_background_thread(monkeypatch):
+    """Real in-process Dask LocalCluster + Client work and tear down on the prefetch thread."""
+    import pandas as pd
+    from dask.distributed import LocalCluster
+    from lsdb.loaders.dataframe.from_dataframe import from_dataframe
+
+    rows = pd.DataFrame({
+        "ra": [10.0, 70.0, 130.0, 190.0],
+        "dec": [0.0, 0.0, 0.0, 0.0],
+        "ebv": [0.05, 0.10, 0.15, 0.20],
+        "object_id": [f"obj-{i}" for i in range(4)],
+    })
+    catalog = from_dataframe(rows, catalog_name="north", lowest_order=1, highest_order=1, partition_rows=1)
+    monkeypatch.setattr(catalog_stream, "LocalCluster", LocalCluster)
+    monkeypatch.setattr(catalog_stream, "open_catalog", lambda url, **kw: catalog)
+    dataset = PackedMicroBatches(_ebv_config(), 1, 16, catalog_stream=_EBV_SPEC, echo_factor=2, seed=3)
+    with closing(iter(dataset)) as iterator:
+        batches = [next(iterator) for _ in range(3)]
+    assert [batch[ECHO_METADATA] for batch in batches] == [(0, 2), (1, 2), (0, 2)]
+    assert all(batch["ebv_indices"].numel() > 0 for batch in batches)
+    assert not any(t.name == "astropt3-draw-prefetch" and t.is_alive() for t in threading.enumerate())
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_draw_lookahead_retry_backoff_cancels_or_recovers(monkeypatch, cancel):
+    """Retry backoff under lookahead wakes on early close and recovers otherwise."""
+    import time
+
+    import nested_pandas as npd
+
+    frame0 = npd.NestedFrame({"object_id": ["obj-0"], "ebv": [0.1]})
+    frame1 = npd.NestedFrame({"object_id": ["obj-1"], "ebv": [0.2]})
+    in_backoff = threading.Event()
+    waits: list[float | None] = []
+    seeds: list[int] = []
+    clusters = 0
+
+    @contextmanager
+    def fake_cluster(**kw):
+        nonlocal clusters
+        clusters += 1
+        yield object()
+
+    class FlakyStream:
+        npartitions = 1
+
+        def __init__(self, *args, **kwargs):
+            seeds.append(kwargs["seed"])
+
+        def __iter__(self):
+            if clusters == 1:
+                yield frame0
+                raise OSError("transient blip")
+            yield from repeat(frame1)
+
+    monkeypatch.setattr(catalog_stream, "LocalCluster", fake_cluster)
+    monkeypatch.setattr(catalog_stream, "Client", lambda *a: nullcontext())
+    monkeypatch.setattr(catalog_stream, "open_catalog", lambda *a, **k: object())
+    monkeypatch.setattr(catalog_stream, "InfiniteStream", FlakyStream)
+    dataset = PackedMicroBatches(_ebv_config(), 1, 16, catalog_stream=_EBV_SPEC, echo_factor=2, seed=3)
+    orig_draws = dataset.catalog_stream.draws
+
+    def spy_draws(*, stop=None, **kwargs):
+        assert stop is not None
+        orig_wait = stop.wait
+
+        def tracked_wait(timeout=None):
+            waits.append(timeout)
+            in_backoff.set()
+            return orig_wait(timeout if cancel else 0)
+
+        monkeypatch.setattr(stop, "wait", tracked_wait)
+        return orig_draws(stop=stop, **kwargs)
+
+    monkeypatch.setattr(dataset.catalog_stream, "draws", spy_draws)
+    if cancel:
+        with closing(iter(dataset)) as iterator:
+            assert next(iterator)[ECHO_METADATA] == (0, 2)
+            assert in_backoff.wait(timeout=2.0), "draw 1 did not enter retry backoff"
+            closed_at = time.perf_counter()
+        assert time.perf_counter() - closed_at < 1.0
+        assert clusters == 1
+    else:
+        with closing(iter(dataset)) as iterator:
+            batches = [next(iterator) for _ in range(3)]
+        assert [batch[ECHO_METADATA] for batch in batches] == [(0, 2), (1, 2), (0, 2)]
+        assert not torch.equal(batches[2]["ebv_values"], batches[0]["ebv_values"])
+        assert clusters == 2
+        assert waits == [5]
+        assert len(set(seeds)) == 2
+    assert not any(t.name == "astropt3-draw-prefetch" and t.is_alive() for t in threading.enumerate())
+
+
+def test_draw_lookahead_keeps_dataset_picklable_and_isolates_iterators(tiny_config, records, monkeypatch):
+    """Active iterators leave the dataset picklable and isolate stop events and epochs."""
+    import pickle
+
+    picklable = FiniteDraws(
+        tiny_config, 1, 300, catalog_stream=TINY_CATALOG_STREAM,
+        draws=[[records[0]], [records[1]]], echo_factor=2, seed=3,
+    )
+    with closing(iter(picklable)) as iterator:
+        assert next(iterator)[ECHO_METADATA] == (0, 2)
+        assert pickle.loads(pickle.dumps(picklable)).echo_factor == 2
+
+    dataset = PackedMicroBatches(
+        tiny_config, 1, 300, catalog_stream=TINY_CATALOG_STREAM, echo_factor=2, seed=3
+    )
+    stops: list[threading.Event] = []
+    lock = threading.Lock()
+
+    def fake_draws(*, stop=None, **kwargs):
+        assert stop is not None
+        with lock:
+            epoch = len(stops) + 1
+            stops.append(stop)
+        yield epoch, iter([records[0]])
+        stop.wait(timeout=5.0)
+
+    monkeypatch.setattr(dataset.catalog_stream, "draws", fake_draws)
+    with closing(iter(dataset)) as first, closing(iter(dataset)) as second:
+        batch_first = next(first)
+        batch_second = next(second)
+        assert batch_first[ECHO_METADATA] == (0, 2)
+        assert batch_second[ECHO_METADATA] == (0, 2)
+        _assert_tensors_equal(batch_first, _pack(tiny_config, [[records[0]]], 300, epoch=1))
+        _assert_tensors_equal(batch_second, _pack(tiny_config, [[records[0]]], 300, epoch=2))
+        assert dataset._epoch == 0
+        assert len(stops) == 2 and stops[0] is not stops[1]
+        first.close()
+        assert stops[0].is_set() and not stops[1].is_set()
+    assert stops[1].is_set()
+
+
+def test_draw_lookahead_stops_catalog_open(tiny_config, monkeypatch):
+    """Stop halts catalog opening after the in-flight catalog returns."""
+    stop = threading.Event()
+    opened: list[str] = []
+
+    def open_and_stop(url, **kwargs):
+        opened.append(url)
+        stop.set()
+        return object()
+
+    monkeypatch.setattr(catalog_stream, "LocalCluster", lambda **kw: nullcontext())
+    monkeypatch.setattr(catalog_stream, "Client", lambda *a: nullcontext())
+    monkeypatch.setattr(catalog_stream, "open_catalog", open_and_stop)
+    stream = catalog_stream.CatalogStream(TINY_CATALOG_STREAM, tiny_config)
+    assert list(stream.draws(seed=0, rank=0, worker_id=0, stop=stop)) == []
+    assert len(opened) == 1
 
 
 @pytest.mark.parametrize("factor", [1, 3])
@@ -197,8 +479,8 @@ def test_empty_and_tiny_draws_emit_only_nonempty_padded_tails(tiny_config, recor
         assert int((batch["input_ids"] == BOS_ID).sum()) == 1
         assert (batch["input_ids"][1] == PAD_ID).all()
         assert (batch["position_ids"][1] == 0).all()
-    assert sum(bool(batch["legacy_north_g_mask"].any()) for batch in batches) == 2
-    assert sum(bool(batch["spectra_mask"].any()) for batch in batches) == 2
+    assert sum(batch["legacy_north_g_indices"].numel() > 0 for batch in batches) == 2
+    assert sum(batch["spectra_indices"].numel() > 0 for batch in batches) == 2
     assert list(FiniteDraws(
         tiny_config, 2, 200, catalog_stream=TINY_CATALOG_STREAM, draws=[[], []], echo_factor=3
     )) == []
@@ -256,7 +538,7 @@ def test_worker_metadata_is_stripped_with_telemetry_off_or_on(
         assert record["tokens_total"] == 271
         assert record["tokens_nonpad"] == int((batch["input_ids"] != PAD_ID).sum())
         assert record["rows"] == 1
-        anchor = "south" if batch["spectra_mask"].any() else "north"
+        anchor = "south" if batch["spectra_indices"].numel() else "north"
         assert record["anchor_counts"] == {anchor: {"objects": 1, "tokens_nonpad": record["tokens_nonpad"]}}
         assert record["fresh_anchor_counts"] == (record["anchor_counts"] if index == 0 else {})
         assert record["replayed_anchor_counts"] == (record["anchor_counts"] if index else {})
@@ -264,9 +546,9 @@ def test_worker_metadata_is_stripped_with_telemetry_off_or_on(
         for prefix, include in (("fresh", index == 0), ("replayed", index > 0)):
             for field in ("micro_batches", "tokens_nonpad", "rows"):
                 assert record[f"{prefix}_{field}"] == (record[field] if include else 0)
-            for field, suffix in (("loss_tokens", "_mask"), ("target_values", "_values")):
+            for field, suffix in (("loss_tokens", "_indices"), ("target_values", "_values")):
                 counts = {
-                    name.removesuffix(suffix): int(value.sum()) if suffix == "_mask" else value.numel()
+                    name.removesuffix(suffix): value.numel()
                     for name, value in batch.items() if name.endswith(suffix) and value.numel()
                 }
                 counts = {name: count for name, count in counts.items() if count}

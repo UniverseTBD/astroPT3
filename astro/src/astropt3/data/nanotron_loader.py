@@ -7,7 +7,9 @@ because nanotron only moves top-level tensors to the device.
 from __future__ import annotations
 
 import math
+import queue
 import re
+import threading
 import zlib
 from collections.abc import Mapping
 from typing import Any
@@ -19,9 +21,9 @@ import torch
 import torch.distributed as dist
 
 from ..configuration_astropt3 import AstroPT3Config
-from ..modalities import BOX_DIM, photon_group
+from ..modalities import BOX_DIM, packed_cu_seqlens, photon_group
 from .echo import echo_draw, validate_echo_factor
-from .hf_listing import share_hats_metadata, share_hf_listing
+from .hf_listing import seed_hf_listing, share_hats_metadata, share_hf_listing
 from .packing import ObjectSequencer, PackedCollator
 from . import telemetry
 from .telemetry import ANCHOR_METADATA, install_byte_probe, instrument, telemetry_dir
@@ -43,24 +45,33 @@ def hf_config_from_modalities(modalities, **extra) -> AstroPT3Config:
     )
 
 
-def flatten_packed_batch(batch: dict, config: AstroPT3Config, seq_len: int) -> dict:
-    """Convert ``PackedCollator`` output to nanotron's flat input contract."""
+def flatten_packed_batch(batch: dict, config: AstroPT3Config) -> dict:
+    """Convert ``PackedCollator`` output to nanotron's flat input contract.
+
+    Precomputes flat ``int64`` token indices and ``int32`` ``cu_seqlens`` on CPU
+    so training avoids GPU ``aten::nonzero`` syncs on boolean masks.
+    """
     registry = config.modality_registry()
-    batch_size = batch["input_ids"].shape[0]
+    input_ids = batch["input_ids"]
+    position_ids = batch["position_ids"]
     flat = {
-        "input_ids": batch["input_ids"],
-        "position_ids": batch["position_ids"],
+        "input_ids": input_ids,
+        "position_ids": position_ids,
+        "cu_seqlens": packed_cu_seqlens(input_ids, position_ids, config.pad_token_id),
     }
     for name in registry.names():
         modality = registry.get_config(name)
         if name in batch["modality_masks"]:
-            flat[f"{name}_mask"] = batch["modality_masks"][name]
+            mask = batch["modality_masks"][name]
+            if mask.shape[1] > 0 and mask[:, 0].any():
+                raise ValueError(
+                    f"modality {name!r} token at sequence position 0 has no preceding token"
+                )
+            flat[f"{name}_indices"] = mask.reshape(-1).nonzero(as_tuple=True)[0]
             flat[f"{name}_values"] = batch["modality_values"][name]
             flat[f"{name}_positions"] = batch["modality_positions"][name]
         else:
-            flat[f"{name}_mask"] = torch.zeros(
-                (batch_size, seq_len), dtype=torch.bool
-            )
+            flat[f"{name}_indices"] = torch.empty((0,), dtype=torch.long)
             flat[f"{name}_values"] = torch.empty(
                 (0, modality.input_size), dtype=torch.float32
             )
@@ -74,24 +85,23 @@ def flatten_packed_batch(batch: dict, config: AstroPT3Config, seq_len: int) -> d
 
 def regroup_micro_batch(flat: dict, names) -> dict:
     """Convert a flat nanotron micro-batch to HF model keyword arguments."""
+    shape = flat["input_ids"].shape
+    device = flat["input_ids"].device
+
+    def mask_for(name: str) -> torch.Tensor:
+        if f"{name}_indices" in flat:
+            mask = torch.zeros(shape[0] * shape[1], dtype=torch.bool, device=device)
+            mask[flat[f"{name}_indices"]] = True
+            return mask.view(shape)
+        return flat[f"{name}_mask"]
+
+    active = [name for name in names if flat[f"{name}_values"].shape[0]]
     return {
         "input_ids": flat["input_ids"],
         "position_ids": flat["position_ids"],
-        "modality_values": {
-            name: flat[f"{name}_values"]
-            for name in names
-            if flat[f"{name}_values"].shape[0]
-        },
-        "modality_masks": {
-            name: flat[f"{name}_mask"]
-            for name in names
-            if flat[f"{name}_mask"].any()
-        },
-        "modality_positions": {
-            name: flat[f"{name}_positions"]
-            for name in names
-            if flat[f"{name}_values"].shape[0]
-        },
+        "modality_values": {name: flat[f"{name}_values"] for name in active},
+        "modality_masks": {name: mask_for(name) for name in active},
+        "modality_positions": {name: flat[f"{name}_positions"] for name in active},
     }
 
 
@@ -209,8 +219,17 @@ _EXCEPTION_AS_DATA_SUBSCRIPT = re.compile(
 )
 
 
+_RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (httpx.HTTPError, OSError, TimeoutError)
+try:
+    import httpx2  # huggingface_hub >= 2 raises httpx2.HTTPError (not httpx.HTTPError)
+except ImportError:
+    pass
+else:
+    _RETRYABLE_ERRORS = (*_RETRYABLE_ERRORS, httpx2.HTTPError)
+
+
 def _retryable(error: Exception) -> bool:
-    if isinstance(error, (httpx.HTTPError, OSError, TimeoutError)):
+    if isinstance(error, _RETRYABLE_ERRORS):
         return True
     if isinstance(error, RuntimeError) and "client has been closed" in str(error):
         return True
@@ -255,18 +274,77 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         self.collator = PackedCollator(config, seq_len=seq_len)
 
     def _open_records(self, worker):
-        for records in self._open_draws(worker):
+        for epoch, records in self._open_draws(worker):
+            self._epoch = epoch
             yield from records
 
-    def _open_draws(self, worker):
-        """Yield finite record iterators, one per upstream catalog draw."""
+    def _open_draws(self, worker, *, stop=None):
+        """Yield (epoch, finite record iterator) pairs, one per upstream catalog draw."""
         worker_id, workers = (worker.id, worker.num_workers) if worker else (0, 1)
-        for epoch, records in self.catalog_stream.draws(
+        return self.catalog_stream.draws(
             seed=self.seed, rank=self.rank, worker_id=worker_id,
             shard=(self.rank * workers + worker_id, self.dp_size * workers),
-        ):
-            self._epoch = epoch
-            yield records
+            stop=stop,
+        )
+
+    def _prefetch_packed_draws(self, worker):
+        """Pack the next draw on a background thread while echoing the current one."""
+        # HfFileSystem only copies cached listings to new threads from the main thread's instance.
+        seed_hf_listing(self.catalog_stream.hf_listing)
+        ready: queue.Queue[Any] = queue.Queue()
+        permits = threading.Semaphore(1)  # 1 lookahead draw beyond the active draw
+        stop = threading.Event()
+        done = object()
+
+        def produce() -> None:
+            draws = None
+            try:
+                if stop.is_set():
+                    return
+                draws = self._open_draws(worker, stop=stop)
+                for epoch, records in draws:
+                    if stop.is_set():
+                        return
+                    batches = []
+                    for batch in self._pack_records(records, flush_tail=True, epoch=epoch):
+                        if stop.is_set():
+                            return
+                        batches.append(batch)
+                    if not batches:
+                        continue
+                    ready.put((epoch, batches))
+                    del batches, records
+                    permits.acquire()
+                    if stop.is_set():
+                        return
+                if not stop.is_set():
+                    ready.put(done)
+            except BaseException as exc:
+                if not stop.is_set():
+                    ready.put(exc)
+            finally:
+                if close := getattr(draws, "close", None):
+                    close()
+
+        thread = threading.Thread(target=produce, name="astropt3-draw-prefetch", daemon=True)
+        thread.start()
+        try:
+            while (item := ready.get()) is not done:
+                if isinstance(item, BaseException):
+                    raise item
+                try:
+                    yield item
+                finally:
+                    item = None
+                permits.release()
+        finally:
+            stop.set()
+            permits.release()
+            while not ready.empty():
+                ready.get_nowait()
+            # shortcut: in-flight Dask/HF fetches cannot be interrupted mid-call,
+            # so teardown caps wait at 5s; revisit if num_workers=0 needs hard close.
+            thread.join(timeout=5.0)
 
     def __iter__(self):
         worker = torch.utils.data.get_worker_info()
@@ -275,28 +353,29 @@ class PackedMicroBatches(torch.utils.data.IterableDataset):
         if self.echo_factor == 1:
             yield from self._pack_records(self._open_records(worker))
             return
-        for records in self._open_draws(worker):
-            batches = list(self._pack_records(records, flush_tail=True))
+        for epoch, batches in self._prefetch_packed_draws(worker):
             yield from echo_draw(
                 batches, self.config, echo_factor=self.echo_factor,
-                seed=consumer_seed(self.seed, self.rank, worker_id, self._epoch),
+                seed=consumer_seed(self.seed, self.rank, worker_id, epoch),
             )
             del batches
 
-    def _pack_records(self, records, *, flush_tail=False):
+    def _pack_records(self, records, *, flush_tail=False, epoch: int | None = None):
         rows: list[list] = [[] for _ in range(self.micro_batch_size)]
         used = [0] * self.micro_batch_size
         track_anchors = telemetry_dir() is not None
         by_anchor: dict[str, dict[str, int]] = {}
 
         def flatten(batch):
-            flat = flatten_packed_batch(batch, self.config, self.seq_len)
+            flat = flatten_packed_batch(batch, self.config)
             if by_anchor:
                 flat[ANCHOR_METADATA] = by_anchor
             return flat
 
         for record in records:
-            obj = self.sequencer.build(record, epoch=self._epoch)
+            obj = self.sequencer.build(
+                record, epoch=self._epoch if epoch is None else epoch
+            )
             if len(obj) > self.seq_len:
                 raise ValueError(
                     f"object of length {len(obj)} exceeds seq_len {self.seq_len}"

@@ -597,19 +597,19 @@ data_stages:
           partitions_per_chunk: 4
           worker_memory_limit: 64GiB
       seed: 42
-      # Each worker owns a catalog stream; size for available CPU/RAM.
-      num_loading_workers: 8
+      # Each worker owns a catalog stream; cap at 4 for TP=1 (<=16/node on 4-GPU boxes).
+      num_loading_workers: 4
 optimizer:
   accumulate_grad_in_fp32: true
   clip_grad: 1.0
   learning_rate_scheduler:
-    learning_rate: 0.0003 # alpha-2 (#113): WSD 80/20 linear-to-zero
+    learning_rate: 0.0006 # Anchor 1 (85M) LR sweep (#125): GBS=2.10M WSD 80/20
     lr_warmup_steps: 2000
     lr_warmup_style: linear
     lr_decay_style: linear
     # explicit: nanotron helpers.py subtracts both warmup and decay_starting_step when null
-    lr_decay_steps: 2000
-    lr_decay_starting_step: 8000
+    lr_decay_steps: 20000
+    lr_decay_starting_step: 80000
     min_decay_lr: 0.0
   optimizer_factory:
     adam_beta1: 0.9
@@ -624,9 +624,7 @@ optimizer:
   zero_stage: 1
 tokens:
   sequence_length: 4096
-  train_steps:
-    10000 # placeholder ~21B tokens (~4 pilot epochs);
-    # token budget finalized at launch (Phase 5)
+  train_steps: 100000 # 209.7B padded slots (~167B non-pad @ ~80% fill; ~1 fresh DR11 mc=3 pass at echo=4)
   micro_batch_size: 16
   batch_accumulation_per_replica: 1
   val_check_interval: 100
@@ -635,6 +633,7 @@ tokens:
   limit_test_batches: 0 # source-backed val/probe sweeps)
 checkpoints:
   checkpoints_path: ../astroPTv3_checkpoints/astropt3-190m-dual-anchor
+  checkpoints_path_is_shared_file_system: true
   checkpoint_schedule: pythia # steps 1,2,4,...,512 + every interval
   checkpoint_interval: 1000
   save_initial_state: false

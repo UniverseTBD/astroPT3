@@ -18,6 +18,7 @@ from torch import nn
 
 from .tokenization import (
     FIXED_IMAGE_CATEGORIES,
+    PAD_ID,
     PHOTON_GROUPS,
     PHOTON_PLACEHOLDER_TO_GROUP,
     photon_group,
@@ -33,6 +34,27 @@ def left_shift_mask(mask: torch.Tensor) -> torch.Tensor:
     shifted = torch.zeros_like(mask)
     shifted[:, :-1] = mask[:, 1:]
     return shifted
+
+
+def packed_cu_seqlens(
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    pad_token_id: int | None = PAD_ID,
+) -> torch.Tensor:
+    """Segment boundaries for packed objects, collapsing contiguous pad runs per row."""
+    flat_pos = position_ids.reshape(-1)
+    starts = flat_pos == 0
+    if pad_token_id is not None:
+        is_pad = input_ids.reshape(-1) == pad_token_id
+        prev_pad = torch.zeros_like(is_pad)
+        prev_pad[1:] = is_pad[:-1]
+        if position_ids.ndim == 2 and position_ids.shape[1] > 0:
+            prev_pad[:: position_ids.shape[1]] = False  # cap pad segments at seq_len (FA2 max_seqlen)
+        starts = starts & ~(is_pad & prev_pad)
+    start_indices = torch.where(starts)[0].to(torch.int32)
+    return torch.cat(
+        [start_indices, torch.tensor([flat_pos.numel()], dtype=torch.int32, device=start_indices.device)]
+    )
 
 
 def make_4d_boxes(
@@ -469,9 +491,10 @@ def embed_modalities(
     input_ids: torch.Tensor,
     position_ids: torch.Tensor | None,
     modality_values: dict[str, torch.Tensor],
-    modality_masks: dict[str, torch.Tensor],
+    modality_masks: dict[str, torch.Tensor] | None,
     modality_positions: dict[str, torch.Tensor],
     *,
+    modality_indices: dict[str, torch.Tensor] | None = None,
     pre_flow_scale: float = 0.0,
     latent_sigma: float = 0.0,
     add_noise=None,
@@ -481,6 +504,10 @@ def embed_modalities(
     next_query_box: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     """Flow patch values, encode 4D boxes / standalone positions, and scatter-add onto ``embeds``."""
+    if modality_indices is None and modality_masks is None:
+        raise ValueError("embed_modalities requires modality_indices or modality_masks")
+    if modality_indices is not None:
+        modality_masks = None
     plan: ModalityPlan = owner.modality_plan
     box_embedder, encoders, flows, pos_embeds = owner.box_embedder, owner.encoders, owner.flows, owner.pos_embeds
     if add_noise is None:
@@ -488,21 +515,36 @@ def embed_modalities(
 
     dtype = embeds.dtype
     flat_embeds = embeds.reshape(-1, embeds.shape[-1])
-    delta = torch.zeros_like(flat_embeds)
     flow_targets: dict[str, torch.Tensor] = {}
     flow_logdets: dict[str, torch.Tensor] = {}
     doc_ids = (position_ids.reshape(-1) == 0).cumsum(0) if not values_are_latents and position_ids is not None else None
+    derived_indices: dict[str, torch.Tensor] = {}
 
-    def span_object_ids(mask: torch.Tensor) -> torch.Tensor:
-        if doc_ids is None or position_ids is None or position_ids.shape != mask.shape:
+    def index_for(name: str) -> torch.Tensor:
+        if modality_indices is not None:
+            return modality_indices[name]
+        if name not in derived_indices:
+            assert modality_masks is not None
+            derived_indices[name] = modality_masks[name].reshape(-1).nonzero(as_tuple=True)[0]
+        return derived_indices[name]
+
+    def span_object_ids(name: str) -> torch.Tensor:
+        expected_shape = modality_masks[name].shape if modality_masks is not None else input_ids.shape
+        if doc_ids is None or position_ids is None or position_ids.shape != expected_shape:
             raise ValueError("JetFormer flows require packed position_ids matching the modality mask")
-        return doc_ids[mask.reshape(-1)]
+        return doc_ids.index_select(0, index_for(name))
 
     # Include zero-shot held-out photon spans so they flow and embed identically to configured bands.
     extra_by_group: dict[str, list[str]] = {}
-    for name, mask in modality_masks.items():
-        if name not in plan.groups and name in modality_values and modality_values[name].shape[0] > 0:
-            extra_by_group.setdefault(resolve_module_key(name, plan.groups, flows, input_ids, mask), []).append(name)
+    if modality_masks is not None:
+        for name, mask in modality_masks.items():
+            if name not in plan.groups and name in modality_values and modality_values[name].shape[0] > 0:
+                extra_by_group.setdefault(resolve_module_key(name, plan.groups, flows, input_ids, mask), []).append(name)
+
+    obs_indices: list[torch.Tensor] = []
+    obs_vals: list[torch.Tensor] = []
+    qry_indices: list[torch.Tensor] = []
+    qry_vals: list[torch.Tensor] = []
 
     for group, members in plan.group_members.items():
         active = [n for n in members if n in modality_values and modality_values[n].shape[0] > 0] + extra_by_group.get(group, [])
@@ -518,7 +560,8 @@ def embed_modalities(
         assert box_embedder is not None
         lengths = [modality_values[n].shape[0] for n in active]
         has_tokens = lengths[0] > 0
-        if has_tokens and check_col0 and torch.stack([modality_masks[n][:, 0] for n in active]).any():
+        group_idx = torch.cat([index_for(n) for n in active], dim=0)
+        if has_tokens and check_col0 and (group_idx % input_ids.shape[1] == 0).any():
             raise ValueError(
                 f"photon group '{group}' token at sequence position 0 has no "
                 "preceding token to query it from (missing <|bos|>?)"
@@ -540,7 +583,7 @@ def embed_modalities(
             if has_tokens:
                 ids_list, offset = [], None
                 for name in active:
-                    span_ids = span_object_ids(modality_masks[name])
+                    span_ids = span_object_ids(name)
                     span_ids = span_ids if offset is None else span_ids + offset
                     ids_list.append(span_ids)
                     offset = span_ids[-1] + 1
@@ -553,10 +596,10 @@ def embed_modalities(
             for name, z_m, ld_m in zip(active, z_g.split(lengths), logdet_g.split(lengths), strict=True):
                 flow_targets[name], flow_logdets[name] = z_m, ld_m
         enc_g = encoders[group](embed_z_g.to(dtype)) + obs_g.to(dtype)
-        for name, enc_m, qry_m in zip(active, enc_g.split(lengths), query_g.split(lengths), strict=True):
-            mask = modality_masks[name]
-            delta = delta.index_put((mask.reshape(-1),), enc_m.to(dtype), accumulate=True)
-            delta = delta.index_put((left_shift_mask(mask).reshape(-1),), qry_m.to(dtype), accumulate=True)
+        obs_indices.append(group_idx)
+        obs_vals.append(enc_g.to(dtype))
+        qry_indices.append(group_idx - 1)
+        qry_vals.append(query_g.to(dtype))
 
     for name in plan.standalone_names:
         if not keep_empty_in_graph and (name not in modality_values or modality_values[name].shape[0] == 0):
@@ -564,16 +607,26 @@ def embed_modalities(
         values = modality_values[name]
         if name not in plan.scalar_names and not values_are_latents:
             values = add_noise(values, plan.pre_flow_noise_max.get(name, 0.0) * pre_flow_scale)
-            ids = span_object_ids(modality_masks[name]) if values.shape[0] else values.new_empty((0,), dtype=torch.long)
+            ids = span_object_ids(name) if values.shape[0] else values.new_empty((0,), dtype=torch.long)
             z, logdet = flows[name](values, modality_positions[name], ids)
             flow_targets[name], flow_logdets[name] = z, logdet
             values = add_noise(z, latent_sigma)
         content = encoders[name](values.to(dtype))
         if name in pos_embeds:
             content = content + pos_embeds[name](modality_positions[name]).to(dtype)
-        delta = delta.index_put((modality_masks[name].reshape(-1),), content.to(dtype), accumulate=True)
+        obs_indices.append(index_for(name))
+        obs_vals.append(content.to(dtype))
 
-    out = (flat_embeds + delta).view_as(embeds)
+    # Separate obs and query scatters: each set has unique flat indices (deterministic, no atomic races).
+    if obs_vals or qry_vals:
+        delta = torch.zeros_like(flat_embeds)
+        if obs_vals:
+            delta = delta.index_add(0, torch.cat(obs_indices, dim=0), torch.cat(obs_vals, dim=0))
+        if qry_vals:
+            delta = delta.index_add(0, torch.cat(qry_indices, dim=0), torch.cat(qry_vals, dim=0))
+        out = (flat_embeds + delta).view_as(embeds)
+    else:
+        out = flat_embeds.view_as(embeds)
     if next_query_box is not None:
         assert box_embedder is not None
         q = box_embedder.encode_query(next_query_box).to(dtype)
