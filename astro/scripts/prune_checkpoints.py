@@ -24,7 +24,7 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
 
 LOCK_FILE = ".prune_checkpoints.lock"
 
@@ -80,15 +80,37 @@ def _acquire_lock(checkpoints_dir: Path) -> Iterator[bool]:
         os.close(fd)
 
 
+def parse_protect_steps(values: Iterable[str] | None) -> set[int]:
+    """Parse comma-separated positive step numbers (empty items ignored)."""
+    steps: set[int] = set()
+    for raw in values or ():
+        for token in raw.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            try:
+                step = int(token)
+            except ValueError as exc:
+                raise ValueError(f"invalid step in --protect-steps: {token!r}") from exc
+            if step <= 0:
+                raise ValueError(f"--protect-steps must be positive integers, got {step}")
+            steps.add(step)
+    return steps
+
+
 def prune_once(
     checkpoints_dir: Path,
     *,
     keep_full: int = 2,
+    protect_steps: Iterable[int] = (),
     dry_run: bool = False,
 ) -> list[int]:
     """Strip ``optimizer/`` from completed checkpoints older than the newest ``keep_full``."""
     if keep_full < 1:
         raise ValueError("keep_full must be >= 1 so latest.txt stays resumable")
+    protect = set(protect_steps)
+    if any(isinstance(s, bool) or s <= 0 for s in protect):
+        raise ValueError("protect_steps must be positive integers")
     if not checkpoints_dir.is_dir() or read_latest_step(checkpoints_dir) is None:
         return []
 
@@ -101,7 +123,7 @@ def prune_once(
         if len(steps) <= keep_full:
             return []
 
-        protected = set(steps[-keep_full:]) | {latest_step}
+        protected = set(steps[-keep_full:]) | {latest_step} | protect
         pruned: list[int] = []
         for step in steps:
             if step in protected:
@@ -136,6 +158,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoints-dir", type=Path, required=True)
     parser.add_argument("--keep-full", type=int, default=2, help="newest completed checkpoints to keep full (>=1)")
+    parser.add_argument(
+        "--protect-steps",
+        action="append",
+        default=[],
+        help="comma-separated checkpoint steps to always keep full (e.g. 80000,100000)",
+    )
     parser.add_argument("--watch", type=float, default=0.0, help="poll interval in seconds (0 = run once)")
     parser.add_argument("--parent-pid", type=int, default=None, help="stop watching once this PID exits")
     parser.add_argument("--dry-run", action="store_true", help="report steps that would be pruned without deleting")
@@ -145,6 +173,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--keep-full must be >= 1")
     if args.watch < 0:
         parser.error("--watch must be >= 0")
+    try:
+        protect_steps = parse_protect_steps(args.protect_steps)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     stop = False
 
@@ -157,7 +189,12 @@ def main(argv: list[str] | None = None) -> int:
 
     def run_pass(*, ignore_errors: bool) -> None:
         try:
-            pruned = prune_once(args.checkpoints_dir, keep_full=args.keep_full, dry_run=args.dry_run)
+            pruned = prune_once(
+                args.checkpoints_dir,
+                keep_full=args.keep_full,
+                protect_steps=protect_steps,
+                dry_run=args.dry_run,
+            )
         except OSError as exc:
             if not ignore_errors:
                 raise

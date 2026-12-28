@@ -174,3 +174,50 @@ def test_call_with_retry_honors_retry_after():
 
     assert up.call_with_retry(flaky, "test", sleep_fn=slept.append) == "ok"
     assert slept == [12.0]
+
+
+def test_upload_protect_steps_uploads_hf_but_preserves_source_ckpt(tmp_path):
+    hf, nt = tmp_path / "hf", tmp_path / "nt"
+    for step in (79000, 80000, 81000, 82000):
+        _make_hf_single(hf, f"step{step}")
+        _make_nanotron_ckpt(nt, step)
+    (nt / "latest.txt").write_text("82000\n")
+
+    class _FakeHfApi:
+        def __init__(self):
+            self.branches: dict[str, list[str]] = {"main": []}
+
+        def create_repo(self, **kwargs):
+            pass
+
+        def create_branch(self, *, branch, revision="main", **kwargs):
+            self.branches.setdefault(branch, list(self.branches.get(revision, [])))
+
+        def list_repo_refs(self, **kwargs):
+            return SimpleNamespace(branches=[SimpleNamespace(name=b) for b in self.branches])
+
+        def list_repo_commits(self, *, revision, **kwargs):
+            return [SimpleNamespace(title=t) for t in reversed(self.branches.get(revision, []))]
+
+        def create_commit(self, *, revision, operations, commit_message, **kwargs):
+            self.branches.setdefault(revision, []).append(commit_message)
+
+    api = _FakeHfApi()
+    res = up.upload_steps(
+        hf,
+        "org/model",
+        publish_main=False,
+        delete_hf_after_upload=True,
+        delete_source_ckpts=nt,
+        keep_full=1,
+        protect_steps={80000, 100000},
+        api=api,
+        sleep_fn=lambda _: None,
+    )
+    assert res["uploaded"] == [79000, 80000, 81000, 82000]
+    assert res["deleted_hf"] == [79000, 80000, 81000, 82000]
+    assert res["deleted_source"] == [79000, 81000]
+    assert not (nt / "79000").exists() and not (nt / "81000").exists()
+    assert (nt / "80000").is_dir() and (nt / "82000").is_dir()
+    with pytest.raises(SystemExit):
+        up.main(["--hf-dir", str(hf), "--repo-id", "org/model", "--protect-steps", "-5"])
