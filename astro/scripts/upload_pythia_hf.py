@@ -210,11 +210,16 @@ def upload_steps(
         if guard is not None:
             latest_step, protected = guard
             for step in sorted(verified_remote):
-                if step <= latest_step and step not in protected:
-                    src_dir = delete_source_ckpts / str(step)
+                if step > latest_step:
+                    continue
+                src_dir = delete_source_ckpts / str(step)
+                if step not in protected:
                     if src_dir.is_dir():
                         shutil.rmtree(src_dir)
                         result["deleted_source"].append(step)
+                elif delete_hf_after_upload and step in protect and src_dir.is_dir():
+                    # Mark verified upload in hf_dir so batched --limit converts skip retained protected steps.
+                    (hf_dir / f".uploaded_step{step}").touch()
 
     return result
 

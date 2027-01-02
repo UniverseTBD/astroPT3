@@ -77,7 +77,12 @@ def select_pending_steps(steps: list[int], out_dir: Path, *, limit: int | None =
     """Return unconverted steps in ascending order, optionally capped at ``limit``."""
     if limit is not None and limit < 1:
         raise ValueError("limit must be >= 1")
-    pending = [step for step in steps if hf_checkpoint_files(out_dir / f"step{step}") is None]
+    pending = [
+        step
+        for step in steps
+        if hf_checkpoint_files(out_dir / f"step{step}") is None
+        and not (out_dir / f".uploaded_step{step}").is_file()
+    ]
     return pending[:limit] if limit is not None else pending
 
 
