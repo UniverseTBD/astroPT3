@@ -174,3 +174,85 @@ def test_call_with_retry_honors_retry_after():
 
     assert up.call_with_retry(flaky, "test", sleep_fn=slept.append) == "ok"
     assert slept == [12.0]
+
+
+def test_upload_protect_steps_uploads_hf_but_preserves_source_ckpt(tmp_path, monkeypatch):
+    hf, nt = tmp_path / "hf", tmp_path / "nt"
+    for step in (79000, 80000, 81000, 82000):
+        _make_hf_single(hf, f"step{step}")
+        _make_nanotron_ckpt(nt, step)
+    (nt / "latest.txt").write_text("82000\n")
+
+    class _FakeHfApi:
+        def __init__(self):
+            self.branches: dict[str, list[str]] = {"main": []}
+
+        def create_repo(self, **kwargs):
+            pass
+
+        def create_branch(self, *, branch, revision="main", **kwargs):
+            self.branches.setdefault(branch, list(self.branches.get(revision, [])))
+
+        def list_repo_refs(self, **kwargs):
+            return SimpleNamespace(branches=[SimpleNamespace(name=b) for b in self.branches])
+
+        def list_repo_commits(self, *, revision, **kwargs):
+            return [SimpleNamespace(title=t) for t in reversed(self.branches.get(revision, []))]
+
+        def create_commit(self, *, revision, operations, commit_message, **kwargs):
+            self.branches.setdefault(revision, []).append(commit_message)
+
+    api = _FakeHfApi()
+    res = up.upload_steps(
+        hf,
+        "org/model",
+        publish_main=False,
+        delete_hf_after_upload=True,
+        delete_source_ckpts=nt,
+        keep_full=1,
+        protect_steps={80000, 100000},
+        api=api,
+        sleep_fn=lambda _: None,
+    )
+    assert res["uploaded"] == [79000, 80000, 81000, 82000]
+    assert res["deleted_hf"] == [79000, 80000, 81000, 82000]
+    assert res["deleted_source"] == [79000, 81000]
+    assert not (nt / "79000").exists() and not (nt / "81000").exists()
+    assert (nt / "80000").is_dir() and (nt / "82000").is_dir()
+
+    # Next batched --limit=1 convert must skip already-uploaded protected 80000 instead of livelocking.
+    _make_nanotron_ckpt(nt, 83000)
+    (nt / "latest.txt").write_text("83000\n")
+    assert bc.select_pending_steps(bc.discover_steps(nt, keep_full=1), hf, limit=1) == [82000]
+
+    # Verify CLI --protect-steps wiring forwards the parsed set to upload_steps.
+    hf_cli, nt_cli = tmp_path / "hf_cli", tmp_path / "nt_cli"
+    for step in (79000, 80000, 81000):
+        _make_hf_single(hf_cli, f"step{step}")
+        _make_nanotron_ckpt(nt_cli, step)
+    (nt_cli / "latest.txt").write_text("81000\n")
+    monkeypatch.setattr(up, "HfApi", _FakeHfApi)
+    monkeypatch.setattr(up.time, "sleep", lambda _: None)
+    rc = up.main(
+        [
+            "--hf-dir",
+            str(hf_cli),
+            "--repo-id",
+            "org/model",
+            "--no-main",
+            "--delete-hf-after-upload",
+            "--delete-source-ckpts",
+            str(nt_cli),
+            "--keep-full",
+            "1",
+            "--protect-steps",
+            "80000,100000",
+        ]
+    )
+    assert rc == 0
+    assert not (nt_cli / "79000").exists()
+    assert (nt_cli / "80000").is_dir() and (nt_cli / "81000").is_dir()
+    assert (hf_cli / ".uploaded_step80000").is_file()
+
+    with pytest.raises(SystemExit):
+        up.main(["--hf-dir", str(hf), "--repo-id", "org/model", "--protect-steps", "-5"])

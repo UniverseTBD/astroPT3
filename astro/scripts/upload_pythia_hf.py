@@ -20,7 +20,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from huggingface_hub import CommitOperationAdd, HfApi
 from huggingface_hub.errors import HfHubHTTPError
@@ -30,7 +30,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from batch_convert_pythia_hf import hf_checkpoint_files  # noqa: E402
-from prune_checkpoints import completed_steps, read_latest_step  # noqa: E402
+from prune_checkpoints import completed_steps, parse_protect_steps, read_latest_step  # noqa: E402
 
 THROTTLE_S = 0.5
 
@@ -65,14 +65,19 @@ def discover_hf_steps(hf_dir: Path) -> dict[int, Path]:
     return dict(sorted(found.items()))
 
 
-def _protected_source_steps(source_ckpt_dir: Path, keep_full: int) -> tuple[int, set[int]] | None:
+def _protected_source_steps(
+    source_ckpt_dir: Path, keep_full: int, protect_steps: Iterable[int] = ()
+) -> tuple[int, set[int]] | None:
     if keep_full < 1:
         raise ValueError("keep_full must be >= 1 when deleting source checkpoints")
+    protect = set(protect_steps)
+    if any(isinstance(s, bool) or s <= 0 for s in protect):
+        raise ValueError("protect_steps must be positive integers")
     latest = read_latest_step(source_ckpt_dir)
     if latest is None:
         return None
     completed = completed_steps(source_ckpt_dir, latest)
-    return latest, set(completed[-keep_full:]) | {latest}
+    return latest, set(completed[-keep_full:]) | {latest} | protect
 
 
 def _commit_ops(step_dir: Path, *, readme_path: Path | None = None) -> list[CommitOperationAdd]:
@@ -94,12 +99,16 @@ def upload_steps(
     delete_hf_after_upload: bool = False,
     delete_source_ckpts: Path | None = None,
     keep_full: int = 2,
+    protect_steps: Iterable[int] = (),
     api: Any = None,
     sleep_fn=time.sleep,
 ) -> dict[str, list[int]]:
     """Upload complete HF step dirs to ``repo_id`` and optionally clean up verified steps."""
     if delete_source_ckpts is not None and keep_full < 1:
         raise ValueError("--keep-full must be >= 1 when --delete-source-ckpts is set")
+    protect = set(protect_steps)
+    if any(isinstance(s, bool) or s <= 0 for s in protect):
+        raise ValueError("protect_steps must be positive integers")
 
     step_dirs = discover_hf_steps(hf_dir)
     if not step_dirs:
@@ -197,15 +206,20 @@ def upload_steps(
             result["deleted_hf"].append(step)
 
     if delete_source_ckpts is not None:
-        guard = _protected_source_steps(delete_source_ckpts, keep_full)
+        guard = _protected_source_steps(delete_source_ckpts, keep_full, protect)
         if guard is not None:
             latest_step, protected = guard
             for step in sorted(verified_remote):
-                if step <= latest_step and step not in protected:
-                    src_dir = delete_source_ckpts / str(step)
+                if step > latest_step:
+                    continue
+                src_dir = delete_source_ckpts / str(step)
+                if step not in protected:
                     if src_dir.is_dir():
                         shutil.rmtree(src_dir)
                         result["deleted_source"].append(step)
+                elif delete_hf_after_upload and step in protect and src_dir.is_dir():
+                    # Mark verified upload in hf_dir so batched --limit converts skip retained protected steps.
+                    (hf_dir / f".uploaded_step{step}").touch()
 
     return result
 
@@ -220,10 +234,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--delete-hf-after-upload", action="store_true", help="Delete local HF step dirs after verified upload")
     parser.add_argument("--delete-source-ckpts", type=Path, default=None, help="Delete verified Nanotron ckpts older than --keep-full")
     parser.add_argument("--keep-full", type=int, default=2, help="Newest Nanotron checkpoints to protect when deleting sources (>=1)")
+    parser.add_argument(
+        "--protect-steps",
+        action="append",
+        default=[],
+        help="Comma-separated Nanotron checkpoint steps to protect from --delete-source-ckpts (e.g. 80000,100000)",
+    )
     args = parser.parse_args(argv)
 
     if args.delete_source_ckpts is not None and args.keep_full < 1:
         parser.error("--keep-full must be >= 1 when --delete-source-ckpts is set")
+    try:
+        protect_steps = parse_protect_steps(args.protect_steps)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     readme_path = args.readme
     if readme_path is not None:
@@ -241,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
         delete_hf_after_upload=args.delete_hf_after_upload,
         delete_source_ckpts=args.delete_source_ckpts,
         keep_full=args.keep_full,
+        protect_steps=protect_steps,
     )
     print(f"COMPLETE: https://huggingface.co/{args.repo_id} | {res}", flush=True)
     return 0

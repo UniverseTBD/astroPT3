@@ -116,10 +116,40 @@ def test_watch_survives_transient_error_and_stops_cleanly_on_signal_or_parent_ex
     assert calls["count"] == 1  # only the initial pass before sleep, none after SIGTERM
 
 
+def test_prune_protect_steps_keeps_named_steps_full(tmp_path):
+    for step in (79000, 80000, 81000, 82000, 83000):
+        _make_ckpt(tmp_path, step)
+    (tmp_path / "latest.txt").write_text("83000\n")
+
+    assert pc.parse_protect_steps(["", "80000, 100000", "80000"]) == {80000, 100000}
+
+    rc = pc.main(
+        [
+            "--checkpoints-dir",
+            str(tmp_path),
+            "--keep-full",
+            "2",
+            "--protect-steps",
+            "80000,100000",
+        ]
+    )
+    assert rc == 0
+    for pruned in (79000, 81000):
+        assert not (tmp_path / str(pruned) / "optimizer").exists()
+    for kept in (80000, 82000, 83000):
+        assert (tmp_path / str(kept) / "optimizer/opt.safetensors").is_file()
+
+
 def test_prune_rejects_invalid_arguments(tmp_path):
     with pytest.raises(ValueError, match="keep_full"):
         pc.prune_once(tmp_path, keep_full=0)
+    with pytest.raises(ValueError, match="protect_steps"):
+        pc.prune_once(tmp_path, keep_full=1, protect_steps=[0])
     with pytest.raises(SystemExit):
         pc.main(["--checkpoints-dir", str(tmp_path), "--keep-full", "0"])
     with pytest.raises(SystemExit):
         pc.main(["--checkpoints-dir", str(tmp_path), "--watch", "-1"])
+    with pytest.raises(SystemExit):
+        pc.main(["--checkpoints-dir", str(tmp_path), "--protect-steps", "abc"])
+    with pytest.raises(SystemExit):
+        pc.main(["--checkpoints-dir", str(tmp_path), "--protect-steps", "0"])
